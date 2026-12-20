@@ -29,6 +29,30 @@ Route import, storage, and evaluation stay on the device. Refreshing weather is 
 
 A refresh failure will not silently switch weather sources.
 
+## Development
+
+One pinned, local driver builds and tests the Go module from a clean checkout,
+with no credentials, no network and no hosted runners involved:
+
+```sh
+nix flake check
+```
+
+That builds the module with the Go toolchain the [flake](flake.nix) pins and
+runs the checks in a sandbox with no caches from previous runs, so a failing
+build or test makes the command fail. The checks themselves live in
+[`tools/check.sh`](tools/check.sh) — build, vet, gofmt and `go test` for every
+package — which is also the entry point a hosted runner calls directly with any
+Go 1.27 or newer toolchain:
+
+```sh
+bash tools/check.sh
+```
+
+There is deliberately no CI workflow in the repository: both commands above are
+the whole contract, and `nix develop` adds the Python reference readers the
+[feasibility notes](docs/feasibility/) use on top of the same Go toolchain.
+
 ## Project links
 
 - [MVP specification and implementation tickets](https://github.com/Jasper-Ben/RainVector/issues/1)
