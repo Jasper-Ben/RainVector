@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 	"path"
-	"strconv"
+	"regexp"
 	"strings"
 	"time"
 
@@ -189,30 +189,15 @@ func read(index *objectIndex, group, attribute string) (any, error) {
 	return value, nil
 }
 
-var months = map[string]time.Month{
-	"JAN": time.January, "FEB": time.February, "MAR": time.March, "APR": time.April,
-	"MAY": time.May, "JUN": time.June, "JUL": time.July, "AUG": time.August,
-	"SEP": time.September, "OCT": time.October, "NOV": time.November, "DEC": time.December,
-}
+var tagTimePattern = regexp.MustCompile(`^[0-9]{2}-[A-Z]{3}-[0-9]{4};[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?$`)
 
 // parseTagTime reads the HDFAG timestamp form "20-DEC-2026;00:40:00.000".
 // KNMI states these timestamps in UTC; the products carry no zone.
 func parseTagTime(text string) (time.Time, error) {
-	match := tagTimePattern.FindStringSubmatch(strings.TrimSpace(text))
-	if match == nil {
+	text = strings.TrimSpace(text)
+	if !tagTimePattern.MatchString(text) {
 		return time.Time{}, fmt.Errorf("knmi: %q is not an HDFAG timestamp (DD-MMM-YYYY;HH:MM:SS)", text)
 	}
-	month, ok := months[match[2]]
-	if !ok {
-		return time.Time{}, fmt.Errorf("knmi: unknown month %q in %q", match[2], text)
-	}
-	numbers := make([]int, 0, 6)
-	for _, raw := range append([]string{match[3], match[1]}, match[4:7]...) {
-		value, err := strconv.Atoi(raw)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("knmi: %q in %q: %w", raw, text, err)
-		}
-		numbers = append(numbers, value)
-	}
-	return time.Date(numbers[0], month, numbers[1], numbers[2], numbers[3], numbers[4], 0, time.UTC), nil
+	// Parse retains fractional seconds even though they are optional in the layout.
+	return time.Parse("02-Jan-2006;15:04:05", text)
 }

@@ -27,10 +27,11 @@ import (
 )
 
 var cli struct {
-	Fetch     fetchCmd     `cmd:"" help:"Download a KNMI Open Data file and report what it says about itself."`
-	Decode    decodeCmd    `cmd:"" help:"Describe a KNMI file with the pure-Go decoder."`
-	Compare   compareCmd   `cmd:"" help:"Compare the Go contract with the h5py+PROJ reference contract of the same file."`
-	Intervals intervalsCmd `cmd:"" help:"State which period each forecast step covers, proved against accumulation products."`
+	Fetch      fetchCmd      `cmd:"" help:"Download a KNMI Open Data file and report what it says about itself."`
+	Decode     decodeCmd     `cmd:"" help:"Describe a KNMI file with the pure-Go decoder."`
+	Compare    compareCmd    `cmd:"" help:"Compare the Go contract with the h5py+PROJ reference contract of the same file."`
+	Intervals  intervalsCmd  `cmd:"" help:"State which period each forecast step covers, proved against accumulation products."`
+	DomainMask domainMaskCmd `cmd:"" help:"Identify the companion accumulation or verify a forecast's domain mask."`
 }
 
 func main() {
@@ -59,16 +60,14 @@ func (cmd *fetchCmd) Run() error {
 	}
 	const apiHost = "api.dataplatform.knmi.nl"
 	api := "https://" + apiHost + "/open-data/v1/datasets"
-	// Go forwards custom headers to the target of a redirect, and API-key is a
-	// custom header: the authenticated client therefore never leaves the API
-	// origin (DESIGN.md 4.3).
+	// The authenticated client never leaves the KNMI API origin (DESIGN.md 4.3).
 	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: stayOnHost(apiHost)}
 	request, err := http.NewRequest(http.MethodGet,
 		fmt.Sprintf("%s/%s/versions/%s/files/%s/url", api, cmd.Dataset, cmd.Version, url.PathEscape(cmd.File)), nil)
 	if err != nil {
 		return err
 	}
-	request.Header.Set("API-key", cmd.APIKey)
+	request.Header.Set("Authorization", cmd.APIKey)
 	response, err := client.Do(request)
 	if err != nil {
 		return apiFailure(cmd.File, err)

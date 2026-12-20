@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,8 +24,10 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/geo"
 )
 
-// PrecipParameter is the only raster parameter RainVector reads.
+// PrecipParameter names the current precipitation accumulation raster.
 const PrecipParameter = "PRECIP_[MM]"
+
+const legacyPrecipParameter = "ACCUMULATION_[MM]"
 
 // ValueState says what a stored sample means.
 type ValueState int
@@ -201,7 +202,18 @@ func (f *File) Close() error { return f.hdf.Close() }
 
 // Projection returns the verified projection for the product's CRS.
 func (f *File) Projection() (*geo.PolarStereographic, error) {
-	return geo.PolarStereographicFromProj4(f.Geometry.Proj4)
+	return f.Geometry.projection()
+}
+
+func (g Geometry) projection() (*geo.PolarStereographic, error) {
+	const legacy = "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378.14 +b=6356.75 +x_0=0 y_0=0"
+	proj4 := g.Proj4
+	if proj4 == legacy && g.DimUnits == "KM,KM" {
+		// The archived descriptor expresses its ellipsoid axes in kilometres.
+		// PROJ expects metre axes regardless of the projected coordinate unit.
+		proj4 = "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378140 +b=6356750 +x_0=0 +y_0=0 +units=km"
+	}
+	return geo.PolarStereographicFromProj4(proj4)
 }
 
 // StepInterval says which half-open interval a labelled step covers.
@@ -214,9 +226,6 @@ func (f *File) Projection() (*geo.PolarStereographic, error) {
 func StepInterval(label time.Time, interval time.Duration) (from, to time.Time) {
 	return label.Add(-interval), label
 }
-
-// tagTimePattern reads the HDFAG timestamp form "20-DEC-2026;00:40:00.000".
-var tagTimePattern = regexp.MustCompile(`^([0-9]{2})-([A-Z]{3})-([0-9]{4});([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?$`)
 
 // Open decodes a KNMI product file.
 func Open(path string) (*File, error) {
@@ -456,7 +465,7 @@ func readRasters(index *objectIndex, declared int, geometry Geometry) ([]Step, [
 			return nil, nil, fmt.Errorf("knmi: %s stores its rows %s, but %s stores them %s; a mixed raster order cannot be read as one grid",
 				group, origin, names[0], geometry.DisplayOrigin)
 		}
-		if parameter != PrecipParameter {
+		if parameter != PrecipParameter && parameter != legacyPrecipParameter {
 			others = append(others, parameter)
 			continue
 		}
@@ -506,6 +515,9 @@ func readCalibration(index *objectIndex, group string) (Calibration, error) {
 	outOfImage, err := readInt(index, group+"/calibration", "calibration_out_of_image")
 	if err != nil {
 		return Calibration{}, err
+	}
+	if missing < 0 || missing > math.MaxUint16 || outOfImage < 0 || outOfImage > math.MaxUint16 || missing == outOfImage {
+		return Calibration{}, fmt.Errorf("knmi: %s has invalid uint16 sentinels (missing %d, out of image %d)", group, missing, outOfImage)
 	}
 	return Calibration{
 		Formula:    formula,
@@ -560,7 +572,7 @@ func parseFormula(formula string) (scale, offset float64, err error) {
 // checkGeometry rejects a grid this decoder cannot place on the ground, rather
 // than returning numbers whose position is a guess.
 func checkGeometry(geometry Geometry) error {
-	projection, err := geo.PolarStereographicFromProj4(geometry.Proj4)
+	projection, err := geometry.projection()
 	if err != nil {
 		return err
 	}

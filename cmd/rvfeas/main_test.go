@@ -57,9 +57,8 @@ func TestValidateDownloadURL(t *testing.T) {
 	}
 }
 
-// TestFetchRefusesToHandTheKeyToAnotherHost covers the redirect path. Go
-// forwards custom headers, API-key among them, to whatever a redirect points at,
-// so the authenticated client has to refuse the hop instead of following it.
+// TestFetchRefusesToHandTheKeyToAnotherHost covers the redirect path. The
+// authenticated client must stay on the KNMI API origin.
 func TestFetchRefusesToHandTheKeyToAnotherHost(t *testing.T) {
 	redirect := stayOnHost("api.dataplatform.knmi.nl")
 	first := requestTo(t, "https://api.dataplatform.knmi.nl/open-data/v1/datasets")
@@ -94,7 +93,7 @@ func TestRedirectRefusalStaysOffTheMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Header.Set("API-key", "KEY")
+	request.Header.Set("Authorization", "KEY")
 	if _, err = client.Do(request); err == nil {
 		t.Fatal("the API was allowed to redirect the authenticated request elsewhere")
 	}

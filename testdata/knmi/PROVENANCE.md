@@ -36,7 +36,7 @@ dataset record and its licence need no key.
 api=https://api.dataplatform.knmi.nl/open-data/v1/datasets
 name=RAD_NL25_RAC_FM_202612200040.h5          # or RAD_NL25_RAC_RT_...
 ds=radar_forecast; v=2.0                      # nl_rdr_data_rtcor_5m / 1.0 for RT
-url=$(curl -sf -H "API-key: $KNMI_OPEN_DATA_API_KEY" \
+url=$(curl -sf -H "Authorization: $KNMI_OPEN_DATA_API_KEY" \
   "$api/$ds/versions/$v/files/$name/url" | jq -r .temporaryDownloadUrl)
 curl -sf "$url" -o "testdata/knmi/$name"
 ```
@@ -54,9 +54,19 @@ credentials, and bounds the response to 64 MiB.
 | `RAD_NL25_RAC_FM_202612130600.h5` | 1,150,109 | `1c887b466b2f68e26c1b815ee13a345868eac7d90b7f3a96c280331e94860a23` | Forecast under test on a wet day, reference time 2026-12-13T06:00Z |
 | `RAD_NL25_RAC_RT_202612130600.h5` | 149,500 | `4a534778cab661d7ff2e68715fc9d537e5243971fcc88706ab8353a38c74b8f9` | Independent accumulation product, declared span 05:55–06:00Z, no step labels, three rasters with three calibrations, 65,263 out-of-image cells |
 | `RAD_NL25_RAC_RT_202612130605.h5` | 141,883 | `58540ef889d2c8567d62133891327f5ee8d6ccee5ab34eba61fbde25242a85ac` | The same product for 06:00–06:05Z, which rules out the other reading of a step label |
+| `RAD_NL25_RAC_FM_202610151200.h5` | 223,788 | `f9fb23ca47d5a55e022243b388c8c19ce1def5e4b126dff805216c61f30dd054` | Nowcast with Den Helder flagged not operational; the raw forecast stores zero in cells lost from the composite |
+| `RAD_NL25_RAC_RT_202610151200.h5` | 39,492 | `bc0866e419f8938f55a8c963fa7a4a711a1b3616fbb28bde1faee4804d11ad21` | Companion for the Den Helder outage: 120,460 cells out of image |
+| `RAD_NL25_RAC_FM_202602150000.h5` | 273,775 | `638db6a36e45954334c0d6196781cbf58a64c7d862245737b49f7989976b4e19` | Archived 2.0 forecast using the legacy raster name and grid descriptor |
+| `RAD_NL25_RAC_RT_202602150000.h5` | 47,281 | `f99f67d5c540421b1a06ff3d8880539cd67437ea3e604ddace5613314fbb810a` | Exact-time archived companion with 65,264 cells out of image |
 | `RAD_NL25_RAC_FM_202612200040.reference.json` | 109,253 | not pinned, see below | Reference contract of the first file, written by h5py and PROJ |
 | `RAD_NL25_RAC_FM_202612130600.reference.json` | 109,559 | not pinned, see below | Reference contract of the wet-day forecast |
 | `RAD_NL25_RAC_RT_202612130600.reference.json` | 8,872 | not pinned, see below | Reference contract of the accumulation product: the only file whose sentinel counts are asserted by something other than this repository's decoder |
+
+`domain-mask-revisions.json` preserves the API list entries for the 38
+nowcast/accumulation pairs in the [domain mask study](../../docs/feasibility/knmi-domain-mask.md).
+They were retrieved with `orderBy=created`, bounding `begin` and `end` to the
+UTC day of each sample and retaining only the named files. File sizes and
+timestamps are unchanged from KNMI's records.
 
 The `.reference.json` files are produced by `tools/knmi_reference/reference.py`
 and are **not** what this repository's decoder reads; they exist so

@@ -249,7 +249,7 @@ survive), rasters that disagree with the declared grid, group numbering that doe
 not run from 1, and timestamps that do not tile the span the product declares.
 
 The retrieval path keeps the personal key to itself: the API request is HTTPS and
-its client refuses any redirect that would take the `API-key` header to another
+its client refuses any redirect that would take the `Authorization` header to another
 host, the returned download link is required to be HTTPS with no embedded
 credentials and is fetched by a separate client that will not step down to
 plaintext, the response is bounded to 64 MiB with the partial file removed, and

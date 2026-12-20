@@ -130,7 +130,7 @@ north = -(geo_row_offset)  + (row + 0.5) x geo_y_pixel_size
 1. Subscribe to the KNMI Notification Service (MQTT over TLS) for new or updated files [2].
 2. Use the Open Data API to resolve a temporary download URL and retrieve the source HDF5 file [3].
 3. Deduplicate events, bound download size and decode into a staging snapshot.
-4. Apply source scaling per raster, and a domain mask that the provider does not supply. Convert the five-minute accumulation to an average mm/h rate by multiplying by 12, which the verified interval semantics support. Rasters in one file can carry different calibrations, so the scale and offset belong to the raster, not the file.
+4. Apply source scaling per raster and the domain mask from the verified five-minute accumulation ending at the forecast reference time (ADR 0008). Convert the five-minute accumulation to an average mm/h rate by multiplying by 12, which the verified interval semantics support. Rasters in one file can carry different calibrations, so the scale and offset belong to the raster, not the file.
 5. Validate metadata, projection, grid geometry, dimensions and timestamps. Do not validate decoded values against the provider's `stat_*` attributes: they disagree with the rasters they describe (a declared maximum of 0.24803 mm against a decoded largest cell of 0.25 mm), so they cannot tell a correct decode from a wrong one.
 6. Encode the normalized grid; publish immutable content before atomically updating the latest manifest.
 7. On restart or reconnect, reconcile with the newest available file. Use bounded, infrequent fallback polling with backoff and jitter; respect KNMI quotas and fair-use requirements.
@@ -190,7 +190,7 @@ An immutable forecast snapshot contains:
 
 The initial proposal is a small JSON manifest plus a compressed binary payload containing `uint16` quantized precipitation rates and a reserved no-data sentinel. Define scale, offset, quantization bounds and sentinel in the format specification. Use a standard compression codec (Zstandard is a candidate), with deterministic encoding and golden test vectors. The format is MIT-documented and independently implementable; the weather data retains its original licence.
 
-A payload sentinel alone does not express what is known, because `radar_forecast` 2.0 never emits its own missing or out-of-image codes: outside the radar composite the source stores a literal zero, indistinguishable from a dry prediction. A snapshot therefore carries a domain mask of its own (ADR 0008), derived during ingestion from something that does distinguish the two states, so that coverage and the "unknown is never dry" rule have something to key on. See §6.3, the open source question in §13, and `tools/knmi_domain_mask/domain_mask.py`, which measures what the products do and do not tell us.
+A payload sentinel alone does not express what is known. `radar_forecast` 2.0 can store zero outside the radar composite, indistinguishable from a dry prediction. The publisher and direct client derive a mask from the same reference-time KNMI accumulation and retain its provenance with the snapshot (ADR 0008). Cache clients consume that mask without requesting the accumulation themselves.
 
 A native projected grid avoids needless resampling and loss of precision. The client transforms WGS84 route coordinates to grid space. Any reprojection introduced later must be tested against a reference implementation.
 
@@ -310,7 +310,7 @@ The eventual API should include snapshot provenance and segment-level results. G
 4. Integrate over the trip, splitting at forecast interval boundaries where practical. The sampled midpoint of each subinterval determines its precipitation rate.
 5. Treat out-of-grid, out-of-time and masked samples as unknown. Do not fill missing grid cells with zero. Use a documented conservative policy for interpolation near masks.
 
-   The provider cannot supply the mask: `radar_forecast` 2.0 stores a literal zero everywhere outside its composite and never emits its own out-of-image code, so a sample that is merely dry and a sample that was never measured are the same number in the source. Unknown ground therefore comes from the domain mask of ADR 0008, and until a snapshot carries one, cells outside the measured domain are not covered time: they are excluded from coverage rather than counted dry.
+   Apply the snapshot's domain mask to every step. An excluded cell contributes no covered time even when the nowcast stores a literal zero. A missing or unverifiable mask prevents installation of a new snapshot; it does not make the new forecast dry or change the prior snapshot.
 
 For integration subintervals `i` with duration `dt_i` in seconds and rate `r_i` in mm/h:
 
@@ -523,7 +523,7 @@ The CLI downloads the regional grid if necessary and performs all route calculat
 | HDF5 pure-Go support | Decided for desktop: pure Go reads real KNMI files correctly and needs no C toolchain. Open for Android, where a freely licensed native fallback stays permitted (ADR 0007) |
 | Direct provider access | Required BYOK mode; confirm KNMI policy for user-entered personal keys and validate mobile decoding, quotas and credential handling before release |
 | Grid metadata and interval semantics | Verified against real files and PROJ; see §4.1. The remaining risk is drift in a future product version, which the decoder refuses rather than reinterprets |
-| Radar domain mask | Required by ADR 0008; the source is open in #24. Radar-range geometry is falsified (at most 65.28% agreement), a fitted circle reaches 95.39% and still leaves ~24,700 cells wrong, so the mask has to be observed or validated against observation |
+| Radar domain mask | Use the exact-reference-time KNMI radar/gauge accumulation in all modes (ADR 0008). [Measurements and refresh cost](docs/feasibility/knmi-domain-mask.md) |
 | Distribution format | Proposed binary + JSON + Zstandard; finalize through benchmarks. The source's own deflate chunk per raster reaches 0.34-1.15 MB for the whole product, which is the bar to beat |
 | Whole-country download vs fixed regions | Whole country first; the whole country is 0.34-1.15 MB from the provider, so the decision now hinges on our own encoding, not on cropping the provider's file, which its chunk layout makes impossible |
 | OsmAnd active route access | Unverified; GPX-first, then AIDL feasibility and possible upstream contribution |
