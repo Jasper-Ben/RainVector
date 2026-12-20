@@ -43,7 +43,10 @@ Whether a forecast snapshot is recent enough to be considered current based on i
 The identity of a snapshot's source forecast and the changes made to it before use or redistribution.
 
 **Coverage**:
-The portion of travel time for which the forecast gives a precipitation rate at the traveler's predicted position and time. A known zero rate is covered; missing data is not.
+The portion of travel time for which the forecast gives a precipitation rate at the traveler's predicted position and time. A known zero rate is covered; missing data and cells the domain mask excludes are not.
+
+**Domain mask**:
+The grid cells a forecast can actually speak for at a given time. A cell outside it is unknown for that time no matter what value the source stores there, which is not the same as the source marking a cell missing.
 
 **Rain depth**:
 The precipitation accumulated along the covered portion of a trip. It is not the amount of water that lands on the traveler.

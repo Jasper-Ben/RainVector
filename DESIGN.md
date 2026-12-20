@@ -190,7 +190,7 @@ An immutable forecast snapshot contains:
 
 The initial proposal is a small JSON manifest plus a compressed binary payload containing `uint16` quantized precipitation rates and a reserved no-data sentinel. Define scale, offset, quantization bounds and sentinel in the format specification. Use a standard compression codec (Zstandard is a candidate), with deterministic encoding and golden test vectors. The format is MIT-documented and independently implementable; the weather data retains its original licence.
 
-A payload sentinel alone does not express what is known, because `radar_forecast` 2.0 never emits its own missing or out-of-image codes: outside the radar composite the source stores a literal zero, indistinguishable from a dry prediction. A snapshot therefore has to carry a domain mask of its own, derived during ingestion from a product that does distinguish the two states, so that coverage and the "unknown is never dry" rule have something to key on. See §6.3 and the open decision in §13.
+A payload sentinel alone does not express what is known, because `radar_forecast` 2.0 never emits its own missing or out-of-image codes: outside the radar composite the source stores a literal zero, indistinguishable from a dry prediction. A snapshot therefore carries a domain mask of its own (ADR 0008), derived during ingestion from something that does distinguish the two states, so that coverage and the "unknown is never dry" rule have something to key on. See §6.3, the open source question in §13, and `tools/knmi_domain_mask/domain_mask.py`, which measures what the products do and do not tell us.
 
 A native projected grid avoids needless resampling and loss of precision. The client transforms WGS84 route coordinates to grid space. Any reprojection introduced later must be tested against a reference implementation.
 
@@ -310,7 +310,7 @@ The eventual API should include snapshot provenance and segment-level results. G
 4. Integrate over the trip, splitting at forecast interval boundaries where practical. The sampled midpoint of each subinterval determines its precipitation rate.
 5. Treat out-of-grid, out-of-time and masked samples as unknown. Do not fill missing grid cells with zero. Use a documented conservative policy for interpolation near masks.
 
-   The provider cannot supply the mask: `radar_forecast` 2.0 stores a literal zero everywhere outside its composite and never emits its own out-of-image code, so a sample that is merely dry and a sample that was never measured are the same number in the source. Unknown ground therefore has to come from the domain mask that ingestion derives (§5.1), and until that exists no interpolation near the edge of the composite can be made honest.
+   The provider cannot supply the mask: `radar_forecast` 2.0 stores a literal zero everywhere outside its composite and never emits its own out-of-image code, so a sample that is merely dry and a sample that was never measured are the same number in the source. Unknown ground therefore comes from the domain mask of ADR 0008, and until a snapshot carries one, cells outside the measured domain are not covered time: they are excluded from coverage rather than counted dry.
 
 For integration subintervals `i` with duration `dt_i` in seconds and rate `r_i` in mm/h:
 
@@ -422,7 +422,8 @@ rainvector/
 │   ├── provider/knmi/          # HDF5 decoding, calibration, intervals, provenance
 │   └── verify/                 # contract schema, builder, independent comparison
 ├── tools/
-│   └── knmi_reference/         # h5py + PROJ reference reader, the oracle above
+│   ├── knmi_reference/         # h5py + PROJ reference reader, the oracle above
+│   └── knmi_domain_mask/       # measures which cells the products actually measured
 ├── testdata/                   # attributed KNMI fixtures and reference contracts
 ├── docs/                       # design, ADRs, feasibility findings
 ├── flake.nix
@@ -522,7 +523,7 @@ The CLI downloads the regional grid if necessary and performs all route calculat
 | HDF5 pure-Go support | Decided for desktop: pure Go reads real KNMI files correctly and needs no C toolchain. Open for Android, where a freely licensed native fallback stays permitted (ADR 0007) |
 | Direct provider access | Required BYOK mode; confirm KNMI policy for user-entered personal keys and validate mobile decoding, quotas and credential handling before release |
 | Grid metadata and interval semantics | Verified against real files and PROJ; see §4.1. The remaining risk is drift in a future product version, which the decoder refuses rather than reinterprets |
-| Radar domain mask | Open, and it blocks the "unknown is never dry" promise: the forecast product marks nothing as out of image, so a derived mask is needed and its source is unchosen - the accumulation product's own mask, a domain polygon, or a visibility map |
+| Radar domain mask | Required by ADR 0008; the source is open in #24. Radar-range geometry is falsified (at most 65.28% agreement), a fitted circle reaches 95.39% and still leaves ~24,700 cells wrong, so the mask has to be observed or validated against observation |
 | Distribution format | Proposed binary + JSON + Zstandard; finalize through benchmarks. The source's own deflate chunk per raster reaches 0.34-1.15 MB for the whole product, which is the bar to beat |
 | Whole-country download vs fixed regions | Whole country first; the whole country is 0.34-1.15 MB from the provider, so the decision now hinges on our own encoding, not on cropping the provider's file, which its chunk layout makes impossible |
 | OsmAnd active route access | Unverified; GPX-first, then AIDL feasibility and possible upstream contribution |
