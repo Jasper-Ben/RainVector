@@ -65,7 +65,9 @@ if ! listing=$(go list -f '{{.Dir}}' ./...); then
 fi
 source_dirs=( )
 while IFS= read -r dir; do
-    source_dirs+=("$dir")
+    if [[ -n $dir ]]; then
+        source_dirs+=("$dir")
+    fi
 done <<<"$listing"
 if ((${#source_dirs[@]} == 0)); then
     fail 'the module offered no Go packages to check'
