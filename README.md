@@ -2,7 +2,16 @@
 
 RainVector helps cyclists and commuters decide **when to leave on a route they already plan to take**. It compares predicted rain along the route at different departure times. The initial focus is the Netherlands, using KNMI radar forecasts.
 
-**Status: design and feasibility.** There is no app, CLI, or installable cache yet. The [first milestone](https://github.com/Jasper-Ben/RainVector/issues/2) is to validate real KNMI forecast files against reference tools before testing decoding on a Google-free Android device.
+**Status: first buildable slice.** The offline trip evaluation CLI works: point it at a GPX route and two local KNMI radar files and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance — with no network access. There is no app or cache yet; weather refresh is a later ticket. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
+
+```sh
+go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
+  --depart 2026-12-13T06:00:00Z RAD_NL25_RAC_FM_202612130600.h5 \
+  --accumulation RAD_NL25_RAC_RT_202612130600.h5 \
+  --revisions testdata/knmi/domain-mask-revisions.json
+```
+
+A departure with no forecast coverage prints "no-estimate", never a dry zero; partial coverage qualifies every metric as describing only the covered stretch.
 
 ## What RainVector will do
 

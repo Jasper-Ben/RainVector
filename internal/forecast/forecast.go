@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: MIT
+
+// Package forecast evaluates a timed route against a forecast: it is the
+// calculation core, so it imports no network, storage, server or mobile code,
+// and everything weather-shaped reaches it through the Forecast interface.
+package forecast
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/Jasper-Ben/RainVector/internal/geo"
+)
+
+// Coordinate is a WGS84 position in degrees.
+type Coordinate struct {
+	Latitude  float64
+	Longitude float64
+}
+
+// RoutePoint is a position on the route at a fixed elapsed time from departure.
+type RoutePoint struct {
+	Position Coordinate
+	Offset   time.Duration
+}
+
+// TimedRoute is a route placed on its own clock: positions with elapsed
+// times, including any stops, but with no absolute departure time.
+type TimedRoute struct {
+	Points []RoutePoint
+}
+
+// Sample is what a forecast says about one position at one instant. Rate
+// values between IntervalFrom (inclusive) and IntervalTo (exclusive) describe
+// the same interval; the core splits its integration steps at those boundaries.
+type Sample struct {
+	RateMMPerHour float64
+	Available     bool
+	IntervalFrom  time.Time
+	IntervalTo    time.Time
+}
+
+// Forecast is the weather input of an evaluation. A sample that is not
+// Available is unknown, never dry.
+type Forecast interface {
+	At(position Coordinate, at time.Time) (Sample, error)
+
+	// ReferenceTime is when the provider measured the forecast; age is
+	// measured from it, not from download or publication time.
+	ReferenceTime() time.Time
+
+	// Provenance identifies the sources behind the numbers.
+	Provenance() []string
+}
+
+// Options controls integration. A zero SampleInterval means 30 seconds.
+type Options struct {
+	WetThresholdMMPerHour float64
+	SampleInterval        time.Duration
+	Now                   time.Time // the time the answer is given at, for age
+}
+
+// Exposure holds the measured metrics. They describe the covered portion of
+// the trip; the Coverage fields say how much of the trip that was.
+type Exposure struct {
+	RainMM            float64
+	WetDuration       time.Duration
+	PeakRateMMPerHour float64
+	CoveredDuration   time.Duration
+	TotalDuration     time.Duration
+}
+
+// Result is an evaluation's answer. Estimate is false when no part of the
+// trip was covered, in which case the metrics say nothing about the trip.
+// Complete is true only when every moment of travel was covered.
+type Result struct {
+	Exposure
+	Estimate      bool
+	Complete      bool
+	ForecastAge   time.Duration
+	ReferenceTime time.Time
+	Provenance    []string
+}
+
+// maxWeatherLookups bounds the total number of weather lookups of one
+// evaluation, including all subdivisions, so pathological trips end in an
+// explicit refusal instead of a slow grind.
+const maxWeatherLookups = maxSampleSteps * 64
+
+// maxMoveMetres bounds how far the traveler may move inside one integration
+// step before it is subdivided (DESIGN.md 6.2): at 30 s that caps the model
+// at 30 km/h, and faster trips sample space more finely instead of skipping
+// coverage changes.
+const maxMoveMetres = 250
+
+// maxSampleSteps bounds one evaluation: a request needing more midpoints
+// than this is refused instead of being answered by quietly coarser
+// sampling or a shortened trip. At the default 30-second interval the cap
+// is a week of travel.
+const maxSampleSteps = 20_000
+
+// Evaluate integrates the weather along the trip at sampled midpoints.
+// A TimedRoute must start at elapsed zero with nondecreasing offsets; equal
+// offsets must share a position (a stop with no elapsed time is one point).
+// Zero travel time, out-of-order offsets, teleports, missing points and
+// requests above maxSampleSteps are errors, never a shorter or drier answer.
+func Evaluate(ctx context.Context, route TimedRoute, departure time.Time,
+	weather Forecast, opts Options) (Result, error) {
+	interval := opts.SampleInterval
+	if interval == 0 {
+		interval = 30 * time.Second
+	}
+	if err := validate(route, interval); err != nil {
+		return Result{}, err
+	}
+	end := departure.Add(route.Points[len(route.Points)-1].Offset)
+
+	result := Result{ReferenceTime: weather.ReferenceTime(), Provenance: weather.Provenance()}
+	if !opts.Now.IsZero() {
+		result.ForecastAge = opts.Now.Sub(result.ReferenceTime)
+	}
+
+	sum, compensation, lookups := 0.0, 0.0, 0
+
+	// apply adds one subinterval's rate to the metrics.
+	apply := func(from, to time.Time, sample Sample) {
+		if !sample.Available {
+			return
+		}
+		step := to.Sub(from)
+		result.CoveredDuration += step
+		addend := sample.RateMMPerHour * step.Hours()
+		sum, compensation = accumulate(sum, compensation, addend)
+		if sample.RateMMPerHour >= opts.WetThresholdMMPerHour {
+			result.WetDuration += step
+		}
+		if sample.RateMMPerHour > result.PeakRateMMPerHour {
+			result.PeakRateMMPerHour = sample.RateMMPerHour
+		}
+	}
+
+	// integrate integrates one piece chronologically: a sample names the
+	// interval its rate applies to, so pieces outside that interval are
+	// re-sampled at their own midpoints rather than smeared with its rate.
+	// Interval boundaries are always honoured — each split piece strictly
+	// shrinks, and the lookup budget bounds the depth. Spatial halving
+	// stops at one second: crossing the 250 m bound within a shorter
+	// piece would take more than 250 m/s, no route the CLI evaluates.
+	var integrate func(from, to time.Time) error
+	integrate = func(from, to time.Time) error {
+		if !from.Before(to) {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lookups++
+		if lookups >= maxWeatherLookups {
+			return fmt.Errorf("forecast: this request needed more than %d weather lookups; coarsen the sampling interval deliberately", maxWeatherLookups)
+		}
+		mid := from.Add(to.Sub(from) / 2)
+		// Subdivide when anything fixed inside the piece — an endpoint,
+		// the midpoint, or a route vertex — lies farther than the bound
+		// from where the piece began. Between vertices the traveler moves
+		// linearly in time, so once every fixed point obeys the bound the
+		// whole piece does, including turnarounds at route corners.
+		if to.Sub(from) > time.Second &&
+			maxMoveFrom(route, from.Sub(departure), to.Sub(departure)) > maxMoveMetres {
+			if err := integrate(from, mid); err != nil {
+				return err
+			}
+			return integrate(mid, to)
+		}
+		sample, err := weather.At(positionAt(route, mid.Sub(departure)), mid)
+		if err != nil {
+			return err
+		}
+		contains := !sample.IntervalFrom.After(mid) && mid.Before(sample.IntervalTo)
+		if !contains {
+			apply(from, to, sample)
+			return nil
+		}
+		start := sample.IntervalFrom
+		if start.Before(from) {
+			start = from
+		}
+		// The piece inside the sampled interval belongs wholly to it: its
+		// rate needs no further time splits. Unclipped, it is the piece
+		// already sampled; clipped, it needs its own midpoint.
+		pieceEnd := minOf(to, sample.IntervalTo)
+		if start.Equal(from) && pieceEnd.Equal(to) {
+			apply(from, to, sample)
+			return integrate(pieceEnd, to) // empty here, but keeps one shape
+		}
+		if err := integrate(from, start); err != nil {
+			return err
+		}
+		if start.Before(pieceEnd) {
+			lookups++
+			if lookups >= maxWeatherLookups {
+				return fmt.Errorf("forecast: this request needed more than %d weather lookups; coarsen the sampling interval deliberately", maxWeatherLookups)
+			}
+			pieceMid := start.Add(pieceEnd.Sub(start) / 2)
+			middle, err := weather.At(positionAt(route, pieceMid.Sub(departure)), pieceMid)
+			if err != nil {
+				return err
+			}
+			apply(start, pieceEnd, middle)
+		}
+		return integrate(pieceEnd, to)
+	}
+
+	from := departure
+	for from.Before(end) {
+		to := from.Add(interval)
+		if to.After(end) {
+			to = end
+		}
+		if err := integrate(from, to); err != nil {
+			return Result{}, err
+		}
+		from = to
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	result.RainMM = sum + compensation
+	result.TotalDuration = end.Sub(departure)
+	result.Estimate = result.CoveredDuration > 0
+	result.Complete = result.CoveredDuration == result.TotalDuration
+	return result, nil
+}
+
+// maxMoveFrom returns how far the traveler strays, in metres, from the
+// piece's starting position at its endpoints, its midpoint, and every route
+// vertex strictly inside [a, b].
+func maxMoveFrom(route TimedRoute, a, b time.Duration) float64 {
+	start := positionAt(route, a)
+	stray := func(at Coordinate) float64 {
+		return geo.GreatCircleMetres(start.Latitude, start.Longitude, at.Latitude, at.Longitude)
+	}
+	wide := math.Max(stray(positionAt(route, b)), stray(positionAt(route, a+(b-a)/2)))
+	for _, point := range route.Points {
+		if point.Offset > a && point.Offset < b {
+			if d := stray(point.Position); d > wide {
+				wide = d
+			}
+		}
+	}
+	return wide
+}
+
+func minOf(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+// validate refuses routes that cannot describe one journey, and requests
+// whose midpoint count would exceed the honesty limit.
+func validate(route TimedRoute, interval time.Duration) error {
+	if len(route.Points) == 0 {
+		return errors.New("forecast: route has no points")
+	}
+	if route.Points[0].Offset != 0 {
+		return errors.New("forecast: route must start at elapsed zero")
+	}
+	for i, point := range route.Points {
+		if math.IsNaN(point.Position.Latitude) || math.IsNaN(point.Position.Longitude) ||
+			math.IsInf(point.Position.Latitude, 0) || math.IsInf(point.Position.Longitude, 0) ||
+			point.Position.Latitude < -90 || point.Position.Latitude > 90 ||
+			point.Position.Longitude < -180 || point.Position.Longitude > 180 {
+			return fmt.Errorf("forecast: route point %d is not a usable position", i)
+		}
+		if i == 0 {
+			continue
+		}
+		previous := route.Points[i-1]
+		switch {
+		case point.Offset < previous.Offset:
+			return fmt.Errorf("forecast: route point %d is earlier than point %d", i, i-1)
+		case point.Offset == previous.Offset && point.Position != previous.Position:
+			return fmt.Errorf("forecast: route point %d teleports at the same instant as point %d", i, i-1)
+		}
+	}
+	total := route.Points[len(route.Points)-1].Offset
+	if total <= 0 {
+		return errors.New("forecast: route has no travel time")
+	}
+	if interval <= 0 {
+		return fmt.Errorf("forecast: sample interval %v is not a positive duration", interval)
+	}
+	if steps := total / interval; steps >= maxSampleSteps {
+		return fmt.Errorf("forecast: this request needs %d samples, at least the %d limit; coarsen the sampling interval deliberately", steps, maxSampleSteps)
+	}
+	return nil
+}
+
+// accumulate is Neumaier's compensated sum: the depths of thousands of
+// subintervals stay analytical to one rounding instead of drifting with the
+// trip length.
+func accumulate(sum, compensation, addend float64) (float64, float64) {
+	total := sum + addend
+	if math.Abs(sum) >= math.Abs(addend) {
+		compensation += (sum - total) + addend
+	} else {
+		compensation += (addend - total) + sum
+	}
+	return total, compensation
+}
+
+// positionAt interpolates the route linearly by elapsed time.
+func positionAt(route TimedRoute, elapsed time.Duration) Coordinate {
+	last := len(route.Points) - 1
+	for i := 1; i <= last; i++ {
+		if elapsed <= route.Points[i].Offset {
+			span := route.Points[i].Offset - route.Points[i-1].Offset
+			if span == 0 {
+				return route.Points[i].Position
+			}
+			f := float64(elapsed-route.Points[i-1].Offset) / float64(span)
+			a, b := route.Points[i-1].Position, route.Points[i].Position
+			drag := b.Longitude - a.Longitude
+			if drag > 180 {
+				drag -= 360
+			} else if drag < -180 {
+				drag += 360
+			}
+			lon := a.Longitude + f*drag
+			if lon > 180 {
+				lon -= 360
+			} else if lon < -180 {
+				lon += 360
+			}
+			return Coordinate{
+				Latitude:  a.Latitude + f*(b.Latitude-a.Latitude),
+				Longitude: lon,
+			}
+		}
+	}
+	return route.Points[last].Position
+}

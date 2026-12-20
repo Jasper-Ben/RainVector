@@ -9,6 +9,20 @@ import (
 	"strings"
 )
 
+// meanEarthRadiusMetres is the IUGG mean earth radius, used where a route's
+// spherical geometry is close enough: the difference against the ellipsoid
+// is well under a second per hour at cycling speeds.
+const meanEarthRadiusMetres = 6371008.8
+
+// GreatCircleMetres is the haversine distance between two WGS84 positions
+// in degrees, on the spherical earth used for route timing and subdivision.
+func GreatCircleMetres(lat1, lon1, lat2, lon2 float64) float64 {
+	φ1, φ2 := lat1*math.Pi/180, lat2*math.Pi/180
+	Δφ, Δλ := φ2-φ1, (lon2-lon1)*math.Pi/180
+	h := math.Sin(Δφ/2)*math.Sin(Δφ/2) + math.Cos(φ1)*math.Cos(φ2)*math.Sin(Δλ/2)*math.Sin(Δλ/2)
+	return 2 * meanEarthRadiusMetres * math.Asin(math.Sqrt(h))
+}
+
 // PolarStereographic is the ellipsoidal polar stereographic projection: the
 // aspect KNMI writes into its radar grid metadata. It is evaluated through the
 // conformal-latitude auxiliary sphere, which reproduces PROJ to well under a
