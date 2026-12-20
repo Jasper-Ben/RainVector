@@ -49,27 +49,27 @@ func (cmd *compareCmd) Run(host runContext) error {
 	defer snap.Close()
 
 	comparison, err := forecast.Compare(context.Background(), timed,
-		forecast.Window{Earliest: earliest, Latest: latest}, snap.grid,
-		forecast.CompareOptions{Options: options, Spacing: cmd.Spacing, Freshness: cmd.StaleAfter})
+		forecast.DepartureWindow{Earliest: earliest, Latest: latest}, snap.grid,
+		forecast.CompareOptions{Options: options, Spacing: cmd.Spacing, FreshnessLimit: cmd.StaleAfter})
 	if err != nil {
 		return err
 	}
 
 	travel := timed.Points[len(timed.Points)-1].Offset
 	fmt.Fprintf(stdout, "window=%s..%s spacing=%s travel=%s candidates=%d\n",
-		earliest.Format(time.RFC3339), latest.Format(time.RFC3339), cmd.Spacing, travel, len(comparison.Candidates))
+		formatTime(earliest), formatTime(latest), cmd.Spacing, travel, len(comparison.Candidates))
 	current := "fresh"
 	if comparison.Stale {
 		current = fmt.Sprintf("stale: older than the %s freshness limit", cmd.StaleAfter)
 	}
 	fmt.Fprintf(stdout, "reference=%s age=%s %s\n",
-		comparison.ReferenceTime.Format(time.RFC3339), comparison.ForecastAge, current)
+		formatTime(comparison.ReferenceTime), comparison.ForecastAge, current)
 	for _, candidate := range comparison.Candidates {
 		fmt.Fprintln(stdout, candidateLine(candidate, travel))
 	}
 	if best := comparison.Recommendation(); best != nil {
 		fmt.Fprintf(stdout, "recommend departure=%s covered=%d/%d best of the fully covered candidates by rain depth, then wet duration, then earliest departure; not a promise of a dry ride\n",
-			best.Departure.Format(time.RFC3339), comparison.Covered(), len(comparison.Candidates))
+			formatTime(best.Departure), comparison.Covered(), len(comparison.Candidates))
 	} else {
 		fmt.Fprintf(stdout, "no-recommendation covered=0/%d every candidate has travel time the forecast cannot speak for, which is not evidence of a dry ride; shorten the window or wait for a newer forecast\n",
 			len(comparison.Candidates))
@@ -83,9 +83,9 @@ func (cmd *compareCmd) Run(host runContext) error {
 // candidateLine is one row of the comparison. Every candidate stays visible:
 // a partially covered one shows its numbers with the qualification they
 // need, and a wholly uncovered one says so instead of printing dry zeros.
-func candidateLine(candidate forecast.Candidate, travel time.Duration) string {
+func candidateLine(candidate forecast.CandidateDeparture, travel time.Duration) string {
 	result := candidate.Result
-	line := "  departure=" + candidate.Departure.Format(time.RFC3339)
+	line := "  departure=" + formatTime(candidate.Departure)
 	switch {
 	case !result.Estimate:
 		return fmt.Sprintf("%s coverage=0.0%% no-estimate: no rate anywhere on this trip", line)

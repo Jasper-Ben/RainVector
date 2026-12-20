@@ -26,9 +26,9 @@ func tenMinutesOnTheSpot() forecast.TimedRoute {
 // about the window need not also state a staleness verdict.
 func compareOptions(now time.Time, spacing time.Duration) forecast.CompareOptions {
 	return forecast.CompareOptions{
-		Options:   forecast.Options{WetThresholdMMPerHour: 1, SampleInterval: 30 * time.Second, Now: now},
-		Spacing:   spacing,
-		Freshness: 24 * time.Hour,
+		Options:        forecast.Options{WetThresholdMMPerHour: 1, SampleInterval: 30 * time.Second, Now: now},
+		Spacing:        spacing,
+		FreshnessLimit: 24 * time.Hour,
 	}
 }
 
@@ -76,7 +76,7 @@ func TestCompareAnchorsCandidatesAtTheEarliestDeparture(t *testing.T) {
 		},
 	}
 	for _, testCase := range cases {
-		window := forecast.Window{Earliest: earliest, Latest: testCase.latest}
+		window := forecast.DepartureWindow{Earliest: earliest, Latest: testCase.latest}
 		comparison, err := forecast.Compare(context.Background(), tenMinutesOnTheSpot(), window,
 			steadyRate{rate: 0}, compareOptions(earliest, time.Minute))
 		if err != nil {
@@ -125,10 +125,18 @@ func TestCompareRanksByDepthThenWetDurationThenDeparture(t *testing.T) {
 			want:    reference,
 			why:     "08:00 takes 2 then 0 mm/h and 08:10 takes 1 mm/h throughout: both 0.167 mm, but 5 wet minutes against 10",
 		},
+		{
+			name:    "a sub-micrometre depth gap still ranks",
+			rates:   []float64{2.4e-5, 0, 1.2e-5, 0},
+			spacing: 10 * time.Minute,
+			latest:  reference.Add(10 * time.Minute),
+			want:    reference.Add(10 * time.Minute),
+			why:     "0.000002 mm against 0.000001 mm, neither reaching the wet threshold: the shallower candidate wins although it leaves later",
+		},
 	}
 	for _, testCase := range cases {
 		weather := intervalSteps{from: reference, step: 5 * time.Minute, rates: testCase.rates}
-		window := forecast.Window{Earliest: reference, Latest: testCase.latest}
+		window := forecast.DepartureWindow{Earliest: reference, Latest: testCase.latest}
 		comparison, err := forecast.Compare(context.Background(), tenMinutesOnTheSpot(), window,
 			weather, compareOptions(reference, testCase.spacing))
 		if err != nil {
@@ -157,7 +165,7 @@ func TestCompareRanksOnlyFullyCoveredCandidates(t *testing.T) {
 	reference := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
 	steps := intervalSteps{from: reference, step: 5 * time.Minute, rates: []float64{1, 1, 1, 1}}
 
-	straddling := forecast.Window{Earliest: reference, Latest: reference.Add(15 * time.Minute)}
+	straddling := forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(15 * time.Minute)}
 	comparison, err := forecast.Compare(context.Background(), tenMinutesOnTheSpot(), straddling, steps,
 		compareOptions(reference, 5*time.Minute))
 	if err != nil {
@@ -190,7 +198,7 @@ func TestCompareRanksOnlyFullyCoveredCandidates(t *testing.T) {
 			best.Result.RainMM, partial.Result.RainMM)
 	}
 
-	beyond := forecast.Window{Earliest: reference.Add(20 * time.Minute), Latest: reference.Add(35 * time.Minute)}
+	beyond := forecast.DepartureWindow{Earliest: reference.Add(20 * time.Minute), Latest: reference.Add(35 * time.Minute)}
 	comparison, err = forecast.Compare(context.Background(), tenMinutesOnTheSpot(), beyond, steps,
 		compareOptions(reference, 5*time.Minute))
 	if err != nil {
@@ -209,6 +217,54 @@ func TestCompareRanksOnlyFullyCoveredCandidates(t *testing.T) {
 	}
 }
 
+// stamped reports the reference time and provenance of a real snapshot,
+// which the bare synthetic forecasts leave at zero.
+type stamped struct {
+	forecast.Forecast
+	reference time.Time
+	sources   []string
+}
+
+func (s stamped) ReferenceTime() time.Time { return s.reference }
+func (s stamped) Provenance() []string     { return s.sources }
+
+// TestCompareJudgesEveryCandidateAgainstOneSnapshot (story 18): the reference
+// time, the age and the provenance belong to the comparison, not to the
+// candidates, so no candidate can be measured against newer weather or a
+// different answer time than its neighbour.
+func TestCompareJudgesEveryCandidateAgainstOneSnapshot(t *testing.T) {
+	reference := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	answer := reference.Add(20 * time.Minute)
+	steps := stamped{
+		Forecast:  intervalSteps{from: reference, step: 5 * time.Minute, rates: []float64{2, 0, 1, 1, 0, 0, 0, 0}},
+		reference: reference,
+		sources:   []string{"synthetic fixture"},
+	}
+	options := compareOptions(answer, 5*time.Minute)
+	comparison, err := forecast.Compare(context.Background(), tenMinutesOnTheSpot(),
+		forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(15 * time.Minute)}, steps, options)
+	if err != nil {
+		t.Fatalf("compare: %v", err)
+	}
+	if comparison.ForecastAge != 20*time.Minute || !comparison.ReferenceTime.Equal(reference) {
+		t.Fatalf("comparison age %v from reference %s, want 20m from %s",
+			comparison.ForecastAge, comparison.ReferenceTime.UTC(), reference.UTC())
+	}
+	if strings.Join(comparison.Provenance, ",") != "synthetic fixture" {
+		t.Errorf("provenance = %v, want the one snapshot's", comparison.Provenance)
+	}
+	if len(comparison.Candidates) != 4 {
+		t.Fatalf("%d candidates, want 4", len(comparison.Candidates))
+	}
+	for _, candidate := range comparison.Candidates {
+		if !candidate.Result.ReferenceTime.Equal(reference) || candidate.Result.ForecastAge != comparison.ForecastAge {
+			t.Errorf("%s was judged against reference %s at age %v, want the comparison's %s at %v",
+				candidate.Departure.UTC(), candidate.Result.ReferenceTime.UTC(),
+				candidate.Result.ForecastAge, reference.UTC(), comparison.ForecastAge)
+		}
+	}
+}
+
 // TestCompareRefusesWindowsItCannotAnswerHonestly: a window the comparison
 // cannot enumerate exactly is an error, never a shorter list of candidates, a
 // coarser spacing, or an answer whose age was never asked for.
@@ -218,13 +274,13 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 	route := tenMinutesOnTheSpot()
 	cases := []struct {
 		name    string
-		window  forecast.Window
+		window  forecast.DepartureWindow
 		options forecast.CompareOptions
 		want    string
 	}{
 		{
 			name:   "no earliest",
-			window: forecast.Window{Latest: reference},
+			window: forecast.DepartureWindow{Latest: reference},
 			options: forecast.CompareOptions{
 				Options: forecast.Options{Now: reference}, Spacing: time.Minute,
 			},
@@ -232,7 +288,7 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 		},
 		{
 			name:   "latest before earliest",
-			window: forecast.Window{Earliest: reference, Latest: reference.Add(-time.Minute)},
+			window: forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(-time.Minute)},
 			options: forecast.CompareOptions{
 				Options: forecast.Options{Now: reference}, Spacing: time.Minute,
 			},
@@ -240,7 +296,7 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 		},
 		{
 			name:   "spacing finer than the forecast resolves",
-			window: forecast.Window{Earliest: reference, Latest: reference.Add(time.Hour)},
+			window: forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(time.Hour)},
 			options: forecast.CompareOptions{
 				Options: forecast.Options{Now: reference}, Spacing: 30 * time.Second,
 			},
@@ -248,7 +304,7 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 		},
 		{
 			name:   "no answer time",
-			window: forecast.Window{Earliest: reference, Latest: reference.Add(time.Hour)},
+			window: forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(time.Hour)},
 			options: forecast.CompareOptions{
 				Options: forecast.Options{}, Spacing: time.Minute,
 			},
@@ -256,11 +312,28 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 		},
 		{
 			name:   "more candidates than one comparison may do",
-			window: forecast.Window{Earliest: reference, Latest: reference.Add(24 * time.Hour)},
+			window: forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(24 * time.Hour)},
 			options: forecast.CompareOptions{
 				Options: forecast.Options{Now: reference}, Spacing: time.Minute,
 			},
 			want: "coarsen the spacing",
+		},
+		{
+			// Two thousand years apart: the span no longer fits a Duration,
+			// and a saturated one would let the enumeration step out to the
+			// spacing's ceiling and stop, never visiting the years between.
+			// The earliest is not midnight of the year 1, which Go reads as no
+			// time at all.
+			name: "a window wider than a Duration",
+			window: forecast.DepartureWindow{
+				Earliest: time.Date(1, 6, 1, 12, 0, 0, 0, time.UTC),
+				Latest:   time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC),
+			},
+			options: forecast.CompareOptions{
+				Options: forecast.Options{Now: reference},
+				Spacing: 100 * 365 * 24 * time.Hour,
+			},
+			want: "wider",
 		},
 	}
 	for _, testCase := range cases {
@@ -283,7 +356,7 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 // departure, and it must be that same answer every time the comparison runs.
 func TestCompareTiesBreakToTheEarliestDeparture(t *testing.T) {
 	reference := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
-	window := forecast.Window{Earliest: reference, Latest: reference.Add(10 * time.Minute)}
+	window := forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(10 * time.Minute)}
 	for run := range 2 {
 		comparison, err := forecast.Compare(context.Background(), tenMinutesOnTheSpot(), window,
 			steadyRate{rate: 0}, compareOptions(reference, 5*time.Minute))

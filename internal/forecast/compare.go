@@ -10,10 +10,10 @@ import (
 	"time"
 )
 
-// Window is the range of departures a traveler will accept. Both endpoints
-// belong to it, so the last departure one could possibly take is always
-// among the candidates, whether the spacing lands on it or not.
-type Window struct {
+// DepartureWindow is the range of departures a traveler will accept. Both
+// endpoints belong to it, so the last departure one could possibly take is
+// always among the candidates, whether the spacing lands on it or not.
+type DepartureWindow struct {
 	Earliest time.Time
 	Latest   time.Time
 }
@@ -31,18 +31,18 @@ type CompareOptions struct {
 	// large for the work limit is refused instead.
 	Spacing time.Duration
 
-	// Freshness is the age up to which the snapshot still counts as
+	// FreshnessLimit is the age up to which the snapshot still counts as
 	// current, measured from the provider's forecast reference time. A
 	// staler snapshot can still support a recommendation when it covers
 	// every candidate, but the comparison then says it is stale. Zero
 	// marks every snapshot stale rather than quietly call it current, so
 	// callers have to state a limit.
-	Freshness time.Duration
+	FreshnessLimit time.Duration
 }
 
-// Candidate is one departure and what the one snapshot says about the trip
-// begun at it.
-type Candidate struct {
+// CandidateDeparture is one departure and what the one snapshot says about
+// the trip begun at it.
+type CandidateDeparture struct {
 	Departure time.Time
 	Result    Result
 }
@@ -52,7 +52,7 @@ type Candidate struct {
 // they are what the candidates have in common: one reference time, one age,
 // one provenance for the whole answer.
 type Comparison struct {
-	Candidates    []Candidate
+	Candidates    []CandidateDeparture
 	ReferenceTime time.Time
 	ForecastAge   time.Duration
 	Stale         bool
@@ -73,9 +73,14 @@ const minSpacing = time.Minute
 // traveler should ask for instead.
 const maxCandidates = 1000
 
-// depthToleranceMM is a nanometre of rain. Two depths this close differ by
-// summation round-off, not by weather, so they tie and the next key decides.
-const depthToleranceMM = 1e-9
+// depthQuantumMM is a micrometre of rain: four orders below the 0.01 mm the
+// source quantizes each cell to, and some fourteen orders above the
+// round-off of summing a trip's subintervals. Ranking on that grid is what
+// makes equal depths tie on the next key rather than on summation order and,
+// unlike a tolerance window, it is transitive: under a window, a chain of
+// near-equal candidates can end in a recommendation the comparator itself
+// ranks below a candidate it passed over.
+const depthQuantumMM = 1e-6
 
 // Compare evaluates the same timed route at every candidate departure of a
 // window against one snapshot, and ranks the candidates the forecast covered
@@ -85,22 +90,29 @@ const depthToleranceMM = 1e-9
 // neighbour.
 //
 // A window is refused, never shortened, when its latest departure precedes
-// its earliest, when its spacing is finer than one minute, when no answer
-// time is given, or when the candidate count passes maxCandidates.
-func Compare(ctx context.Context, route TimedRoute, window Window, weather Forecast,
+// its earliest, when its spacing is finer than one minute, when no answer time
+// is given, when its span no longer fits a Duration, or when the candidate
+// count passes maxCandidates.
+func Compare(ctx context.Context, route TimedRoute, window DepartureWindow, weather Forecast,
 	opts CompareOptions) (Comparison, error) {
 	if window.Earliest.IsZero() || window.Latest.IsZero() {
 		return Comparison{}, errors.New("forecast: the departure window needs both an earliest and a latest time")
 	}
 	if window.Latest.Before(window.Earliest) {
 		return Comparison{}, fmt.Errorf("forecast: the latest departure %s precedes the earliest %s",
-			window.Latest.Format(time.RFC3339), window.Earliest.Format(time.RFC3339))
+			window.Latest.Format(time.RFC3339Nano), window.Earliest.Format(time.RFC3339))
 	}
 	if opts.Spacing < minSpacing {
 		return Comparison{}, fmt.Errorf("forecast: candidate spacing %v is finer than the %v the forecast resolves", opts.Spacing, minSpacing)
 	}
 	if opts.Now.IsZero() {
 		return Comparison{}, errors.New("forecast: a comparison needs Options.Now, so the forecast age the recommendation is judged at is known")
+	}
+	if span := window.Latest.Sub(window.Earliest); !window.Earliest.Add(span).Equal(window.Latest) {
+		// A span wider than a Duration cannot be measured, and a saturated
+		// one would leave the enumeration below skipping over departures it
+		// never visited.
+		return Comparison{}, fmt.Errorf("forecast: the window %s to %s is wider than this package can count", window.Earliest, window.Latest)
 	}
 
 	departures, err := candidates(window, opts.Spacing)
@@ -112,7 +124,7 @@ func Compare(ctx context.Context, route TimedRoute, window Window, weather Forec
 	comparison := Comparison{
 		ReferenceTime: reference,
 		ForecastAge:   opts.Now.Sub(reference),
-		Stale:         opts.Now.Sub(reference) > opts.Freshness,
+		Stale:         opts.Now.Sub(reference) > opts.FreshnessLimit,
 		Provenance:    weather.Provenance(),
 		best:          -1,
 	}
@@ -122,7 +134,7 @@ func Compare(ctx context.Context, route TimedRoute, window Window, weather Forec
 		if err != nil {
 			return Comparison{}, err
 		}
-		candidate := Candidate{Departure: departure, Result: result}
+		candidate := CandidateDeparture{Departure: departure, Result: result}
 		ranked := len(comparison.Candidates)
 		comparison.Candidates = append(comparison.Candidates, candidate)
 		if candidate.Result.Complete && (comparison.best < 0 || better(candidate, comparison.Candidates[comparison.best])) {
@@ -136,7 +148,7 @@ func Compare(ctx context.Context, route TimedRoute, window Window, weather Forec
 // is fully covered. Only a candidate whose whole trip the forecast speaks
 // for can be recommended; a candidate that is dry where the forecast can see
 // is not evidence of a dry ride.
-func (c Comparison) Recommendation() *Candidate {
+func (c Comparison) Recommendation() *CandidateDeparture {
 	if c.best < 0 {
 		return nil
 	}
@@ -158,7 +170,7 @@ func (c Comparison) Covered() int {
 // candidates lists the departures a comparison evaluates: the earliest, each
 // whole spacing after it, and the latest departure too when the spacing does
 // not land on it.
-func candidates(window Window, spacing time.Duration) ([]time.Time, error) {
+func candidates(window DepartureWindow, spacing time.Duration) ([]time.Time, error) {
 	span := window.Latest.Sub(window.Earliest)
 	steps := span / spacing
 	count := int64(steps) + 1
@@ -182,12 +194,17 @@ func candidates(window Window, spacing time.Duration) ([]time.Time, error) {
 // better reports whether candidate a outranks candidate b: less rain first,
 // then less time spent wet, then the earlier departure. The last key makes
 // the order total, so the same inputs always recommend the same instant.
-func better(a, b Candidate) bool {
-	if math.Abs(a.Result.RainMM-b.Result.RainMM) > depthToleranceMM {
-		return a.Result.RainMM < b.Result.RainMM
+func better(a, b CandidateDeparture) bool {
+	aDepth, bDepth := depthKey(a.Result.RainMM), depthKey(b.Result.RainMM)
+	if aDepth != bDepth {
+		return aDepth < bDepth
 	}
 	if a.Result.WetDuration != b.Result.WetDuration {
 		return a.Result.WetDuration < b.Result.WetDuration
 	}
 	return a.Departure.Before(b.Departure)
+}
+
+func depthKey(rainMM float64) int64 {
+	return int64(math.Round(rainMM / depthQuantumMM))
 }

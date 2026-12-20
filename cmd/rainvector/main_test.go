@@ -138,6 +138,34 @@ func TestTripRefusesTrailingGPX(t *testing.T) {
 	}
 }
 
+// TestRefusedPairingLeaksNoDescriptor: refusing a forecast without its mask
+// must still close the file that was already open, or a run that refuses many
+// files ends in "too many open files" instead of a list of refusals.
+func TestRefusedPairingLeaksNoDescriptor(t *testing.T) {
+	before := openDescriptors(t)
+	for range 8 {
+		var stdout bytes.Buffer
+		err := run([]string{"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
+			"--depart", "2026-12-13T06:00:00Z",
+			testdata + "RAD_NL25_RAC_FM_202612130600.h5"}, &stdout)
+		if err == nil || !strings.Contains(err.Error(), "accumulation") {
+			t.Fatalf("err = %v, want the missing-mask refusal", err)
+		}
+	}
+	if after := openDescriptors(t); after != before {
+		t.Errorf("descriptors went from %d to %d across refusals", before, after)
+	}
+}
+
+func openDescriptors(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skipf("this system offers no /proc/self/fd: %v", err)
+	}
+	return len(entries)
+}
+
 // TestEvaluationPackagesNeverImportNet backs the offline promise with an
 // import scan: the whole evaluation path — route, core, weather adapter,
 // decoder, projection — must not reach for net/* at all.

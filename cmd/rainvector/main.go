@@ -88,50 +88,55 @@ type snapshot struct {
 	observation *knmi.File
 }
 
+// open decodes the forecast and the mask it must be paired with. Ownership of
+// both files passes to the returned snapshot; every path that gives up closes
+// what it already opened, so a refused pairing leaks no descriptor.
 func (flags snapshotFlags) open() (*snapshot, error) {
 	product, err := openForecast(flags.Forecast)
 	if err != nil {
 		return nil, err
 	}
+	ownProduct := true // until the snapshot takes it over
+	defer func() {
+		if ownProduct {
+			product.Close()
+		}
+	}()
 	if flags.Accumulation == "" {
 		companion, _ := product.DomainMaskFilename()
 		return nil, fmt.Errorf("%s requires its domain mask: pass --accumulation with %s (ADR 0008)", product.Source.Name, companion)
 	}
 	observation, err := openForecast(flags.Accumulation)
 	if err != nil {
-		product.Close()
 		return nil, err
 	}
+	ownObservation := true // until the snapshot takes it over
+	defer func() {
+		if ownObservation {
+			observation.Close()
+		}
+	}()
 	if flags.Revisions == "" {
-		product.Close()
-		observation.Close()
 		return nil, errors.New("pairing requires --revisions with KNMI Open Data file records")
 	}
 	raw, err := readLimited(flags.Revisions, maxRevisionsBytes)
 	if err != nil {
-		product.Close()
-		observation.Close()
 		return nil, err
 	}
 	var revisions map[string]knmi.FileRevision
 	if err := json.Unmarshal(raw, &revisions); err != nil {
-		product.Close()
-		observation.Close()
 		return nil, fmt.Errorf("read KNMI file revisions: %w", err)
 	}
 	masked, err := product.WithDomainMask(observation,
 		revisions[product.Source.Name], revisions[observation.Source.Name])
 	if err != nil {
-		product.Close()
-		observation.Close()
 		return nil, err
 	}
 	grid, err := weather.KNMI(product, masked)
 	if err != nil {
-		product.Close()
-		observation.Close()
 		return nil, err
 	}
+	ownProduct, ownObservation = false, false
 	return &snapshot{grid: grid, product: product, observation: observation}, nil
 }
 
@@ -174,7 +179,7 @@ func (cmd *tripCmd) Run(host runContext) error {
 		return err
 	}
 
-	fmt.Fprintf(stdout, "departure=%s travel=%s\n", departure.Format(time.RFC3339), result.TotalDuration)
+	fmt.Fprintf(stdout, "departure=%s travel=%s\n", formatTime(departure), result.TotalDuration)
 	switch {
 	case !result.Estimate:
 		fmt.Fprintf(stdout, "no-estimate coverage=0.0%% covered=0s total=%s\n  the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride\n", result.TotalDuration)
@@ -186,7 +191,7 @@ func (cmd *tripCmd) Run(host runContext) error {
 		fmt.Fprintf(stdout, "rain=%.2fmm wet=%s peak=%.1fmm/h\ncoverage=%.1f%% covered=%s total=%s partial: every metric describes the covered portion only\n",
 			result.RainMM, result.WetDuration, result.PeakRateMMPerHour, coverage, result.CoveredDuration, result.TotalDuration)
 	}
-	fmt.Fprintf(stdout, "forecast reference=%s age=%s\n", result.ReferenceTime.Format(time.RFC3339), result.ForecastAge)
+	fmt.Fprintf(stdout, "forecast reference=%s age=%s\n", formatTime(result.ReferenceTime), result.ForecastAge)
 	for _, line := range result.Provenance {
 		fmt.Fprintf(stdout, "  %s\n", line)
 	}
@@ -216,6 +221,14 @@ func readLimited(path string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("%s is larger than the %d byte limit", path, limit)
 	}
 	return data, nil
+}
+
+// formatTime prints an instant with every nanosecond the input carried: an
+// off-grid latest departure a fraction of a second from a grid candidate must
+// not print as the same departure, and RFC 3339 accepts sub-second input.
+// For a whole second it is identical to time.RFC3339.
+func formatTime(at time.Time) string {
+	return at.Format(time.RFC3339Nano)
 }
 
 // parseTime reads an RFC 3339 instant; "now" resolves to the clock.

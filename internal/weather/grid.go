@@ -45,9 +45,20 @@ type Grid struct {
 	Reference  time.Time
 	Sources    []string
 
-	// decoded holds each step's samples once read, indexed like Steps.
-	decoded [][]uint16
+	// decoded holds each step's samples once read, indexed like Steps;
+	// cachedBytes counts what they occupy so the total stays bounded by the
+	// limit below rather than by whatever a file declares its grid to be.
+	decoded     [][]uint16
+	cachedBytes int
 }
+
+// maxCachedBytes bounds what a Grid retains. The verified KNMI product needs
+// 25.5 MiB of samples for its 25 steps of 765x700 cells, which fits with room
+// to spare; a file claiming a far larger grid than it is cannot push the
+// process past this ceiling by being read. Past the limit a step is decoded
+// again on each visit, which is what the adapter did before a departure
+// comparison made the repeat cost visible.
+const maxCachedBytes = 48 << 20
 
 func (g *Grid) At(position forecast.Coordinate, at time.Time) (forecast.Sample, error) {
 	index := g.stepAt(at)
@@ -73,7 +84,10 @@ func (g *Grid) At(position forecast.Coordinate, at time.Time) (forecast.Sample, 
 		if err != nil {
 			return forecast.Sample{}, err
 		}
-		g.decoded[index], cells = read, read
+		cells = read
+		if size := len(read) * 2; g.cachedBytes+size <= maxCachedBytes {
+			g.decoded[index], g.cachedBytes = read, g.cachedBytes+size
+		}
 	}
 
 	east, north := g.Projection.Forward(position.Latitude, position.Longitude)
