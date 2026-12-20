@@ -1,0 +1,543 @@
+# RainVector — Technical Design
+
+| | |
+| --- | --- |
+| Status | Draft / proposed architecture |
+| Revision | 0.4 |
+| Date | 2026-12-20 |
+| Initial market | Netherlands; extensible to other regions |
+| Primary clients | Android, OsmAnd companion integration, CLI |
+| Languages | Go (core and backend), Kotlin (Android) |
+| Licensing | MIT |
+| Backend deployment | Kubernetes via Helm; external S3-compatible object storage |
+| Planned distribution | GitHub Releases; Android inclusion in the main F-Droid repository (later) |
+
+## 1. Overview
+
+RainVector is an open-source, privacy-first weather-aware routing system. It estimates the precipitation a traveler will encounter at different locations and times along a planned journey, then recommends departure times that minimize rain exposure. Cycling and regular commuting are the initial use cases; the forecasting engine is deliberately independent of transport mode, navigation application and weather provider.
+
+Unlike a destination forecast or an animated radar map, RainVector evaluates a **timed route** against a spatial and temporal weather forecast. The initial product evaluates an existing route, rather than calculating a route from a road network.
+
+> Weather data travels to the user. The user's journey never travels to the server.
+
+The optional Go backend downloads, normalizes, caches and distributes public weather data. Users may instead bypass it entirely and retrieve forecasts directly from KNMI using their own API key entered in the app, subject to provider terms. The same Apache-licensed Go core can run in a CLI, on Android via gomobile, or in third-party applications. Route calculations take place on the device by default; the public server does not expose a route evaluation endpoint.
+
+## 2. Goals and scope
+
+### Functional requirements
+
+- Import GPX tracks and routes, including optional timing information; accept timed route geometry through the library API.
+- Estimate travel time from an explicit speed or a supplied segment timing model.
+- Compute precipitation intensity along the route, accumulated precipitation exposure, wet travel time and peak sampled intensity.
+- Compare candidate departure times within a user-defined window and recommend a suitable departure.
+- Display forecast coverage, age, source and uncertainty limitations; distinguish missing data from dry conditions.
+- Cache weather locally and recalculate routes offline while downloaded forecasts remain valid.
+- Offer an explicit choice of hosted cache, self-hosted cache or direct provider access with a user-supplied API key. Self-hosted mode must accept a user-configured cache server base URL in the app, without requiring a custom build. Direct mode must not contact a RainVector server, including for configuration or fallback.
+- Support saved commuting routes on Android and integrate with OsmAnd without requiring a fork.
+- Provide a documented, reusable Go library and self-hostable weather distribution service.
+
+### Non-functional requirements
+
+- No mandatory accounts, telemetry, Google Play Services or remote route uploads.
+- Support Android distributions such as CalyxOS; design for eventual GitHub Releases and main-repository F-Droid distribution from the first dependency selection.
+- Deterministic calculations for a given route, forecast snapshot and configuration.
+- Versioned weather data formats, provider-independent domain models and bounded resource usage.
+- Reproducible builds, test fixtures, observability and clear software/data licensing.
+
+### Non-goals for the MVP
+
+- Turn-by-turn navigation, road network routing or automatic rain-aware rerouting.
+- Real-time GPS tracking, persistent background navigation or push notifications.
+- Generating proprietary radar forecasts or training a meteorological model.
+- Guaranteed dry journeys, emergency weather warnings or safety-critical navigation.
+- Global coverage, mandatory Kubernetes, databases, user profiles or cloud synchronization.
+
+## 3. Architecture
+
+```mermaid
+flowchart TD
+    KNMI[KNMI radar forecast] --> ING
+    OTHER[Other weather providers - future] --> ING
+    subgraph SERVER[Go weather backend - AGPL]
+        ING[Provider ingestion] --> NORM[Decode and normalize]
+        NORM --> PUB[Validate and publish immutable snapshots]
+    end
+    PUB --> S3[S3-compatible object storage]
+    S3 --> HTTP[HTTPS distribution / optional CDN]
+    HTTP --> CACHE
+    KNMI -->|Direct mode: personal API key| DIRECT
+    subgraph DEVICE[User device - Apache-2.0]
+        DIRECT[Direct provider client / HDF5 decoder] --> CACHE
+        CACHE[Local weather cache] --> CORE[Go forecasting engine]
+        GPX[GPX / timed route] --> CORE
+        OSM[OsmAnd integration] --> CORE
+        CORE --> UI[Android UI / CLI / widgets]
+    end
+```
+
+### Component responsibilities
+
+| Component | Responsibility | Must not do |
+| --- | --- | --- |
+| Core | Grid decoding, coordinate transforms, interpolation, route timing, exposure and departure optimization | Depend on network services, Android, or AGPL server packages |
+| Provider adapters (Apache-2.0) | Fetch provider datasets, decode and normalize raw weather data, share logic between server and clients | Depend on AGPL server infrastructure or receive route information |
+| Server | Scheduled ingestion, operator credentials, publication, health and metrics | Receive GPX, routes, GPS coordinates, departure preferences or client API keys |
+| CLI | Download/cache forecasts, import GPX, run the core and display results | Require an account or a hosted RainVector instance |
+| Mobile bindings | Small Go-to-Java interface; marshal inputs and outputs | Duplicate forecasting algorithms |
+| Android | Local storage, downloads, UI, permissions and scheduling | Upload routes or add mandatory analytics |
+| OsmAnd adapter | Exchange locally available route information and display results | Assume undocumented navigation APIs are stable |
+
+The public server is a distribution service, not a routing service. A third party may independently embed the core in a server-side application, but that is not the first-party client architecture.
+
+## 4. Weather sources and ingestion
+
+### 4.1 Primary provider: KNMI
+
+The initial dataset is `radar_forecast`, version `2.0` [1].
+
+| Property | Value |
+| --- | --- |
+| Coverage | Netherlands and surrounding radar domain |
+| Spatial resolution | 1 km x 1 km |
+| Forecast steps | 25, from +0 to +120 minutes |
+| Temporal spacing | 5 minutes |
+| Quantity | Precipitation accumulation over five minutes |
+| Format | HDF5 |
+| Projection | Polar stereographic; use the exact dataset CRS |
+| Forecast method | Operational pySTEPS implementation |
+| Data licence | CC BY 4.0 |
+
+KNMI publishes a deterministic nowcast, not a calibrated probability of remaining dry. Forecast skill degrades with lead time. A two-hour horizon also limits the set of departure times that can be compared for long journeys.
+
+The source CRS is documented as `+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378137 +b=6356752 +x_0=0 +y_0=0 +units=km`. The ingestion implementation must verify grid origin, axis direction, cell-center convention, dimensions, time interval semantics, scaling and missing-value codes against actual files and upstream documentation. Do not infer the grid from the bounding rectangle alone.
+
+### 4.2 Ingestion workflow
+
+1. Subscribe to the KNMI Notification Service (MQTT over TLS) for new or updated files [2].
+2. Use the Open Data API to resolve a temporary download URL and retrieve the source HDF5 file [3].
+3. Deduplicate events, bound download size and decode into a staging snapshot.
+4. Apply source scaling and masks. Convert decoded five-minute accumulation to average mm/h by multiplying by 12, preserving the actual interval semantics.
+5. Validate metadata, projection, data dimensions, timestamps and value ranges.
+6. Encode the normalized grid; publish immutable content before atomically updating the latest manifest.
+7. On restart or reconnect, reconcile with the newest available file. Use bounded, infrequent fallback polling with backoff and jitter; respect KNMI quotas and fair-use requirements.
+
+The backend retains the last valid snapshot if ingestion fails. Stale data remains explicitly marked; it must never be treated as a fresh forecast. For hosted and self-hosted deployments, API keys are supplied by the operator through a secret file or environment variable. Never embed operator keys in distributed clients, logs or public manifests. KNMI recommends server-side caching for public applications [4][14]. Direct mode uses only a key personally supplied by the user at runtime, never an embedded or shared project credential.
+
+### 4.3 Weather access modes and direct provider access (bring your own API key)
+
+Direct mode is a required client capability, planned for the Android MVP alongside cached distribution. It eliminates the dependency on RainVector infrastructure without moving any route processing off-device.
+
+| Mode | Weather retrieval | Credential owner | Route calculation |
+| --- | --- | --- | --- |
+| Hosted cache (default proposal) | Public RainVector distribution endpoint | Server operator | Local |
+| Self-hosted cache | User-configured cache base URL (HTTPS) | Instance operator | Local |
+| Direct / BYOK | KNMI Open Data API and provider-issued download URL | Individual user | Local |
+
+- Present these modes in onboarding and settings. Direct mode accepts a personal Open Data API key, provides a link to KNMI registration/documentation, validates credentials without sending them to any RainVector service, and permits replacing or deleting the key. No RainVector account is required.
+- Store the key in app-private storage encrypted with an Android Keystore-backed key; exclude credentials from backup, exports, logs, crash reports and analytics. Never embed credentials in source code or release artifacts. CLI users may use an environment variable or protected credential file.
+- Query fixed dataset identifiers rather than coordinates. Use the provider API to resolve a download URL and fetch only new files; cache source file identifiers and the last usable normalized snapshot. Authenticate only to the intended KNMI API host; never forward authorization headers to a signed download URL or an unrelated redirect. Validate HTTPS URLs and redact temporary URLs.
+- Refresh on demand or during active use, with deduplication, bounded retries, quota awareness and exponential backoff; respect HTTP 429 and Retry-After when supplied. Avoid continuous background polling; evaluate the Notification Service only if appropriate for mobile lifecycle and user-supplied notification credentials. Support Wi-Fi-only refresh and explicit stale/expired states.
+- Use the shared Apache-2.0 provider decoder to normalize HDF5 on the device. Apply the same resource limits, validation and attribution as server ingestion. Benchmark download size, memory, CPU and battery use on actual Android hardware.
+- Do not silently fall back to the hosted cache on failure. Show authentication, quota, network or decoding errors and let users explicitly switch modes. Offline evaluation remains available while cached coverage permits it.
+- Direct mode exposes IP address, request timing and the personal API key to KNMI, but no route, GPS coordinates, destination or travel schedule. Explain this distinction in the privacy notice.
+
+**Provider-policy gate:** KNMI's FAQ discourages use of keys in public mobile apps, and its fair-use policy explicitly prohibits embedding keys in distributed clients and sharing personal credentials [4][14]. User-entered personal keys are distinct from distributing a developer key, but the acceptability of this specific direct-client pattern at scale must be confirmed with KNMI before public release. The direct mode is an explicit design requirement, not an assertion of provider approval. If approval or a compatible data access method cannot be established, disclose the blocker and keep self-hosted caching available; do not silently substitute hosted access.
+
+#### 4.3.1 User-configurable self-hosted cache
+
+Self-hosted cache mode is a first-class Android MVP feature. Users must be able to enter, edit, test and save their own cache server base URL during onboarding or in settings, without rebuilding the app or registering with the public service. The instance operator manages the weather provider credentials; the client does not require a KNMI key in this mode.
+
+- Accept user-supplied HTTPS base URLs, including custom domains, ports and deployment path prefixes (for example, `https://weather.example.org/rainvector/`). Reject malformed URLs, embedded credentials, query strings and fragments. Normalize the trailing slash and resolve API paths relative to the configured base URL, preserving any path prefix.
+- Provide an explicit **Test connection** action that fetches `api/v1/catalog.json` from the configured base URL and verifies supported protocol versions and available coverage. Report TLS, DNS, authentication, incompatibility and connectivity errors clearly. Require normal TLS certificate validation; never silently disable it.
+- Use the selected base URL for all cache requests. Resolve manifest object references against the same base URL; reject cross-origin redirects or object references in the MVP. Operators using a CDN or reverse proxy must expose compatible paths under the configured origin. Never transmit provider API keys to a cache server.
+- Persist the custom URL locally and allow switching between hosted, self-hosted and direct modes at any time. Namespace cached manifests and weather snapshots by source/endpoint to avoid mixing data or freshness metadata when switching. Keep saved routes independent of the selected weather source.
+- In self-hosted mode, do not contact the public RainVector cache for discovery, configuration, updates to forecast data or fallback. A connection failure must leave the selected URL unchanged, clearly mark stale cached forecasts, and allow explicit retry or mode switching. No public-service availability check is required.
+- The CLI and reusable client configuration should expose an equivalent cache base URL setting. Document a working Helm ingress example, including deployment below a reverse-proxy path prefix.
+
+For the MVP, HTTPS is required; support for plain HTTP on trusted private networks or additional cache authentication mechanisms is a separate design decision. The public cache URL is a default only for the explicitly selected hosted mode.
+
+### 4.4 Provider extensibility
+
+Future providers may include Open-Meteo for longer forecast horizons, and other national radar products. They may use different projections, resolutions, forecast intervals and licensing/access terms. A provider adapter normalizes metadata and units; the core handles multiple forecast sources without assuming the KNMI layout.
+
+Open-Meteo is a candidate, not an MVP dependency. Verify API usage, redistribution, attribution and hosting terms before selecting a specific product or endpoint [5]. Avoid client requests containing precise route coordinates; fetch fixed regional products through the distribution layer instead. If longer-term forecasts are blended in later, preserve their provenance and distinguish the lower-resolution model forecast from radar nowcasts.
+
+## 5. Weather distribution protocol
+
+### 5.1 Data model
+
+An immutable forecast snapshot contains:
+
+- Provider and source dataset/version; original source file identifier and attribution.
+- Forecast reference time, publication time and valid interval(s), in UTC.
+- Variable definitions and units; grid CRS, affine transform, dimensions and axis order.
+- A time-major precipitation array and explicit no-data representation.
+- Schema version, payload encoding, byte order, checksum and decoded size.
+
+The initial proposal is a small JSON manifest plus a compressed binary payload containing `uint16` quantized precipitation rates and a reserved no-data sentinel. Define scale, offset, quantization bounds and sentinel in the format specification. Use a standard compression codec (Zstandard is a candidate), with deterministic encoding and golden test vectors. The format is Apache-2.0 documented and independently implementable; the weather data retains its original licence.
+
+A native projected grid avoids needless resampling and loss of precision. The client transforms WGS84 route coordinates to grid space. Any reprojection introduced later must be tested against a reference implementation.
+
+### 5.2 HTTP interface (proposed)
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/v1/catalog.json` | Available providers and fixed coverage regions |
+| GET | `/api/v1/forecasts/{provider}/{region}/latest.json` | Manifest for newest validated snapshot |
+| GET | `/api/v1/objects/{sha256}.bin.zst` | Immutable compressed weather object |
+| GET | `/healthz` | Process liveness |
+| GET | `/readyz` | Whether an acceptably fresh snapshot is available |
+| GET | `/metrics` | Operator-only Prometheus metrics |
+| GET | `/source` | Corresponding server source and deployed revision |
+
+Manifest example (illustrative, not a finalized schema):
+
+```json
+{
+  "schemaVersion": 1,
+  "provider": "knmi",
+  "dataset": "radar_forecast/2.0",
+  "region": "nl",
+  "referenceTime": "2026-12-20T12:00:00Z",
+  "validUntil": "2026-12-20T14:00:00Z",
+  "stepSeconds": 300,
+  "stepCount": 25,
+  "variable": "precipitation_rate",
+  "unit": "mm/h",
+  "encoding": "rainvector-grid-v1+zstd",
+  "object": "api/v1/objects/<sha256>.bin.zst",
+  "attribution": "KNMI, CC BY 4.0"
+}
+```
+
+All API paths above are relative to the configured cache base URL (the leading slash denotes the root of the RainVector API deployment, not necessarily the origin root). Manifest object references must be relative to that same base; the illustrative schema uses `api/v1/objects/<sha256>.bin.zst` without a leading slash to preserve deployment prefixes. The complete schema will additionally define grid metadata, interval boundaries, checksums and safe decoding limits. Clients use conditional GET (ETag) for manifests and immutable cache headers for content-addressed objects. Publish manifest updates only after all referenced objects are available. Retain prior objects long enough for in-flight downloads and clients with older manifests. The public data paths map to S3 object keys and may be served through the Go HTTP service or a configured HTTPS origin/CDN. Health, metrics and source endpoints belong to the service, not the bucket.
+
+### 5.3 Privacy versus bandwidth
+
+Start with a single fixed Netherlands region, not route-specific tiles. Consider additional predefined regions only if measured payload size and bandwidth warrant it. Region requests expose approximate area of interest and request timing; they do not carry the route itself. Avoid individualized URLs, identifiers and coordinate query parameters.
+
+For an illustrative grid of 700 x 765 cells and 25 time steps, the uncompressed payload is approximately 25.5 MiB at 16 bits per sample, or 51.1 MiB at 32 bits. These are sizing assumptions, not verified KNMI dimensions. At five-minute updates, blindly transferring every snapshot could consume substantial mobile data. Measure real compressed payload sizes first; refresh on demand or during active use, and offer Wi-Fi-only background refresh. Investigate fixed-region cropping or chunking only when necessary.
+
+## 6. Forecasting engine
+
+### 6.1 Domain interface
+
+The core is a pure Go library with no HTTP or filesystem dependencies in the calculation path. Network clients and file readers are adapters. A proposed interface is:
+
+```go
+package forecast
+
+import (
+    "context"
+    "time"
+)
+
+type Coordinate struct {
+    Latitude  float64
+    Longitude float64
+}
+
+type RoutePoint struct {
+    Position Coordinate
+    Offset   time.Duration // elapsed time from departure
+}
+
+type Route struct {
+    Points []RoutePoint
+}
+
+type Sample struct {
+    RateMMPerHour float64
+    Available     bool
+}
+
+type Forecast interface {
+    At(Coordinate, time.Time) (Sample, error)
+}
+
+type Options struct {
+    WetThresholdMMPerHour float64
+    SampleInterval        time.Duration
+}
+
+type Exposure struct {
+    RainMM           float64 // precipitation depth along the moving trajectory
+    WetDuration      time.Duration
+    PeakRateMMPerHour float64
+    CoveredDuration  time.Duration
+    TotalDuration    time.Duration
+}
+
+func Evaluate(ctx context.Context, route Route, departure time.Time,
+    weather Forecast, opts Options) (Exposure, error) {
+    // Implementation omitted in this design draft.
+    panic("not implemented")
+}
+```
+
+The eventual API should include snapshot provenance and segment-level results. Go interfaces may be richer than the mobile binding surface. All input validation, coverage semantics and cancellation behavior must be documented.
+
+### 6.2 Route timing
+
+- Parse GPX tracks/routes locally. Do not silently connect unrelated track segments; require explicit selection or a defined gap policy.
+- Use segment travel durations when supplied. Existing recorded timestamps may be converted to relative timing only with user intent; historical absolute timestamps must not be used as future departure times.
+- Otherwise estimate elapsed time using cumulative geodesic distance and user-specified average speed. Support a timed route with nonuniform speeds and stops from the start.
+- Interpolate the route by elapsed time. Start with a proposed 30-second integration interval, subdividing further if spatial movement exceeds 250 m. Include the exact trip end and reject invalid or unbounded inputs.
+
+### 6.3 Weather sampling and exposure
+
+1. Convert each sampled route position from WGS84 to the forecast CRS.
+2. Locate its grid cell and interpolate spatially (bilinear interpolation where supported).
+3. Select the corresponding forecast time interval. Because KNMI values describe accumulated precipitation over intervals, use interval-aware piecewise-constant rates for the MVP rather than assuming instantaneous values. Validate which interval each lead time describes.
+4. Integrate over the trip, splitting at forecast interval boundaries where practical. The sampled midpoint of each subinterval determines its precipitation rate.
+5. Treat out-of-grid, out-of-time and masked samples as unknown. Do not fill missing grid cells with zero. Use a documented conservative policy for interpolation near masks.
+
+For integration subintervals `i` with duration `dt_i` in seconds and rate `r_i` in mm/h:
+
+```
+Rain depth (mm) = sum(r_i * dt_i / 3600) over covered intervals
+Wet time (s)    = sum(dt_i where r_i >= wet_threshold)
+Peak rate       = max(r_i) over covered intervals
+Coverage        = sum(covered dt_i) / total journey duration
+```
+
+This rain depth is a comparative meteorological exposure metric, not the physical amount of water collected by the cyclist or clothing. Wind, clothing, shelter and speed affect actual wetness. When coverage is incomplete, all rain metrics describe only the covered portion; the UI labels them accordingly.
+
+### 6.4 Departure optimization
+
+For each candidate departure in `[earliest, latest]`, run the same evaluation against one immutable weather snapshot. Proposed default spacing: five minutes, configurable down to one minute. Rank fully covered candidates by accumulated rain depth, then wet duration and delay. Expose a configurable delay penalty later, rather than hard-coding a trade-off between minutes and millimeters.
+
+Never rank incomplete forecasts as if unknown intervals were dry. If no candidate is fully covered, present the known portion and coverage, but do not claim a best full-trip departure. Offer a shorter window or wait for a new snapshot; later a validated longer-horizon provider can extend coverage.
+
+For example, a 50 km route at 28 km/h takes roughly 107 minutes. With a fresh two-hour forecast, only about 13 minutes of departure flexibility are fully covered; forecast age reduces that further. A 60-minute departure search does not create another hour of forecast data.
+
+With preprojected route coordinates and immutable grids, candidate evaluations are inexpensive. Optimize allocations and parallelism after profiling; avoid goroutines per individual weather sample.
+
+## 7. Android and OsmAnd
+
+### 7.1 Android application
+
+Kotlin and Jetpack Compose provide the native UI. Compile the Go core into an Android Archive through `gomobile bind` [6]; use a small wrapper accepting supported types such as strings, byte arrays and primitive values. Batch route evaluations across the language boundary and execute them off the UI thread.
+
+```sh
+gomobile bind -target=android -o android/app/libs/rainvector.aar ./mobile
+```
+
+The command is illustrative; module paths and pinned build tooling are to be established. The Android SDK/NDK and Java toolchain are required even if the core itself has no CGO dependencies beyond the mobile binding mechanism.
+
+Initial screens: GPX import through the Storage Access Framework; route overview and speed/departure settings; forecast timeline with rain exposure, coverage and source age; candidate departure comparison; local saved routes and provider/download settings (hosted, self-hosted with an editable cache base URL and connection test, or direct with a personal API key). No location permission is needed for manually imported routes. Live navigation is a later opt-in feature with explicit permission and Android foreground-service lifecycle handling.
+
+Store routes and cached weather in app-private storage. Exclude sensitive route data from Android cloud backup by default. Allow deleting routes, history and cache. Avoid persistent GPS history, Google-dependent libraries and unnecessary permissions.
+
+### 7.2 OsmAnd integration
+
+Use an independent companion app and documented OsmAnd Android AIDL/intent API [7][8]. Existing interfaces support several navigation interactions, GPX import and custom widgets. The first implementation does **not** rely on extracting complete active route geometry directly from OsmAnd; that capability has not been established.
+
+Integration milestones:
+
+1. Import a GPX exported/shared by OsmAnd; evaluate locally.
+2. Optionally hand the selected route back to OsmAnd for navigation.
+3. Prototype AIDL widgets for upcoming rain and predicted exposure, plus relevant navigation callbacks. Validate permissions, connection lifetime and support across target OsmAnd builds.
+4. Investigate an upstream API for active route geometry and segment timings if existing APIs are insufficient. Keep GPX as a fallback.
+5. Recalculate for a changed route or actual progress in a future live-navigation mode.
+
+A native OsmAnd plugin is not the initial architecture: it would require upstream acceptance or maintenance of an integrated build and licensing review. The companion approach keeps RainVector useful independently of OsmAnd.
+
+## 8. Security, privacy and operations
+
+| Risk | Mitigation |
+| --- | --- |
+| Route disclosure | No route API; no route content in logging, analytics or crash reports; local evaluation and storage |
+| Metadata leakage | Fixed regions; no user IDs; minimize access logs and retention; document IP/request-time exposure including CDN logs |
+| Forecast tampering/corruption | HTTPS, content checksums, strict manifest validation; optional signed manifests if threat model requires them |
+| Malformed HDF5/GPX or compressed data | Limit input size, dimensions, samples and decompression; fuzz parsers; reject malformed data; avoid arbitrary URL fetches |
+| Credential exposure | Operator keys only on ingestion server; direct-mode user keys stored locally with Keystore-backed encryption; redact logs, isolate credential destinations and protect temporary download URLs |
+| Stale forecasts | Track reference time and coverage; retain last good snapshot with explicit stale state; alert operators |
+| Resource exhaustion | Cache limits, request timeouts, bounded work and download concurrency, CDN or rate limits for public distribution |
+| Misleading forecasts | Display unknown intervals, source and age; never guarantee dry travel or substitute for official warnings |
+
+### 8.1 Backend deployment: Kubernetes and S3-compatible storage
+
+The primary supported backend deployment is an OCI container installed through a Helm chart. An externally provisioned S3-compatible bucket is the durable store for normalized forecasts and manifests. The chart does not provision an object storage server or require AWS-specific services. A local development adapter may use the filesystem or an S3-compatible test service, but a production deployment does not require persistent Kubernetes volumes, a database, Redis or a message broker.
+
+- **Ingestion:** start with one active writer, running the KNMI MQTT subscription and reconciliation loop. Prevent overlapping publishers during rollout (initially use a single-replica Deployment with `Recreate`); introduce leader election only if required later.
+- **Distribution:** the Go HTTP service reads the published objects and exposes the stable public API. It may run independently as a horizontally scalable, read-only workload; a CDN or separate HTTPS origin can serve immutable data when needed. A single combined worker/service is acceptable initially.
+- **Storage:** configure endpoint URL, bucket, region/signing region, key prefix and path-style versus virtual-host addressing. Use a standard S3 client (AWS SDK for Go v2 is a candidate [13]), TLS and a provider-compatible credential mechanism. Keep write credentials with the publisher and grant serving components read-only access. Do not expose credentials or unrestricted bucket listing to clients.
+- **Publication:** write the content-addressed payload first, verify its integrity/availability, and only then replace the small `latest.json` object with a complete PUT. Never depend on filesystem rename semantics. Confirm read-after-write behavior and retry safely on the chosen S3 implementation; retain the previous manifest on failure. Single-writer ordering must prevent an older forecast from superseding a newer one.
+- **Retention:** retain referenced payloads for the configured client/cache grace period and clean up unreferenced objects after that interval; avoid expiring current manifests or their objects. Use lifecycle rules only where they preserve these guarantees. Persist nothing sensitive in the bucket.
+- **Caching:** short-lived or revalidated latest manifests; long-lived immutable payloads with ETags/checksums. Serve old snapshots explicitly as stale during upstream outages. Keep optional in-memory or bounded ephemeral cache for hot objects.
+
+Illustrative object keys (relative to a configurable prefix):
+
+```text
+v1/catalog.json
+v1/forecasts/knmi/nl/latest.json
+v1/objects/<sha256>.bin.zst
+```
+
+### 8.2 Helm chart
+
+Maintain a first-party chart in `deploy/helm/rainvector/`. The chart exposes configuration for the image tag/digest, S3 endpoint and bucket, existing Kubernetes Secrets for S3 and KNMI credentials (or workload identity where supported), provider settings, retention, resources, security context, service and optional ingress, and metrics. Do not place real secrets in Helm values or rendered ConfigMaps. Support a non-root container, read-only root filesystem with bounded temporary storage, dropped capabilities, health probes and optional NetworkPolicy and ServiceMonitor resources. Use a dedicated ServiceAccount; only request Kubernetes API access if a future coordination feature requires it.
+
+Helm CI should lint and render the chart, validate manifests, and exercise an end-to-end install against an S3-compatible test endpoint. Test restart recovery, object publication ordering, missing credentials, stale data and storage outages. The chosen S3 providers must pass integration tests; API compatibility is a requirement, not an assumption of identical behavior across implementations.
+
+### 8.3 Observability and self-hosting
+
+Track ingest success/failure, last successful reference time, processing duration, published payload size, age, and cache health. Use structured logging without user-specific identifiers. Liveness should remain independent of provider outages; readiness can signal that fresh data is unavailable. Publish a privacy notice explaining network metadata and any third-party infrastructure.
+
+Support hosted and self-hosted distribution endpoints, plus independent direct KNMI access as specified in section 4.3. Document the externally reachable cache base URL that users enter in the app, including any ingress path prefix; verify that the published catalog, manifests and object paths work through that URL. Kubernetes, Helm and S3 are deployment requirements for the caching backend only; direct-mode users do not need any RainVector infrastructure.
+
+## 9. Implementation and repository layout
+
+```text
+rainvector/
+├── LICENSES/
+│   ├── AGPL-3.0-or-later.txt
+│   └── Apache-2.0.txt
+├── core/                    # Apache-2.0; reusable Go module
+│   ├── go.mod
+│   ├── weather/             # Grid model, format, decoder, interpolation
+│   ├── route/               # GPX, geometry, timing
+│   └── forecast/            # Evaluation and departure optimization
+├── providers/               # Apache-2.0; shared Go module
+│   ├── go.mod
+│   └── knmi/                # API client, HDF5 decoding, normalization
+├── server/                  # AGPL-3.0-or-later; Go module
+│   ├── go.mod
+│   ├── cmd/rainvector-server/
+│   └── internal/
+│       ├── ingestion/knmi/
+│       ├── cache/
+│       ├── storage/        # S3-compatible object store
+│       └── distribution/
+├── cli/                     # Apache-2.0; Go module
+├── mobile/                  # Apache-2.0; gomobile wrapper/module
+├── android/                 # Apache-2.0; Kotlin / Gradle
+├── deploy/helm/rainvector/  # Apache-2.0; first-party Helm chart
+├── docs/                    # Apache-2.0; design and wire format
+├── testdata/                # Synthetic or separately attributed fixtures
+├── go.work
+├── REUSE.toml
+├── flake.nix
+├── flake.lock
+└── README.md
+```
+
+Separate modules clarify dependency and release boundaries: `server`, `cli` and `mobile` may depend on `core` and `providers`; neither permissive module nor the clients may import AGPL server implementation packages. `providers` may depend on `core`, not vice versa. Android consumes the mobile wrapper, shared provider adapters and public weather protocol, not the server module. Document versioning and CI checks for each module outside the workspace as well.
+
+### Technology choices
+
+| Area | Preferred approach |
+| --- | --- |
+| Backend HTTP | Go `net/http`, `log/slog` |
+| Object storage | S3-compatible API; evaluate AWS SDK for Go v2 |
+| Deployment | OCI image and first-party Helm chart |
+| HDF5 | Evaluate pure-Go `scigolib/hdf5` [9]; evaluate a freely licensed Android-compatible native fallback if necessary |
+| Projection | Evaluate a pure-Go stereographic transform against PROJ reference output |
+| GPX | Standard XML decoder or `gpxgo` after dependency review |
+| MQTT | Eclipse Paho Go client |
+| Compression | Standard interoperable Zstandard implementation, subject to benchmark |
+| Metrics | Prometheus Go client |
+| Android | Kotlin, Compose, gomobile, Android SDK/NDK |
+| Tooling | Nix flake for pinned development dependencies; pinned Go and Gradle tooling; OCI image |
+
+HDF5 decoding is server-side in cached modes and on-device in direct mode. A shared pure-Go decoder is preferred. If native dependencies are necessary, verify Android ABI support, F-Droid source-build feasibility, Apache-2.0 compatibility and resource limits before selection. Keep the forecast core independent of the raw provider decoder. A server-only fallback does not satisfy the direct-mode requirement.
+
+## 10. Licensing and contribution policy
+
+Use [REUSE](https://reuse.software/) and per-file SPDX identifiers (or `REUSE.toml` annotations where headers are impractical), include canonical licence texts, preserve upstream notices, and run `reuse lint` in CI. The server exposes a corresponding-source link tied to its exact deployed revision; operators of modified builds must provide the appropriate source, not merely a link to unmodified upstream code.
+
+All new dependencies, including transitive Go modules, Android/JVM libraries, Gradle plugins, native libraries and OsmAnd integration code, require a recorded licence and compatibility review. F-Droid eligibility is an additional constraint. Prefer permissive dependencies (Apache-2.0, MIT, BSD); reject proprietary or unknown-licence components from the Android build. Do not silently introduce a copyleft dependency that changes the licensing obligations of the permissive client.
+
+KNMI attribution accompanies redistributed forecast data and is visible in clients. Identify any normalization, quantization or reprojection as modifications. The software licences do not replace data licences or API terms.
+
+## 11. Test and release strategy
+
+- **Core unit tests:** constant-rate analytical cases, time boundaries, grid orientation, interpolation, projection, GPX timing, unknown data, zero-length/invalid routes and deterministic tie-breaking.
+- **Provider integration tests:** actual attributed KNMI fixtures compared with a trusted HDF5 decoder and PROJ coordinates; malformed data and masks; file updates and ingestion restart.
+- **Protocol tests:** golden payload vectors, independent version compatibility, checksums, interrupted publishing and decoding size limits.
+- **End-to-end tests:** simulated upstream -> server -> client cache -> evaluation; complete and partial coverage; offline calculation; stale snapshots.
+- **Privacy tests:** intercept client network requests during GPX import, calculation and saved route use; assert that no route coordinates, GPX, destination or travel time are transmitted. In direct mode assert zero RainVector endpoint requests (including failures), no credential leakage across redirects, and no secret in backups, logs or exports.
+- **Self-hosted-mode integration tests:** custom hostname, port and path-prefix URL handling; catalog validation; TLS and unavailable-server failures; endpoint persistence and switching; source-isolated caches; rejection of cross-origin object references/redirects; assert zero public RainVector cache requests even on failure.
+- **Direct-mode integration tests:** mock KNMI authentication, download URLs, duplicate files, HTTP 401/403/429, timeouts, malformed HDF5, key rotation/deletion and explicit mode switching; compare normalized output with server ingestion for the same source file.
+- **Mobile tests:** Android emulator and physical arm64 device, including a Google-free environment; AAR build, memory and battery profiling, OsmAnd version compatibility.
+- **Supply chain:** pinned dependency versions, `go test`, race detector, fuzzing, static analysis, dependency vulnerability scanning, SBOMs and licence checks. Publish signed release artifacts and provenance where practical.
+
+### 11.1 Distribution (planned for later)
+
+**GitHub Releases** is the initial planned public release channel once the project is ready for distribution. Use versioned source tags, signed Android APKs, CLI binaries for supported platforms, checksums, release notes, SBOMs and build provenance where practical. Publish the backend OCI image and packaged Helm chart in an OCI registry (GHCR is a candidate), with matching version references in the release notes. Protect signing keys and make the upstream APK signing strategy explicit. Users should be able to rebuild from the corresponding source tag without private dependencies or keys.
+
+**F-Droid (main repository)** is a later Android distribution target, not a prerequisite for the MVP. Dependency and build choices must nonetheless preserve eligibility from day one. F-Droid's Inclusion Policy and developer guidance [11][12] require a free-software application and dependencies, a public buildable source tree, and a free-software build toolchain. Apply the following project rules:
+
+- Review direct and transitive runtime and build dependencies, including Go modules linked into the AAR, Kotlin/JVM dependencies, Gradle plugins, native libraries and any map SDK. Record SPDX expressions and provenance; use licences recognized as free/open source under the policy and compatible with the project's own licences. Unknown, non-free or source-available-only licences are not acceptable for the F-Droid build.
+- Do not use proprietary Google Play Services, Firebase, Crashlytics, analytics, tracking or advertising SDKs. Preserve a fully functional Google-free build; no private service credentials or mandatory proprietary service dependency.
+- Build the Go AAR from tagged source during the Android build using pinned Go, gomobile and Android SDK/NDK tooling. Do not require a checked-in opaque AAR or download one from GitHub Releases. Prefer dependencies built from source or eligible freely licensed artifacts from repositories allowed by F-Droid. A trusted repository does not establish a dependency's licence.
+- Supply command-line build instructions, pinned dependency versions, verification metadata and the complete source needed to reconstruct the APK. Nix may support local development but must not be a mandatory proprietary or unavailable build dependency; validate a standalone F-Droid-compatible build environment.
+- Review asset licences and attribution, app metadata and Anti-Features, including the implications of any non-free service introduced later. Keep the forecast endpoint user-configurable without rebuilding the app, do not implement automatic executable updates, and preserve the self-hosted option. F-Droid acceptance and any Anti-Feature labels remain subject to maintainer review.
+- Add dependency-licence checks and SBOM generation to CI, with human review for newly introduced or ambiguous licences. Run F-Droid build/lint checks before submission. Prepare store metadata (e.g. Fastlane), a stable application ID, screenshots and a public issue tracker.
+- Plan signing explicitly: the main F-Droid repository normally signs its own builds; switching between differently signed upstream and F-Droid APKs may require reinstalling. Investigate F-Droid's reproducible-build route if retaining the upstream signing key is desired.
+
+F-Droid submission should follow a stable public release and satisfy the then-current inclusion policy, including any project maturity requirements. Recheck the policy before submission; no inclusion is guaranteed.
+
+### 11.2 Performance targets
+
+Provisional performance targets (measure before committing to them): evaluate a 50 km trip with 61 candidate departures in under one second on a representative Android device after decoding; avoid loading multiple full grids on mobile where possible; keep peak memory for a single illustrative forecast and evaluation below 150 MiB on the target device. Benchmark real datasets and compressed transfer size before fixing refresh frequency and regional partitioning.
+
+## 12. Delivery roadmap
+
+| Phase | Deliverable | Exit criteria |
+| --- | --- | --- |
+| 0 — Feasibility | Go KNMI HDF5 decoder and projection proof of concept | Actual file decoded correctly against reference tools; format and interval semantics verified |
+| 1 — Core / CLI | GPX evaluation, synthetic grids, departure optimizer | Analytical tests pass; missing coverage handled explicitly; offline CLI works |
+| 2 — Weather distribution / deployment | Ingestion service, versioned grid format, S3 storage, Helm chart, local client cache | Automated ingestion and safe manifest publishing; Helm installation and S3 restart recovery verified; route-free HTTP traffic |
+| 3 — Android | Kotlin UI, gomobile bindings, GPX import, hosted/self-hosted/direct provider modes and custom cache URL settings | Runs without Google Play Services; saved routes stay local; self-hosted mode works with a user-entered URL and no public-cache dependency; direct mode works without RainVector infrastructure; credentials protected; mobile performance measured; provider-policy gate resolved before public distribution |
+| 4 — OsmAnd | GPX handoff and AIDL integration | Supported version matrix and fallback established; at least one useful widget or callback integration |
+| 5 — Extensions | Longer-horizon providers, live recalculation, optional route alternatives | Provider terms validated; uncertainty and coverage behavior tested |
+| Later — Public distribution | GitHub Releases and OCI artifacts, then F-Droid submission | Tagged reproducible build instructions, signed release artifacts, licence audit and F-Droid-compatible source build; inclusion subject to review |
+
+A first useful CLI might look like this (proposed syntax):
+
+```sh
+rainvector forecast --gpx commute.gpx --speed 28 \
+  --departure now --optimize-window 15m --provider knmi
+```
+
+The CLI downloads the regional grid if necessary and performs all route calculations locally. A longer optimization window remains valid input, but candidates without full forecast coverage must be labeled incomplete.
+
+## 13. Open decisions and validation tasks
+
+| Decision / risk | Current position |
+| --- | --- |
+| HDF5 pure-Go support | Unverified with real KNMI files; first technical spike including Android decoder feasibility |
+| Direct provider access | Required BYOK mode; confirm KNMI policy for user-entered personal keys and validate mobile decoding, quotas and credential handling before release |
+| Grid metadata and interval semantics | Inspect actual source attributes and verify with upstream reference |
+| Distribution format | Proposed binary + JSON + Zstandard; finalize through benchmarks |
+| Whole-country download vs fixed regions | Whole country first; decide after real bandwidth measurements |
+| OsmAnd active route access | Unverified; GPX-first, then AIDL feasibility and possible upstream contribution |
+| Mobile bindings and F-Droid | Validate reproducible AAR and NDK build in a supported F-Droid build environment |
+| Forecast uncertainty | Deterministic nowcast initially; no invented rain probabilities; evaluate against observations later |
+| Longer trips | No full-journey optimum without full data coverage; evaluate regional model providers |
+| Hosting and retention | S3-compatible storage and Helm selected; validate provider consistency, retention and storage costs |
+| Public release channels | GitHub Releases and F-Droid planned for later; licence and toolchain compliance required now |
+| Project name and identifiers | RainVector working name; availability/trademark checks pending |
+
+## 14. References
+
+1. [KNMI radar forecast dataset 2.0](https://dataplatform.knmi.nl/dataset/radar-forecast-2-0) — dataset specification and licence.
+2. [KNMI Notification Service](https://developer.dataplatform.knmi.nl/notification-service) — MQTT subscriptions and authentication.
+3. [KNMI Open Data API](https://developer.dataplatform.knmi.nl/open-data-api) — file listing/download workflow and quotas.
+4. [KNMI developer FAQ](https://developer.dataplatform.knmi.nl/faq) — API key and caching guidance.
+5. [Open-Meteo](https://open-meteo.com/) — candidate supplementary weather provider.
+6. [Go mobile tooling](https://pkg.go.dev/golang.org/x/mobile/cmd/gomobile) — Android archive generation and binding interface.
+7. [OsmAnd API and SDK samples](https://osmand.net/docs/technical/osmand-api-sdk/) — supported integration approaches.
+8. [OsmAnd AIDL interface](https://github.com/osmandapp/OsmAnd/blob/master/OsmAnd-api/src/net/osmand/aidlapi/IOsmAndAidlInterface.aidl) — implementation reference; pin a revision for compatibility testing.
+9. [scigolib/hdf5](https://github.com/scigolib/hdf5) — candidate pure-Go decoder, not yet validated for this project.
+10. [MIT license](https://mit-license.org/), [REUSE specification](https://reuse.software/spec/).
+11. [F-Droid Inclusion Policy](https://f-droid.org/docs/Inclusion_Policy/) — software licences, dependencies, toolchain, anti-features and submission requirements.
+12. [F-Droid App Developer FAQ](https://f-droid.org/docs/FAQ_-_App_Developers/), [Submitting to F-Droid](https://f-droid.org/docs/Submitting_to_F-Droid_Quick_Start_Guide/), [Building Applications](https://f-droid.org/docs/Building_Applications/) — dependency and source-build guidance.
+13. [AWS SDK for Go v2 S3 client](https://github.com/aws/aws-sdk-go-v2/tree/main/service/s3) — candidate S3 client; verify compatibility with selected endpoints.
+14. [KNMI Fair Use Policy](https://developer.dataplatform.knmi.nl/fair-use) — personal credentials, public clients, caching, quotas and redistribution requirements.
+
+---
+
+This document records proposed engineering decisions, not a completed implementation. API examples, package layout, performance targets and encoding choices are subject to validation during the first development phases.

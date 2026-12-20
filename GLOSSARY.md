@@ -1,0 +1,78 @@
+# RainVector
+
+RainVector estimates the precipitation a traveler may encounter along a planned route and compares possible departure times.
+
+## Language
+
+### Route evaluation
+
+**Route**:
+An ordered path the traveler plans to follow, independent of when they leave. It may come with timing information.
+
+**Saved route**:
+A route the traveler chooses to keep for reuse, optionally with travel-time preferences. It does not record individual departures.
+
+**Timed route**:
+A route with elapsed travel times along its path, including any stops. It has no absolute departure time.
+
+**Trip**:
+A timed route placed in time by a specific departure.
+
+**Departure window**:
+The time range in which the traveler is willing to leave, including its earliest and latest times.
+
+**Candidate departure**:
+A start time within the departure window selected for evaluation against the same timed route as the other candidates.
+
+**Forecast snapshot**:
+A fixed version of a set of weather predictions. A provider correction creates a new snapshot; it does not change the snapshot used for an existing departure comparison.
+
+**Forecast reference time**:
+The time from which the provider measures forecast lead times. It does not change when a snapshot is published or downloaded.
+
+**Forecast interval**:
+The time span over which a forecast precipitation rate applies.
+
+**Forecast validity**:
+The times for which a snapshot contains predictions. Being within those times does not guarantee coverage at a particular location.
+
+**Forecast freshness**:
+Whether a forecast snapshot is recent enough to be considered current based on its reference time. A stale snapshot can still cover a trip.
+
+**Forecast provenance**:
+The identity of a snapshot's source forecast and the changes made to it before use or redistribution.
+
+**Coverage**:
+The portion of travel time for which the forecast gives a precipitation rate at the traveler's predicted position and time. A known zero rate is covered; missing data is not.
+
+**Rain depth**:
+The precipitation accumulated along the covered portion of a trip. It is not the amount of water that lands on the traveler.
+
+**Wet duration**:
+Travel time spent at or above the wet threshold on the covered portion of a trip.
+
+**Peak intensity**:
+The highest predicted precipitation rate encountered on the covered portion of a trip.
+
+**Departure recommendation**:
+A candidate departure selected from a comparison for which the forecast covers the entire trip. It is not a promise of a dry trip.
+
+### Weather access
+
+**Weather source**:
+The selected cache endpoint or weather provider from which forecasts are obtained.
+
+**Forecast region**:
+A fixed geographic area for which a weather product is distributed, independent of any route. A location in the region is not necessarily covered at every time.
+
+**Weather refresh**:
+A check for newer forecasts from the selected weather source, separate from evaluating a route.
+
+**Hosted cache**:
+RainVector's public service for distributing weather forecasts without receiving travel plans.
+
+**Self-hosted cache**:
+An independently operated RainVector-compatible forecast service selected by the user.
+
+**Direct access**:
+Retrieval of forecasts from the weather provider with the user's own credentials, without using a RainVector cache.
