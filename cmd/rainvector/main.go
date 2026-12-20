@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-// Command rainvector evaluates one planned trip against a locally available
+// Command rainvector evaluates planned trips against a locally available
 // forecast snapshot. It performs no network requests: weather arrives
 // through explicit refresh commands (issue #7+), and everything from GPX
-// parsing to exposure metrics happens on this machine (ADR 0001).
+// parsing to departure ranking happens on this machine (ADR 0001).
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -23,87 +24,152 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/weather"
 )
 
-type tripCmd struct {
-	GPX            string        `type:"existingfile" required:"" help:"GPX track or route file."`
-	Speed          float64       `required:"" help:"Average ground speed in km/h."`
-	Depart         string        `default:"now" help:"Departure time as RFC 3339, or now."`
-	Now            string        `default:"now" help:"Time the answer is given at, for forecast age."`
-	Forecast       string        `arg:"" type:"existingfile" help:"KNMI radar_forecast HDF5 file."`
-	Accumulation   string        `type:"existingfile" help:"Exact-time precipitation accumulation carrying the domain mask (ADR 0008)."`
-	Revisions      string        `type:"existingfile" help:"JSON map of KNMI Open Data revision records, required with --accumulation."`
+// routeFlags locate the path a command times and evaluates.
+type routeFlags struct {
+	GPX   string  `type:"existingfile" required:"" help:"GPX track or route file."`
+	Speed float64 `required:"" help:"Average ground speed in km/h."`
+}
+
+// timedRoute reads the geometry whole and times it at a steady speed.
+func (flags routeFlags) timedRoute() (forecast.TimedRoute, error) {
+	gpx, err := readLimited(flags.GPX, maxRouteBytes)
+	if err != nil {
+		return forecast.TimedRoute{}, err
+	}
+	geometry, err := route.FromGPX(gpx)
+	if err != nil {
+		return forecast.TimedRoute{}, err
+	}
+	return geometry.AtSpeed(flags.Speed)
+}
+
+// evaluationFlags are the measuring rules. They are shared because a
+// comparison that ranked candidates measured under different rules would be
+// ranking arithmetic, not weather.
+type evaluationFlags struct {
 	WetThreshold   float64       `default:"0.1" help:"mm/h at or above which travel counts as wet."`
 	SampleInterval time.Duration `default:"30s" help:"Midpoint integration step; split automatically at forecast interval boundaries."`
+	Now            string        `default:"now" help:"Time the answer is given at, for forecast age."`
+}
+
+func (flags evaluationFlags) options() (forecast.Options, error) {
+	now, err := parseTime(flags.Now)
+	if err != nil {
+		return forecast.Options{}, fmt.Errorf("--now: %w", err)
+	}
+	if flags.SampleInterval <= 0 {
+		return forecast.Options{}, fmt.Errorf("--sample-interval %v is not a positive duration", flags.SampleInterval)
+	}
+	if math.IsNaN(flags.WetThreshold) || math.IsInf(flags.WetThreshold, 0) || flags.WetThreshold < 0 {
+		return forecast.Options{}, fmt.Errorf("--wet-threshold %v is not a rate", flags.WetThreshold)
+	}
+	return forecast.Options{
+		WetThresholdMMPerHour: flags.WetThreshold,
+		SampleInterval:        flags.SampleInterval,
+		Now:                   now,
+	}, nil
+}
+
+// snapshotFlags name the files of one forecast. Nothing here fetches
+// anything: the files are already on this machine, placed there by an
+// explicit refresh (issue #7+).
+type snapshotFlags struct {
+	Forecast     string `arg:"" type:"existingfile" help:"KNMI radar_forecast HDF5 file."`
+	Accumulation string `type:"existingfile" help:"Exact-time precipitation accumulation carrying the domain mask (ADR 0008)."`
+	Revisions    string `type:"existingfile" help:"JSON map of KNMI Open Data revision records, required with --accumulation."`
+}
+
+// snapshot is a forecast decoded once and then only read. Every candidate of
+// a comparison reads this one object, so a refresh cannot move the basis of
+// comparison partway through (DESIGN.md 6.4).
+type snapshot struct {
+	grid        *weather.Grid
+	product     *knmi.File
+	observation *knmi.File
+}
+
+func (flags snapshotFlags) open() (*snapshot, error) {
+	product, err := openForecast(flags.Forecast)
+	if err != nil {
+		return nil, err
+	}
+	if flags.Accumulation == "" {
+		companion, _ := product.DomainMaskFilename()
+		return nil, fmt.Errorf("%s requires its domain mask: pass --accumulation with %s (ADR 0008)", product.Source.Name, companion)
+	}
+	observation, err := openForecast(flags.Accumulation)
+	if err != nil {
+		product.Close()
+		return nil, err
+	}
+	if flags.Revisions == "" {
+		product.Close()
+		observation.Close()
+		return nil, errors.New("pairing requires --revisions with KNMI Open Data file records")
+	}
+	raw, err := readLimited(flags.Revisions, maxRevisionsBytes)
+	if err != nil {
+		product.Close()
+		observation.Close()
+		return nil, err
+	}
+	var revisions map[string]knmi.FileRevision
+	if err := json.Unmarshal(raw, &revisions); err != nil {
+		product.Close()
+		observation.Close()
+		return nil, fmt.Errorf("read KNMI file revisions: %w", err)
+	}
+	masked, err := product.WithDomainMask(observation,
+		revisions[product.Source.Name], revisions[observation.Source.Name])
+	if err != nil {
+		product.Close()
+		observation.Close()
+		return nil, err
+	}
+	grid, err := weather.KNMI(product, masked)
+	if err != nil {
+		product.Close()
+		observation.Close()
+		return nil, err
+	}
+	return &snapshot{grid: grid, product: product, observation: observation}, nil
+}
+
+func (s *snapshot) Close() error {
+	first := s.product.Close()
+	second := s.observation.Close()
+	return errors.Join(first, second)
+}
+
+type tripCmd struct {
+	routeFlags
+	evaluationFlags
+	snapshotFlags
+
+	Depart string `default:"now" help:"Departure time as RFC 3339, or now."`
 }
 
 func (cmd *tripCmd) Run(host runContext) error {
 	stdout := host.stdout
-	now, err := parseTime(cmd.Now)
+	options, err := cmd.evaluationFlags.options()
 	if err != nil {
-		return fmt.Errorf("--now: %w", err)
+		return err
 	}
 	departure, err := parseTime(cmd.Depart)
 	if err != nil {
 		return fmt.Errorf("--depart: %w", err)
 	}
-	if cmd.SampleInterval <= 0 {
-		return fmt.Errorf("--sample-interval %v is not a positive duration", cmd.SampleInterval)
-	}
-	if math.IsNaN(cmd.WetThreshold) || math.IsInf(cmd.WetThreshold, 0) || cmd.WetThreshold < 0 {
-		return fmt.Errorf("--wet-threshold %v is not a rate", cmd.WetThreshold)
-	}
-	gpx, err := readLimited(cmd.GPX, maxRouteBytes)
+	timed, err := cmd.routeFlags.timedRoute()
 	if err != nil {
 		return err
 	}
-	geometry, err := route.FromGPX(gpx)
+	snap, err := cmd.snapshotFlags.open()
 	if err != nil {
 		return err
 	}
-	timed, err := geometry.AtSpeed(cmd.Speed)
-	if err != nil {
-		return err
-	}
+	defer snap.Close()
 
-	product, err := openForecast(cmd.Forecast)
-	if err != nil {
-		return err
-	}
-	defer product.Close()
-	if cmd.Accumulation == "" {
-		companion, _ := product.DomainMaskFilename()
-		return fmt.Errorf("%s requires its domain mask: pass --accumulation with %s (ADR 0008)", product.Source.Name, companion)
-	}
-	observation, err := openForecast(cmd.Accumulation)
-	if err != nil {
-		return err
-	}
-	defer observation.Close()
-	if cmd.Revisions == "" {
-		return fmt.Errorf("pairing requires --revisions with KNMI Open Data file records")
-	}
-	raw, err := readLimited(cmd.Revisions, maxRevisionsBytes)
-	if err != nil {
-		return err
-	}
-	var revisions map[string]knmi.FileRevision
-	if err := json.Unmarshal(raw, &revisions); err != nil {
-		return fmt.Errorf("read KNMI file revisions: %w", err)
-	}
-	masked, err := product.WithDomainMask(observation,
-		revisions[product.Source.Name], revisions[observation.Source.Name])
-	if err != nil {
-		return err
-	}
-	grid, err := weather.KNMI(product, masked)
-	if err != nil {
-		return err
-	}
-
-	result, err := forecast.Evaluate(context.Background(), timed, departure, grid, forecast.Options{
-		WetThresholdMMPerHour: cmd.WetThreshold,
-		SampleInterval:        cmd.SampleInterval,
-		Now:                   now,
-	})
+	result, err := forecast.Evaluate(context.Background(), timed, departure, snap.grid, options)
 	if err != nil {
 		return err
 	}
@@ -172,7 +238,8 @@ type runContext struct{ stdout io.Writer }
 // whole tool is testable without touching os.Stdout or the exit code.
 func run(args []string, stdout io.Writer) error {
 	var cli struct {
-		Trip tripCmd `cmd:"" help:"Evaluate one GPX route and departure against a local forecast snapshot."`
+		Trip    tripCmd    `cmd:"" help:"Evaluate one GPX route and departure against a local forecast snapshot."`
+		Compare compareCmd `cmd:"" help:"Compare candidate departures in a window against one local forecast snapshot."`
 	}
 	parser, err := kong.New(&cli,
 		kong.Name("rainvector"),

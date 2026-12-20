@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+// TestCompareRecommendsAFullyCoveredDeparture: a window whose candidates all
+// sit inside the forecast's horizon yields a recommendation, and the window
+// is enumerated from the earliest departure with the requested spacing right
+// up to the latest — including the last one when it falls off the grid
+// (story 17). One snapshot answers the whole comparison, so one reference
+// time and one age appear in the answer.
+func TestCompareRecommendsAFullyCoveredDeparture(t *testing.T) {
+	var stdout bytes.Buffer
+	if err := run(compare(t, compareFlags{
+		earliest: "2026-12-13T06:00:00Z",
+		latest:   "2026-12-13T07:47:30Z",
+		spacing:  "15m",
+		now:      "2026-12-13T06:00:00Z",
+	}), &stdout); err != nil {
+		t.Fatalf("compare: %v\n%s", err, stdout.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"window=2026-12-13T06:00:00Z..2026-12-13T07:47:30Z spacing=15m0s",
+		"candidates=9",
+		"reference=2026-12-13T06:00:00Z", "age=0s", "fresh",
+		"departure=2026-12-13T07:47:30Z",
+		"coverage=100.0%", "complete",
+		"recommend departure=",
+		"RAD_NL25_RAC_FM_202612130600.h5",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output misses %q:\n%s", want, out)
+		}
+	}
+	// Every candidate is listed, and no candidate is cut short of the
+	// latest departure the traveler asked about.
+	if got := strings.Count(out, "\n  departure="); got != 9 {
+		t.Errorf("listed %d candidates, want 9:\n%s", got, out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "  departure=") && !strings.Contains(line, "complete") {
+			t.Errorf("a candidate was not fully covered, so the window cannot recommend one:\n%s", out)
+		}
+	}
+}
+
+// TestCompareMarksAStaleButCoveringSnapshot (story 25): age is measured from
+// the provider's forecast reference time, and passing the freshness limit
+// marks the answer stale without withdrawing a recommendation the snapshot
+// still earns — every candidate here ends well inside the two-hour horizon.
+func TestCompareMarksAStaleButCoveringSnapshot(t *testing.T) {
+	var stdout bytes.Buffer
+	if err := run(compare(t, compareFlags{
+		earliest: "2026-12-13T06:00:00Z",
+		latest:   "2026-12-13T06:30:00Z",
+		spacing:  "15m",
+		now:      "2026-12-13T08:00:00Z",
+		stale:    "1h",
+	}), &stdout); err != nil {
+		t.Fatalf("compare: %v\n%s", err, stdout.String())
+	}
+	stale := stdout.String()
+	for _, want := range []string{"age=2h0m0s", "stale: older than the 1h0m0s freshness limit", "recommend departure="} {
+		if !strings.Contains(stale, want) {
+			t.Errorf("stale answer misses %q:\n%s", want, stale)
+		}
+	}
+	if strings.Contains(stale, " fresh\n") {
+		t.Errorf("a snapshot two hours old was called current:\n%s", stale)
+	}
+
+	// The same comparison inside its freshness limit says fresh instead, so
+	// the stale mark belongs to the age, not to the comparison.
+	stdout.Reset()
+	if err := run(compare(t, compareFlags{
+		earliest: "2026-12-13T06:00:00Z",
+		latest:   "2026-12-13T06:30:00Z",
+		spacing:  "15m",
+		now:      "2026-12-13T08:00:00Z",
+		stale:    "3h",
+	}), &stdout); err != nil {
+		t.Fatalf("compare: %v\n%s", err, stdout.String())
+	}
+	fresh := stdout.String()
+	if !strings.Contains(fresh, "age=2h0m0s fresh\n") || !strings.Contains(fresh, "recommend departure=") {
+		t.Errorf("inside the freshness limit the answer should read fresh and recommend:\n%s", fresh)
+	}
+}
+
+// TestCompareRecommendsNothingWithoutFullCoverage (stories 23 and 24): the
+// forecast falls silent at 08:00Z, so a window that starts at 07:55Z has no
+// candidate whose whole trip the snapshot can speak for. The straddling rows
+// keep their numbers with the partial label, the rows beyond the horizon say
+// no-estimate, and nothing is offered as the best departure.
+func TestCompareRecommendsNothingWithoutFullCoverage(t *testing.T) {
+	var stdout bytes.Buffer
+	if err := run(compare(t, compareFlags{
+		earliest: "2026-12-13T07:55:00Z",
+		latest:   "2026-12-13T08:25:00Z",
+		spacing:  "15m",
+		now:      "2026-12-13T06:00:00Z",
+	}), &stdout); err != nil {
+		t.Fatalf("compare: %v\n%s", err, stdout.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "no-recommendation covered=0/3") {
+		t.Errorf("answer offers no verdict:\n%s", out)
+	}
+	if strings.Contains(out, "recommend departure=") {
+		t.Errorf("a window without a fully covered candidate recommended one:\n%s", out)
+	}
+	if !strings.Contains(out, "partial: metrics describe the covered portion only") {
+		t.Errorf("a straddling candidate lost its partial qualification:\n%s", out)
+	}
+	if !strings.Contains(out, "no-estimate") || strings.Contains(out, "rain=0.00mm wet=0s peak=0.0mm/h coverage=0.0%") {
+		t.Errorf("a candidate with no coverage at all read as dry instead of unknown:\n%s", out)
+	}
+}
+
+// TestCompareIsRepeatableAgainstOneSnapshot: the same window, route and
+// snapshot must produce the same answer twice, listing the same recommendation
+// from the same single reference time — a comparison that re-resolved the
+// weather per candidate could not promise that.
+func TestCompareIsRepeatableAgainstOneSnapshot(t *testing.T) {
+	window := compareFlags{
+		earliest: "2026-12-13T06:00:00Z",
+		latest:   "2026-12-13T07:20:00Z",
+		spacing:  "25m",
+		now:      "2026-12-13T06:00:00Z",
+	}
+	var first, second bytes.Buffer
+	for _, stdout := range []*bytes.Buffer{&first, &second} {
+		if err := run(compare(t, window), stdout); err != nil {
+			t.Fatalf("compare: %v\n%s", err, stdout.String())
+		}
+	}
+	if first.String() != second.String() {
+		t.Errorf("the same comparison answered twice differently:\n%s\n---\n%s", first.String(), second.String())
+	}
+	// One reference line for the whole answer: the candidates share the
+	// snapshot's age rather than each carrying a freshly resolved one.
+	if got := strings.Count(first.String(), "\nreference="); got != 1 {
+		t.Errorf("answer carries %d reference lines, want one snapshot behind the comparison:\n%s", got, first.String())
+	}
+}
+
+// TestCompareMakesNoWeatherRequest: comparing departures reads the snapshot
+// that was already on disk. The default transport is watched while the
+// command runs, so an evaluation path that reached for the network would
+// register here as well as failing the import scan in main_test.go.
+func TestCompareMakesNoWeatherRequest(t *testing.T) {
+	var requests int
+	original := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		requests++
+		return nil, fmt.Errorf("unexpected request for %s", request.URL)
+	})
+	defer func() { http.DefaultTransport = original }()
+
+	var stdout bytes.Buffer
+	if err := run(compare(t, compareFlags{
+		earliest: "2026-12-13T06:00:00Z",
+		latest:   "2026-12-13T06:30:00Z",
+		spacing:  "15m",
+		now:      "2026-12-13T06:00:00Z",
+	}), &stdout); err != nil {
+		t.Fatalf("compare: %v\n%s", err, stdout.String())
+	}
+	if requests != 0 {
+		t.Errorf("comparing departures made %d weather requests", requests)
+	}
+}
+
+// TestCompareRefusesWindowsItWillNotGuessAt: an impossible or oversized
+// window is an error that names the fix, never a shorter candidate list, a
+// coarser spacing, or a silently narrower window.
+func TestCompareRefusesWindowsItWillNotGuessAt(t *testing.T) {
+	cases := [][]string{
+		{"--earliest", "2026-12-13T08:00:00Z", "--latest", "2026-12-13T06:00:00Z"},
+		{"--earliest", "half past six", "--latest", "2026-12-13T06:30:00Z"},
+		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T06:30:00Z", "--spacing", "30s"},
+		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-14T06:00:00Z", "--spacing", "1m"},
+		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T06:30:00Z", "--stale-after", "0s"},
+	}
+	for _, window := range cases {
+		flags := compareFlags{
+			earliest: "2026-12-13T06:00:00Z",
+			latest:   "2026-12-13T06:30:00Z",
+		}
+		for i := 0; i < len(window); i += 2 {
+			switch window[i] {
+			case "--earliest":
+				flags.earliest = window[i+1]
+			case "--latest":
+				flags.latest = window[i+1]
+			case "--spacing":
+				flags.spacing = window[i+1]
+			case "--stale-after":
+				flags.stale = window[i+1]
+			}
+		}
+		var stdout bytes.Buffer
+		if err := run(compare(t, flags), &stdout); err == nil {
+			t.Errorf("%v was accepted:\n%s", window, stdout.String())
+		}
+	}
+}
+
+// roundTripFunc watches the default transport for requests.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
+
+// compareFlags holds the window and clock flags of a comparison, so each
+// test states only what its verdict depends on.
+type compareFlags struct {
+	earliest, latest, spacing, now string
+	stale                          string
+}
+
+// compare builds a comparison of the straight route at 15 km/h against the
+// 06:00Z fixture pair: a 2.8 km trip, so every departure up to 07:49:05Z is
+// entirely inside the forecast's two-hour horizon.
+func compare(t *testing.T, flags compareFlags) []string {
+	t.Helper()
+	args := []string{
+		"compare",
+		"--gpx", writeStraightGPX(t),
+		"--speed", "15",
+		testdata + "RAD_NL25_RAC_FM_202612130600.h5",
+		"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
+		"--revisions", testdata + "domain-mask-revisions.json",
+	}
+	if flags.earliest != "" {
+		args = append(args, "--earliest", flags.earliest)
+	}
+	if flags.latest != "" {
+		args = append(args, "--latest", flags.latest)
+	}
+	if flags.spacing != "" {
+		args = append(args, "--spacing", flags.spacing)
+	}
+	if flags.now != "" {
+		args = append(args, "--now", flags.now)
+	}
+	if flags.stale != "" {
+		args = append(args, "--stale-after", flags.stale)
+	}
+	return args
+}

@@ -24,7 +24,12 @@ type Step struct {
 }
 
 // Grid samples a regular grid of steps. A Grid is safe for one evaluation at
-// a time; it caches the most recent raster.
+// a time. Each raster is read through its step's Values at most once and kept
+// for the Grid's lifetime: a departure comparison revisits the same steps for
+// every candidate, and re-decoding them costs about 4 ms per raster, which is
+// what turned a 61-candidate comparison into six seconds. The bound is the
+// product itself — 25 steps of 765x700 samples is 25.5 MiB — because a step
+// cannot be dropped and re-read without paying exactly the cost above.
 //
 // Spatial weights are bilinear between cell centers. A masked, missing or
 // off-grid neighbour with positive weight makes the whole sample unknown:
@@ -40,8 +45,8 @@ type Grid struct {
 	Reference  time.Time
 	Sources    []string
 
-	cachedStep  int
-	cachedCells []uint16
+	// decoded holds each step's samples once read, indexed like Steps.
+	decoded [][]uint16
 }
 
 func (g *Grid) At(position forecast.Coordinate, at time.Time) (forecast.Sample, error) {
@@ -59,12 +64,16 @@ func (g *Grid) At(position forecast.Coordinate, at time.Time) (forecast.Sample, 
 		return forecast.Sample{}, nil
 	}
 	step := &g.Steps[index]
-	if index != g.cachedStep || g.cachedCells == nil {
-		cells, err := step.Values()
+	if g.decoded == nil {
+		g.decoded = make([][]uint16, len(g.Steps))
+	}
+	cells := g.decoded[index]
+	if cells == nil {
+		read, err := step.Values()
 		if err != nil {
 			return forecast.Sample{}, err
 		}
-		g.cachedStep, g.cachedCells = index, cells
+		g.decoded[index], cells = read, read
 	}
 
 	east, north := g.Projection.Forward(position.Latitude, position.Longitude)
@@ -84,7 +93,7 @@ func (g *Grid) At(position forecast.Coordinate, at time.Time) (forecast.Sample, 
 				unknownNeighbour = true
 				continue
 			}
-			mm, state := step.Calibration.DecodeRaw(g.cachedCells[r*g.Geometry.Columns+c])
+			mm, state := step.Calibration.DecodeRaw(cells[r*g.Geometry.Columns+c])
 			if state != knmi.Known {
 				unknownNeighbour = true
 				continue

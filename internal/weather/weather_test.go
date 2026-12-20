@@ -138,6 +138,50 @@ func TestAccumulationBecomesARate(t *testing.T) {
 	}
 }
 
+// TestEveryRasterIsDecodedOnce: a departure comparison revisits the same
+// steps for every candidate, and decoding a KNMI raster takes milliseconds,
+// so reading one twice is the difference between a fast comparison and a
+// six-second one. Alternating between steps must still answer with the
+// interval each instant belongs to.
+func TestEveryRasterIsDecodedOnce(t *testing.T) {
+	grid, projection := testGrid(t)
+	calibration := grid.Steps[0].Calibration
+	grid.Steps = nil
+	var reads [3]int
+	for step := range 3 {
+		grid.Steps = append(grid.Steps, weather.Step{
+			From:        stepStart.Add(time.Duration(step) * 5 * time.Minute),
+			To:          stepStart.Add(time.Duration(step+1) * 5 * time.Minute),
+			Calibration: calibration,
+			Values: func() ([]uint16, error) {
+				reads[step]++
+				// 0.5, 1.5 and 2.5 mm across five minutes: 6, 18 and
+				// 30 mm/h, so a step read for the wrong instant shows
+				// up as the wrong rate, not just a counter.
+				return []uint16{
+					uint16(50 + step*100), uint16(50 + step*100), uint16(50 + step*100),
+					uint16(50 + step*100), uint16(50 + step*100), uint16(50 + step*100),
+					uint16(50 + step*100), uint16(50 + step*100), uint16(50 + step*100),
+				}, nil
+			},
+		})
+	}
+	wants := [3]float64{6, 18, 30}
+	// Forwards across all three steps and back again, the way candidates
+	// walk the same steps in overlapping order.
+	for _, minutes := range []int64{1, 6, 11, 12, 7, 2} {
+		when := stepStart.Add(time.Duration(minutes) * time.Minute)
+		step := int(when.Sub(stepStart) / (5 * time.Minute))
+		sample := at(t, grid, projection, 1, 1, when)
+		if !sample.Available || sample.RateMMPerHour != wants[step] {
+			t.Errorf("%s read %v mm/h, want %v", when, sample.RateMMPerHour, wants[step])
+		}
+	}
+	if reads != [3]int{1, 1, 1} {
+		t.Errorf("raster reads = %v, want one per step", reads)
+	}
+}
+
 func TestGridSatisfiesForecastInterface(t *testing.T) {
 	var _ forecast.Forecast = (*weather.Grid)(nil)
 }
