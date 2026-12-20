@@ -1,0 +1,61 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+// TestTransportReasonRedactsTheSignedURL keeps the promise of DESIGN.md 4.3:
+// the temporary download link carries a credential in its query string, and an
+// http error quotes that whole URL into its message.
+func TestTransportReasonRedactsTheSignedURL(t *testing.T) {
+	signed := "https://api.dataplatform.knmi.nl/data/RAD.h5?AWSAccessKeyId=AKIA&Signature=SECRET"
+	failure := &url.Error{Op: "Get", URL: signed, Err: errors.New("dial tcp: connection refused")}
+
+	reason := transportReason(fmt.Errorf("download RAD.h5: %w", failure))
+	for _, secret := range []string{"SECRET", "AKIA", "api.dataplatform.knmi.nl"} {
+		if strings.Contains(reason, secret) {
+			t.Errorf("the failure message exposes %q: %s", secret, reason)
+		}
+	}
+	if !strings.Contains(reason, "connection refused") {
+		t.Errorf("the failure message dropped the reason: %s", reason)
+	}
+
+	if got := transportReason(errors.New("no url here")); got != "no url here" {
+		t.Errorf("a plain error was rewritten to %q", got)
+	}
+}
+
+func TestValidateDownloadURL(t *testing.T) {
+	for _, target := range []string{
+		"http://api.dataplatform.knmi.nl/data/RAD.h5?Signature=SECRET",
+		"https://user:pw@api.dataplatform.knmi.nl/data/RAD.h5",
+		"https:///data/RAD.h5",
+		"ftp://api.dataplatform.knmi.nl/data/RAD.h5",
+		"not a url at all",
+	} {
+		if err := validateDownloadURL(target); err == nil {
+			t.Errorf("%q was accepted as a download URL", target)
+		}
+	}
+	if err := validateDownloadURL("https://api.dataplatform.knmi.nl/data/RAD.h5?Signature=SECRET"); err != nil {
+		t.Errorf("the intended download URL was rejected: %v", err)
+	}
+}
+
+// TestFetchRefusesWithoutAKey makes sure the tool never calls the API
+// unauthenticated and mistakes the refusal for a missing file.
+func TestFetchRefusesWithoutAKey(t *testing.T) {
+	cmd := &fetchCmd{}
+	err := cmd.Run()
+	if err == nil {
+		t.Fatal("a fetch without an API key reported no error")
+	}
+	if !strings.Contains(err.Error(), "KNMI_OPEN_DATA_API_KEY") {
+		t.Errorf("the error does not name the missing setting: %v", err)
+	}
+}

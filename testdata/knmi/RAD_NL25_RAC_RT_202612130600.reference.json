@@ -1,0 +1,435 @@
+{
+ "calibration": {
+  "formula": "GEO=0.010000*PV+0.000000",
+  "missingRaw": 65534,
+  "offset": 0.0,
+  "outOfImageRaw": 65535,
+  "parameter": "PRECIP_[MM]",
+  "rateMultiplier": 12.0,
+  "scale": 0.01
+ },
+ "crs": {
+  "dimensionUnits": "KM,KM",
+  "parametricAxes": "X,Y",
+  "proj4": "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378137 +b=6356752 +x_0=0 +y_0=0 +units=km",
+  "projectionName": "STEREOGRAPHIC",
+  "units": "km"
+ },
+ "geography": {
+  "declaredCorners": [
+   [
+    0.0,
+    49.362064361572266
+   ],
+   [
+    0.0,
+    55.973602294921875
+   ],
+   [
+    10.856452941894531,
+    55.388973236083984
+   ],
+   [
+    9.009300231933594,
+    48.895301818847656
+   ]
+  ],
+  "gridCorners": [
+   [
+    0.0,
+    55.97356207115717
+   ],
+   [
+    10.856413348062244,
+    55.38893655359362
+   ],
+   [
+    0.0,
+    49.36205479377636
+   ],
+   [
+    9.009275651861467,
+    48.89529831290509
+   ]
+  ],
+  "radars": [
+   {
+    "col": 333.22005231085825,
+    "eKm": 333.72005231085825,
+    "latDeg": 52.952789306640625,
+    "lonDeg": 4.790609836578369,
+    "nKm": -3981.9924786821643,
+    "name": "Den Helder",
+    "operational": 1,
+    "row": 331.49247868216435
+   },
+   {
+    "col": 368.9412357765796,
+    "eKm": 369.4412357765796,
+    "latDeg": 51.83689880371094,
+    "lonDeg": 5.1381001472473145,
+    "nKm": -4108.649166244785,
+    "name": "Herwijnen",
+    "operational": 1,
+    "row": 458.1491662447852
+   },
+   {
+    "col": 224.0294761101874,
+    "eKm": 224.5294761101874,
+    "latDeg": 51.19169998168945,
+    "lonDeg": 3.064199924468994,
+    "nKm": -4194.349077917275,
+    "name": "Jabbeke",
+    "operational": 1,
+    "row": 543.8490779172753
+   },
+   {
+    "col": 396.60353220098455,
+    "eKm": 397.10353220098455,
+    "latDeg": 51.06909942626953,
+    "lonDeg": 5.406400203704834,
+    "nKm": -4195.9138505906085,
+    "name": "Helchteren",
+    "operational": 1,
+    "row": 545.4138505906085
+   },
+   {
+    "col": 505.96231141114873,
+    "eKm": 506.46231141114873,
+    "latDeg": 51.40549850463867,
+    "lonDeg": 6.966899871826172,
+    "nKm": -4144.597601251779,
+    "name": "Essen",
+    "operational": 1,
+    "row": 494.09760125177945
+   },
+   {
+    "col": 460.7696585143667,
+    "eKm": 461.2696585143667,
+    "latDeg": 53.56399917602539,
+    "lonDeg": 6.748199939727783,
+    "nKm": -3898.29692534865,
+    "name": "Borkum",
+    "operational": 1,
+    "row": 247.7969253486499
+   },
+   {
+    "col": 416.8584653332131,
+    "eKm": 417.3584653332131,
+    "latDeg": 49.91339874267578,
+    "lonDeg": 5.5055999755859375,
+    "nKm": -4329.997439920971,
+    "name": "Wideumont",
+    "operational": 1,
+    "row": 679.4974399209714
+   },
+   {
+    "col": 492.95687432735485,
+    "eKm": 493.45687432735485,
+    "latDeg": 50.109657287597656,
+    "lonDeg": 6.548327922821045,
+    "nKm": -4298.774736587459,
+    "name": "Neuheilenbach",
+    "operational": 1,
+    "row": 648.2747365874593
+   }
+  ],
+  "visibleCentroid": {
+   "latDeg": 52.18568578647919,
+   "lonDeg": 4.782403282494916,
+   "sampleCells": 2002
+  }
+ },
+ "grid": {
+  "cellCenters": [
+   {
+    "centerXKm": 0.5,
+    "centerYKm": -3650.5,
+    "col": 0,
+    "latDeg": 55.969160591296045,
+    "lonDeg": 0.007847661848348265,
+    "row": 0
+   },
+   {
+    "centerXKm": 699.5,
+    "centerYKm": -3650.5,
+    "col": 699,
+    "latDeg": 55.3854533210369,
+    "lonDeg": 10.847392170637846,
+    "row": 0
+   },
+   {
+    "centerXKm": 0.5,
+    "centerYKm": -4414.5,
+    "col": 0,
+    "latDeg": 49.36629267251463,
+    "lonDeg": 0.006489498161521737,
+    "row": 764
+   },
+   {
+    "centerXKm": 699.5,
+    "centerYKm": -4414.5,
+    "col": 699,
+    "latDeg": 48.90013339548508,
+    "lonDeg": 9.003948891036295,
+    "row": 764
+   },
+   {
+    "centerXKm": 350.5,
+    "centerYKm": -4032.5,
+    "col": 350,
+    "latDeg": 52.505206885034916,
+    "lonDeg": 4.967594784320922,
+    "row": 382
+   }
+  ],
+  "columns": 700,
+  "displayOrigin": "UL",
+  "originXKm": 0.0,
+  "originYKm": 3650.0,
+  "pixelSizeXKm": 1.0,
+  "pixelSizeYKm": -1.0,
+  "registration": "LU",
+  "rows": 765,
+  "rowsToward": "south"
+ },
+ "probes": [
+  {
+   "accumulationMm": null,
+   "centerXKm": 0.5,
+   "centerYKm": -3650.5,
+   "col": 0,
+   "latDeg": 55.969160591296045,
+   "lonDeg": 0.007847661848348265,
+   "rateMmPerHour": null,
+   "raw": 65535,
+   "row": 0,
+   "state": "outOfImage",
+   "step": 1
+  },
+  {
+   "accumulationMm": null,
+   "centerXKm": 699.5,
+   "centerYKm": -3650.5,
+   "col": 699,
+   "latDeg": 55.3854533210369,
+   "lonDeg": 10.847392170637846,
+   "rateMmPerHour": null,
+   "raw": 65535,
+   "row": 0,
+   "state": "outOfImage",
+   "step": 1
+  },
+  {
+   "accumulationMm": 0.0,
+   "centerXKm": 0.5,
+   "centerYKm": -4414.5,
+   "col": 0,
+   "latDeg": 49.36629267251463,
+   "lonDeg": 0.006489498161521737,
+   "rateMmPerHour": 0.0,
+   "raw": 0,
+   "row": 764,
+   "state": "known",
+   "step": 1
+  },
+  {
+   "accumulationMm": null,
+   "centerXKm": 699.5,
+   "centerYKm": -4414.5,
+   "col": 699,
+   "latDeg": 48.90013339548508,
+   "lonDeg": 9.003948891036295,
+   "rateMmPerHour": null,
+   "raw": 65535,
+   "row": 764,
+   "state": "outOfImage",
+   "step": 1
+  },
+  {
+   "accumulationMm": null,
+   "centerXKm": 350.5,
+   "centerYKm": -3650.5,
+   "col": 350,
+   "latDeg": 55.82144600359692,
+   "lonDeg": 5.484399147191495,
+   "rateMmPerHour": null,
+   "raw": 65535,
+   "row": 0,
+   "state": "outOfImage",
+   "step": 1
+  },
+  {
+   "accumulationMm": 0.11,
+   "centerXKm": 350.5,
+   "centerYKm": -4414.5,
+   "col": 350,
+   "latDeg": 49.248578364064834,
+   "lonDeg": 4.539615039744889,
+   "rateMmPerHour": 1.32,
+   "raw": 11,
+   "row": 764,
+   "state": "known",
+   "step": 1
+  },
+  {
+   "accumulationMm": 0.0,
+   "centerXKm": 0.5,
+   "centerYKm": -4032.5,
+   "col": 0,
+   "latDeg": 52.63658076566513,
+   "lonDeg": 0.007104250368190651,
+   "rateMmPerHour": 0.0,
+   "raw": 0,
+   "row": 382,
+   "state": "known",
+   "step": 1
+  },
+  {
+   "accumulationMm": null,
+   "centerXKm": 699.5,
+   "centerYKm": -4032.5,
+   "col": 699,
+   "latDeg": 52.116811140210196,
+   "lonDeg": 9.840920635510866,
+   "rateMmPerHour": null,
+   "raw": 65535,
+   "row": 382,
+   "state": "outOfImage",
+   "step": 1
+  },
+  {
+   "accumulationMm": 0.0,
+   "centerXKm": 350.5,
+   "centerYKm": -4032.5,
+   "col": 350,
+   "latDeg": 52.505206885034916,
+   "lonDeg": 4.967594784320922,
+   "rateMmPerHour": 0.0,
+   "raw": 0,
+   "row": 382,
+   "state": "known",
+   "step": 1
+  },
+  {
+   "accumulationMm": 0.01,
+   "centerXKm": 535.5,
+   "centerYKm": -3730.5,
+   "col": 535,
+   "latDeg": 54.93121319294899,
+   "lonDeg": 8.16880263838411,
+   "rateMmPerHour": 0.12,
+   "raw": 1,
+   "row": 80,
+   "state": "known",
+   "step": 1
+  },
+  {
+   "accumulationMm": 0.01,
+   "centerXKm": 536.5,
+   "centerYKm": -3730.5,
+   "col": 536,
+   "latDeg": 54.929968145475286,
+   "lonDeg": 8.183850724424474,
+   "rateMmPerHour": 0.12,
+   "raw": 1,
+   "row": 80,
+   "state": "known",
+   "step": 1
+  },
+  {
+   "accumulationMm": 0.01,
+   "centerXKm": 537.5,
+   "centerYKm": -3730.5,
+   "col": 537,
+   "latDeg": 54.92872083055949,
+   "lonDeg": 8.198897673780804,
+   "rateMmPerHour": 0.12,
+   "raw": 1,
+   "row": 80,
+   "state": "known",
+   "step": 1
+  },
+  {
+   "accumulationMm": 0.01,
+   "centerXKm": 538.5,
+   "centerYKm": -3730.5,
+   "col": 538,
+   "latDeg": 54.92747124850533,
+   "lonDeg": 8.213943484506588,
+   "rateMmPerHour": 0.12,
+   "raw": 1,
+   "row": 80,
+   "state": "known",
+   "step": 1
+  },
+  {
+   "accumulationMm": 0.01,
+   "centerXKm": 539.5,
+   "centerYKm": -3730.5,
+   "col": 539,
+   "latDeg": 54.926219399617054,
+   "lonDeg": 8.228988154656234,
+   "rateMmPerHour": 0.12,
+   "raw": 1,
+   "row": 80,
+   "state": "known",
+   "step": 1
+  },
+  {
+   "accumulationMm": 0.01,
+   "centerXKm": 540.5,
+   "centerYKm": -3730.5,
+   "col": 540,
+   "latDeg": 54.92496528419941,
+   "lonDeg": 8.244031682285076,
+   "rateMmPerHour": 0.12,
+   "raw": 1,
+   "row": 80,
+   "state": "known",
+   "step": 1
+  }
+ ],
+ "producer": {
+  "h5py": "3.16.0",
+  "name": "reference-reader",
+  "numpy": "2.5.4",
+  "proj": "9.9.0",
+  "pyproj": "3.8.0"
+ },
+ "product": {
+  "datetimeEndUTC": "2026-12-13T06:00:00Z",
+  "datetimeStartUTC": "2026-12-13T05:55:00Z",
+  "hdftagVersion": "3.6",
+  "imageGroups": 3,
+  "missing": "NA",
+  "name": "RAD_NL25_COR_NA",
+  "productName": "RAD_NL25_COR_NA",
+  "radarGroups": 8
+ },
+ "schema": "rainvector-knmi-contract/v1",
+ "source": {
+  "bytes": 149500,
+  "name": "RAD_NL25_RAC_RT_202612130600.h5",
+  "sha256": "4a534778cab661d7ff2e68715fc9d537e5243971fcc88706ab8353a38c74b8f9"
+ },
+ "steps": [
+  {
+   "accumulationSumMm": 6751.180000000001,
+   "group": "image1",
+   "index": 1,
+   "intervalMinutes": 5.0,
+   "knownCells": 470237,
+   "knownRawSum": 675118,
+   "labelUTC": null,
+   "missingCells": 0,
+   "observedMaxMm": 1.1500000000000001,
+   "outOfImageCells": 65263,
+   "rawCrc32": 3770507392,
+   "statsMax": 1.1511260271072388,
+   "statsMin": 0.0,
+   "validEndUTC": "2026-12-13T06:00:00Z",
+   "validStartUTC": "2026-12-13T05:55:00Z"
+  }
+ ]
+}

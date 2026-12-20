@@ -1,0 +1,402 @@
+// Command rvfeas answers the feasibility questions of issue Jasper-Ben/RainVector#2:
+// can a pure-Go decoder read a real KNMI radar product correctly on a desktop
+// machine, and what does each forecast step actually cover?
+//
+// The verification never trusts the decoder's own output: `compare` checks it
+// against a contract produced by h5py and PROJ, and `intervals` checks the
+// claimed period of every step against the separate accumulation product that
+// states its own span.
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/alecthomas/kong"
+
+	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
+	"github.com/Jasper-Ben/RainVector/internal/verify"
+)
+
+var cli struct {
+	Fetch     fetchCmd     `cmd:"" help:"Download a KNMI Open Data file and report what it says about itself."`
+	Decode    decodeCmd    `cmd:"" help:"Describe a KNMI file with the pure-Go decoder."`
+	Compare   compareCmd   `cmd:"" help:"Compare the Go contract with the h5py+PROJ reference contract of the same file."`
+	Intervals intervalsCmd `cmd:"" help:"State which period each forecast step covers, proved against accumulation products."`
+}
+
+func main() {
+	context := kong.Parse(&cli,
+		kong.Name("rvfeas"),
+		kong.Description("KNMI radar forecast feasibility checks."),
+		kong.UsageOnError(),
+	)
+	if err := context.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "rvfeas:", err)
+		os.Exit(1)
+	}
+}
+
+type fetchCmd struct {
+	File    string `help:"File name in the dataset, e.g. RAD_NL25_RAC_FM_202612200040.h5." required:""`
+	Dataset string `help:"KNMI Open Data dataset." default:"radar_forecast" enum:"radar_forecast,nl_rdr_data_rtcor_5m"`
+	Version string `help:"Dataset version." default:"2.0"`
+	Out     string `help:"Directory to write the file into." default:"testdata/knmi" type:"path"`
+	APIKey  string `help:"KNMI Open Data API key." env:"KNMI_OPEN_DATA_API_KEY"`
+}
+
+func (cmd *fetchCmd) Run() error {
+	if cmd.APIKey == "" {
+		return fmt.Errorf("no API key: set KNMI_OPEN_DATA_API_KEY")
+	}
+	api := "https://api.dataplatform.knmi.nl/open-data/v1/datasets"
+	client := &http.Client{Timeout: 2 * time.Minute}
+	request, err := http.NewRequest(http.MethodGet,
+		fmt.Sprintf("%s/%s/versions/%s/files/%s/url", api, cmd.Dataset, cmd.Version, url.PathEscape(cmd.File)), nil)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("API-key", cmd.APIKey)
+	response, err := client.Do(request)
+	if err != nil {
+		return fmt.Errorf("ask the KNMI Open Data API for %s: %w", cmd.File, err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("the KNMI Open Data API refused %s: %s", cmd.File, response.Status)
+	}
+	var link struct {
+		TemporaryDownloadURL string `json:"temporaryDownloadUrl"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&link); err != nil {
+		return fmt.Errorf("read the download link for %s: %w", cmd.File, err)
+	}
+	if link.TemporaryDownloadURL == "" {
+		return fmt.Errorf("the KNMI Open Data API gave no download URL for %s", cmd.File)
+	}
+
+	// The download URL carries a temporary credential in its query string: it is
+	// validated, fetched, and never repeated in a message (DESIGN.md 4.3).
+	if err := validateDownloadURL(link.TemporaryDownloadURL); err != nil {
+		return fmt.Errorf("the download URL for %s: %w", cmd.File, err)
+	}
+	download, err := client.Get(link.TemporaryDownloadURL)
+	if err != nil {
+		return fmt.Errorf("download %s: %s", cmd.File, transportReason(err))
+	}
+	defer download.Body.Close()
+	if download.StatusCode != http.StatusOK {
+		return fmt.Errorf("download %s: %s", cmd.File, download.Status)
+	}
+	if download.ContentLength > maxDownloadBytes {
+		return fmt.Errorf("download %s: the server offers %d bytes, more than the %d byte limit", cmd.File, download.ContentLength, maxDownloadBytes)
+	}
+	if err := os.MkdirAll(cmd.Out, 0o755); err != nil {
+		return err
+	}
+	target := filepath.Join(cmd.Out, cmd.File)
+	file, err := os.Create(target)
+	if err != nil {
+		return err
+	}
+	written, err := io.Copy(file, io.LimitReader(download.Body, maxDownloadBytes+1))
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(target)
+		return fmt.Errorf("write %s: %w", target, err)
+	}
+	if written > maxDownloadBytes {
+		os.Remove(target)
+		return fmt.Errorf("download %s: the response exceeded the %d byte limit", cmd.File, maxDownloadBytes)
+	}
+	fmt.Printf("downloaded %s (%d bytes)\n", target, written)
+
+	product, err := knmi.Open(target)
+	if err != nil {
+		return fmt.Errorf("the downloaded file does not decode: %w", err)
+	}
+	defer product.Close()
+	report(product, os.Stdout)
+	// The files carry no licence or attribution text of their own; usage terms
+	// come from the catalogue record the download came from.
+	fmt.Printf("usage terms: https://dataplatform.knmi.nl/catalog/datasets/%s/%s (KNMI Open Data)\n",
+		cmd.Dataset, cmd.Version)
+	return nil
+}
+
+// maxDownloadBytes bounds what a single product file may cost on disk: KNMI
+// radar products here are well under a megabyte, and a runaway response must not
+// fill the machine (DESIGN.md 4.2).
+const maxDownloadBytes = 64 << 20
+
+// validateDownloadURL accepts only an HTTPS URL without embedded credentials,
+// so a signed link cannot be replayed over plaintext or with a key in its
+// authority.
+func validateDownloadURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if parsed.Scheme != "https" {
+		return fmt.Errorf("scheme %q is not https", parsed.Scheme)
+	}
+	if parsed.User != nil {
+		return errors.New("the URL embeds credentials")
+	}
+	if parsed.Host == "" {
+		return errors.New("the URL has no host")
+	}
+	return nil
+}
+
+// transportReason describes a failed request without repeating the URL it was
+// made for, which http.Error quotes into the message.
+func transportReason(err error) string {
+	message := err.Error()
+	if last := strings.LastIndexByte(message, '"'); last >= 0 {
+		message = strings.TrimSpace(message[last+1:])
+		message = strings.TrimPrefix(message, ":")
+	}
+	return strings.TrimSpace(message)
+}
+
+type decodeCmd struct {
+	File string `arg:"" help:"KNMI product file." type:"path"`
+	Out  string `help:"Write the contract here instead of stdout." type:"path"`
+}
+
+func (cmd *decodeCmd) Run() error {
+	product, err := knmi.Open(cmd.File)
+	if err != nil {
+		return err
+	}
+	defer product.Close()
+
+	if cmd.Out == "" {
+		report(product, os.Stdout)
+		return nil
+	}
+	contract, err := verify.Build(product)
+	if err != nil {
+		return err
+	}
+	if err := verify.SaveContract(contract, cmd.Out); err != nil {
+		return err
+	}
+	fmt.Printf("wrote %s\n", cmd.Out)
+	report(product, os.Stdout)
+	return nil
+}
+
+type compareCmd struct {
+	File      string `arg:"" optional:"" help:"KNMI file to decode. Defaults to the file the reference contract names, beside it." type:"path"`
+	Reference string `help:"Contract written by tools/knmi_reference/reference.py." required:"" type:"path"`
+}
+
+func (cmd *compareCmd) Run() error {
+	want, err := verify.LoadContract(cmd.Reference)
+	if err != nil {
+		return err
+	}
+	filePath := cmd.File
+	if filePath == "" {
+		filePath = filepath.Join(filepath.Dir(cmd.Reference), want.Source.Name)
+	}
+	product, err := knmi.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer product.Close()
+	got, err := verify.Build(product)
+	if err != nil {
+		return err
+	}
+
+	differences, err := verify.Compare(got, want)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("comparing %s (%s) with %s (%s)\n",
+		got.Source.Name, got.ProducerName(), want.Source.Name, want.ProducerName())
+	for _, difference := range differences {
+		fmt.Println("  differs:", difference)
+	}
+	problems := verify.Check(got)
+	for _, problem := range problems {
+		fmt.Println("  check:", problem)
+	}
+	if len(differences) == 0 && len(problems) == 0 {
+		fmt.Printf("identical: %d steps, %d probed cells, %d radars; %s\n",
+			len(got.Steps), len(got.Probes), len(got.Geography.Radars), summary(got))
+		return nil
+	}
+	return fmt.Errorf("%d differences and %d semantic problems", len(differences), len(problems))
+}
+
+type intervalsCmd struct {
+	Forecast     string   `arg:"" help:"Forecast product file." type:"path"`
+	Observations []string `arg:"" optional:"" help:"Accumulation product files to prove the periods against." type:"path"`
+}
+
+func (cmd *intervalsCmd) Run() error {
+	product, err := knmi.Open(cmd.Forecast)
+	if err != nil {
+		return err
+	}
+	defer product.Close()
+
+	fmt.Printf("%s: reference time %s, horizon %s, %d steps of %v\n",
+		product.Product,
+		product.ReferenceTime.Format(time.RFC3339),
+		product.ProductEnd.Format(time.RFC3339),
+		len(product.Steps), product.Interval)
+
+	accumulations := make([]*knmi.File, 0, len(cmd.Observations))
+	defer func() {
+		for _, product := range accumulations {
+			product.Close()
+		}
+	}()
+	for _, path := range cmd.Observations {
+		accumulation, err := knmi.Open(path)
+		if err != nil {
+			return err
+		}
+		accumulations = append(accumulations, accumulation)
+	}
+
+	for i := range product.Steps {
+		step := &product.Steps[i]
+		fmt.Printf("step %2d  label %s  valid %s to %s", step.Index,
+			orUnlabelled(step), step.ValidFrom.Format(time.RFC3339), step.ValidTo.Format(time.RFC3339))
+		accumulation := covering(accumulations, step)
+		if accumulation == nil {
+			fmt.Println()
+			continue
+		}
+		match, err := agree(step, accumulation)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("  %s identical in %d of %d comparable cells, %d cells only in the forecast\n",
+			match.rate(), match.agreed, match.compared, match.forecastOnly)
+	}
+	if len(accumulations) == 0 {
+		fmt.Println("no accumulation products given: the periods above are read from the file, not proved against anything")
+	}
+	return nil
+}
+
+// covering returns the accumulation product whose own declared span is the
+// period this step claims.
+func covering(accumulations []*knmi.File, step *knmi.Step) *knmi.File {
+	for _, product := range accumulations {
+		if len(product.Steps) == 1 &&
+			product.ReferenceTime.Equal(step.ValidFrom) && product.ProductEnd.Equal(step.ValidTo) {
+			return product
+		}
+	}
+	return nil
+}
+
+type matchResult struct {
+	compared, agreed, forecastOnly int
+}
+
+func (m matchResult) rate() string {
+	if m.compared == 0 {
+		return "0 of 0 cells"
+	}
+	return fmt.Sprintf("%.2f%%", 100*float64(m.agreed)/float64(m.compared))
+}
+
+func agree(forecast *knmi.Step, product *knmi.File) (matchResult, error) {
+	if len(product.Steps) != 1 {
+		return matchResult{}, fmt.Errorf("%s holds %d precipitation rasters; compare one period at a time",
+			product.Path, len(product.Steps))
+	}
+	forecastValues, err := forecast.Values()
+	if err != nil {
+		return matchResult{}, err
+	}
+	observationValues, err := product.Steps[0].Values()
+	if err != nil {
+		return matchResult{}, err
+	}
+	if len(forecastValues) != len(observationValues) {
+		return matchResult{}, fmt.Errorf("%s and %s cover different grids", forecast.Group, product.Path)
+	}
+	result := matchResult{}
+	for i, sample := range forecastValues {
+		depth, state := forecast.Calibration.DecodeRaw(sample)
+		if state != knmi.Known {
+			continue
+		}
+		other, otherState := product.Steps[0].Calibration.DecodeRaw(observationValues[i])
+		switch otherState {
+		case knmi.OutOfImage:
+			result.forecastOnly++
+		case knmi.Known:
+			result.compared++
+			if depth == other {
+				result.agreed++
+			}
+		}
+	}
+	return result, nil
+}
+
+func report(product *knmi.File, out io.Writer) {
+	fmt.Fprintf(out, "%s\n", product.Path)
+	fmt.Fprintf(out, "  source   %s sha256 %s (%d bytes)\n", product.Source.Name, product.Source.SHA256, product.Source.Bytes)
+	fmt.Fprintf(out, "  product  %s / %s, hdftag %s\n", product.Product, product.RasterProduct, product.HDFTagVersion)
+	fmt.Fprintf(out, "  span     %s to %s, %d steps of %v\n",
+		product.ReferenceTime.Format(time.RFC3339), product.ProductEnd.Format(time.RFC3339),
+		len(product.Steps), product.Interval)
+	fmt.Fprintf(out, "  grid     %d rows x %d columns, registration %s, display %s, %s rows\n",
+		product.Geometry.Rows, product.Geometry.Columns, product.Geometry.Registration,
+		product.Geometry.DisplayOrigin, rowsToward(product.Geometry.YSize))
+	fmt.Fprintf(out, "  crs      %s\n", product.Geometry.Proj4)
+	fmt.Fprintf(out, "  cells    %s per cell, missing %d, out of image %d\n",
+		product.Steps[0].Calibration.Formula, product.Steps[0].Calibration.MissingRaw, product.Steps[0].Calibration.OutOfImage)
+	if len(product.OtherParameters) > 0 {
+		fmt.Fprintf(out, "  other    %s\n", strings.Join(product.OtherParameters, ", "))
+	}
+	fmt.Fprintf(out, "  radars   %d\n", len(product.Radars))
+	fmt.Fprintf(out, "  first    step 1 valid %s to %s\n",
+		product.Steps[0].ValidFrom.Format(time.RFC3339), product.Steps[0].ValidTo.Format(time.RFC3339))
+	fmt.Fprintf(out, "  last     step %d valid %s to %s\n",
+		product.Steps[len(product.Steps)-1].Index,
+		product.Steps[len(product.Steps)-1].ValidFrom.Format(time.RFC3339),
+		product.Steps[len(product.Steps)-1].ValidTo.Format(time.RFC3339))
+}
+
+func summary(contract *verify.Contract) string {
+	return fmt.Sprintf("grid %dx%d, reference time %s, %v intervals",
+		contract.Grid.Rows, contract.Grid.Columns, contract.Product.DatetimeStartUTC,
+		time.Duration(contract.Steps[0].IntervalMinutes*float64(time.Minute)))
+}
+
+func orUnlabelled(step *knmi.Step) string {
+	if !step.HasLabel {
+		return "none"
+	}
+	return step.Label.Format(time.RFC3339)
+}
+
+func rowsToward(pixelSizeY float64) string {
+	if pixelSizeY < 0 {
+		return "southward"
+	}
+	return "northward"
+}
