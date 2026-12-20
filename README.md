@@ -32,18 +32,25 @@ A refresh failure will not silently switch weather sources.
 ## Development
 
 One pinned, local driver builds and tests the Go module from a clean checkout,
-with no credentials, no network and no hosted runners involved:
+with no credentials, no private infrastructure and no hosted runners involved:
 
 ```sh
 nix flake check
 ```
 
 That builds the module with the Go toolchain the [flake](flake.nix) pins and
-runs the checks in a sandbox with no caches from previous runs, so a failing
-build or test makes the command fail. The checks themselves live in
-[`tools/check.sh`](tools/check.sh) — build, vet, gofmt and `go test` for every
-package — which is also the entry point a hosted runner calls directly with any
-Go 1.27 or newer toolchain:
+runs the checks in a sandbox that shares no caches with your machine, so a
+failing build or test makes the command fail. An empty store first fetches the
+pinned nixpkgs input and the dependencies named by `go.sum`; the checks
+themselves run offline. The flake targets Linux on `x86_64` and `aarch64`, and
+`nix flake check` runs its checks for the current system only — on another
+system it reports nothing about this module rather than a failure.
+
+The checks themselves live in [`tools/check.sh`](tools/check.sh): build, vet,
+gofmt and `go test` for every package, with the committed fixtures in
+`testdata`. It ignores any inherited Go flags that would change what runs, so
+a hosted runner can call the same entry point directly, with any Go 1.27 or
+newer toolchain, without reimplementing the checks:
 
 ```sh
 bash tools/check.sh

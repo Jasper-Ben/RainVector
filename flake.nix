@@ -30,10 +30,11 @@
 
       # Build and test the module in a sandbox with no network and no ambient Go
       # caches. The check phase calls tools/check.sh, the same entry point a
-      # hosted runner calls directly, so no environment reimplements the checks.
-      # A failing build, vet step or test fails this derivation, and so the
-      # driver that builds it. The binaries the install phase leaves in the
-      # result are incidental; what matters is that every phase succeeded.
+      # hosted runner calls directly, so no environment reimplements the checks:
+      # that script, not this derivation's own build phase, is the gate. A
+      # failing build, vet step or test fails it, and so the driver that builds
+      # it. The binaries the install phase leaves in the result are incidental;
+      # what matters is that every phase succeeded.
       goChecks =
         pkgs:
         pkgs.buildGoModule {
