@@ -192,6 +192,33 @@ This is a data gap that no decoder can close, and it belongs in the spec before
 any average-rate or "dry since" claim is made over the full grid.
 :::
 
+### What a mask could be built from
+
+`tools/knmi_domain_mask/domain_mask.py` measures this with h5py and pyproj, on the
+committed fixtures:
+
+```sh
+python tools/knmi_domain_mask/domain_mask.py \
+  --mask testdata/knmi/RAD_NL25_RAC_RT_202612130600.h5 \
+  --against testdata/knmi/RAD_NL25_RAC_RT_202612130605.h5 \
+  --forecast testdata/knmi/RAD_NL25_RAC_FM_202612130600.h5
+```
+
+| Question | Measurement |
+| --- | --- |
+| Does the mask move? | **0 cells** differ between two accumulation frames five minutes apart, 65,263 out-of-image in each |
+| Is it a band around the frame edge? | no: masked cells reach **111 cells** from the nearest edge, and 20,052 of them lie more than 40 cells away from any edge |
+| Can it be derived from the eight embedded radar positions? | no: the union of their ranges agrees on at most **65.28%** of cells even at 150 km (30 km: 16.41%, 90 km: 42.65%) |
+| What geometry does agree? | roughly one circle, centre **52.029°N 4.768°E**: the circle fitted through the boundary (388 km) agrees on **91.71%** of cells, IoU 0.907, and widening it to 428 km gets **95.39%** - so a domain circle is close but never exact |
+| Is geometry enough? | no: **5,906** cells inside the fitted circle are still out of image, and even the best simple circle leaves **24,689** cells (4.6%) on the wrong side |
+| What does the forecast write there? | raw `0` in **65,263 of 65,263** cells; zero sentinels in the step |
+
+The mask is therefore a domain of roughly 400 km radius around a point near the
+Dutch coast, with detail that no circle reproduces - most plausibly coastline and
+beam blockage rather than range. Two frames prove stability over ten minutes only:
+whether the boundary moves with visibility or with a radar going operational is
+unmeasured, and it is the first question for the ticket that chooses the source.
+
 **Provider statistics are not an oracle.** The fixture's step 1 declares
 `stat_max_value` = 0.24803 mm while the raster's largest cell decodes to 0.25 mm
 (the declared value is float32 bookkeeping of something else). Decoded values are
