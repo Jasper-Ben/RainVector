@@ -1,6 +1,7 @@
 package knmi
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -81,6 +82,8 @@ func TestCheckGeometryRejectsUnverifiedGrids(t *testing.T) {
 	cases := map[string]func(*Geometry){
 		"a projection this decoder cannot place":   func(g *Geometry) { g.Proj4 = "+proj=merc +lon_0=5" },
 		"centimetre cells":                         func(g *Geometry) { g.DimUnits = "CM,CM" },
+		"a metre projection on a kilometre grid":   func(g *Geometry) { g.Proj4 = strings.Replace(g.Proj4, "+units=km", "+units=m", 1) },
+		"a metre grid on a kilometre projection":   func(g *Geometry) { g.DimUnits = "M,M" },
 		"axes the decoder would read transposed":   func(g *Geometry) { g.ParAxes = "Y,X" },
 		"a centre rather than corner registration": func(g *Geometry) { g.Registration = "CC" },
 		"rows stored bottom first":                 func(g *Geometry) { g.DisplayOrigin = "LL" },

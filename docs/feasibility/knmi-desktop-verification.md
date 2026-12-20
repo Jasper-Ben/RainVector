@@ -7,10 +7,11 @@ Issue: [Jasper-Ben/RainVector#2](https://github.com/Jasper-Ben/RainVector/issues
 nothing but Go on a desktop machine, and know what each step actually means?
 
 **Answer.** Yes for reading, with two documented gaps. A pure-Go decoder agrees
-with h5py + PROJ on every field of the fixture file, decodes a whole 25-step
-forecast in 40 ms, and needs no C toolchain. The gaps are both in the data, not
-in the reader: the forecast product states no domain mask, so "outside the
-composite" arrives as dry, and its own summary statistics are unreliable.
+with h5py + PROJ on every field of the fixture file, opens a 25-step forecast in
+45 ms and decodes all of its 13.4 million cells in 214 ms, and needs no C
+toolchain. The gaps are both in the data, not in the reader: the forecast product
+states no domain mask, so "outside the composite" arrives as dry, and its own
+summary statistics are unreliable.
 
 ## Environment
 

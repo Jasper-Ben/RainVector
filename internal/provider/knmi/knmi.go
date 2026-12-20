@@ -560,7 +560,8 @@ func parseFormula(formula string) (scale, offset float64, err error) {
 // checkGeometry rejects a grid this decoder cannot place on the ground, rather
 // than returning numbers whose position is a guess.
 func checkGeometry(geometry Geometry) error {
-	if _, err := geo.PolarStereographicFromProj4(geometry.Proj4); err != nil {
+	projection, err := geo.PolarStereographicFromProj4(geometry.Proj4)
+	if err != nil {
 		return err
 	}
 	if geometry.Rows <= 0 || geometry.Columns <= 0 {
@@ -577,6 +578,9 @@ func checkGeometry(geometry Geometry) error {
 	}
 	if geometry.DimUnits != "KM,KM" {
 		return fmt.Errorf("knmi: grid dimensions in %q are not the verified kilometres", geometry.DimUnits)
+	}
+	if units := projection.LinearUnits(); units != "km" {
+		return fmt.Errorf("knmi: the projection counts %s while the grid declares kilometres", units)
 	}
 	if geometry.ParAxes != "X,Y" {
 		return fmt.Errorf("knmi: parametric axes %q are not the verified easting, northing", geometry.ParAxes)

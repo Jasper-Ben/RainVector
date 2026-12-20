@@ -57,8 +57,12 @@ func (cmd *fetchCmd) Run() error {
 	if cmd.APIKey == "" {
 		return fmt.Errorf("no API key: set KNMI_OPEN_DATA_API_KEY")
 	}
-	api := "https://api.dataplatform.knmi.nl/open-data/v1/datasets"
-	client := &http.Client{Timeout: 2 * time.Minute}
+	const apiHost = "api.dataplatform.knmi.nl"
+	api := "https://" + apiHost + "/open-data/v1/datasets"
+	// Go forwards custom headers to the target of a redirect, and API-key is a
+	// custom header: the authenticated client therefore never leaves the API
+	// origin (DESIGN.md 4.3).
+	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: stayOnHost(apiHost)}
 	request, err := http.NewRequest(http.MethodGet,
 		fmt.Sprintf("%s/%s/versions/%s/files/%s/url", api, cmd.Dataset, cmd.Version, url.PathEscape(cmd.File)), nil)
 	if err != nil {
@@ -88,7 +92,9 @@ func (cmd *fetchCmd) Run() error {
 	if err := validateDownloadURL(link.TemporaryDownloadURL); err != nil {
 		return fmt.Errorf("the download URL for %s: %w", cmd.File, err)
 	}
-	download, err := client.Get(link.TemporaryDownloadURL)
+	// A signed link may legitimately hand off to a content delivery host, but
+	// never over plaintext, where its temporary credential would be visible.
+	download, err := (&http.Client{Timeout: 2 * time.Minute, CheckRedirect: stayOnHTTPS}).Get(link.TemporaryDownloadURL)
 	if err != nil {
 		return fmt.Errorf("download %s: %s", cmd.File, transportReason(err))
 	}
@@ -129,9 +135,19 @@ func (cmd *fetchCmd) Run() error {
 	report(product, os.Stdout)
 	// The files carry no licence or attribution text of their own; usage terms
 	// come from the catalogue record the download came from.
-	fmt.Printf("usage terms: https://dataplatform.knmi.nl/catalog/datasets/%s/%s (KNMI Open Data)\n",
-		cmd.Dataset, cmd.Version)
+	fmt.Printf("usage terms: %s (KNMI Open Data catalogue record)\n", catalogueRecordURL(cmd.Dataset, cmd.Version))
 	return nil
+}
+
+// catalogueRecordURL names the public catalogue page a product's source
+// identity and licence come from, since the file itself carries neither. KNMI
+// spells that page's identifier as the dataset name and a dotted version joined
+// with dashes, with underscores also written as dashes: radar_forecast 2.0
+// becomes radar-forecast-2-0 and nl_rdr_data_rtcor_5m 1.0 becomes
+// nl-rdr-data-rtcor-5m-1-0. Both spellings were checked to resolve.
+func catalogueRecordURL(dataset, version string) string {
+	return "https://dataplatform.knmi.nl/dataset/" +
+		strings.NewReplacer("_", "-", ".", "-").Replace(dataset+"-"+version)
 }
 
 // maxDownloadBytes bounds what a single product file may cost on disk: KNMI
@@ -143,9 +159,11 @@ const maxDownloadBytes = 64 << 20
 // so a signed link cannot be replayed over plaintext or with a key in its
 // authority.
 func validateDownloadURL(raw string) error {
+	// A url.Parse error quotes the whole URL it was given, credential query
+	// included, so the reason is not repeated here.
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return err
+		return errors.New("cannot be parsed as a URL")
 	}
 	if parsed.Scheme != "https" {
 		return fmt.Errorf("scheme %q is not https", parsed.Scheme)
@@ -155,6 +173,33 @@ func validateDownloadURL(raw string) error {
 	}
 	if parsed.Host == "" {
 		return errors.New("the URL has no host")
+	}
+	return nil
+}
+
+// stayOnHost keeps an authenticated request on one host, because the API key
+// rides along to whatever a redirect points at. The host is named in the error
+// without anything the URL carried beyond it.
+func stayOnHost(host string) func(*http.Request, []*http.Request) error {
+	return func(request *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("too many redirects")
+		}
+		if request.URL.Scheme != "https" || request.URL.Host != host {
+			return fmt.Errorf("redirected to %s, which would receive the API key", request.URL.Host)
+		}
+		return nil
+	}
+}
+
+// stayOnHTTPS lets a signed download link hand off to another host, but only
+// over HTTPS.
+func stayOnHTTPS(request *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	if request.URL.Scheme != "https" {
+		return fmt.Errorf("redirected to %s over plaintext", request.URL.Host)
 	}
 	return nil
 }
