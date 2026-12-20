@@ -579,7 +579,7 @@ func checkGeometry(geometry Geometry) error {
 	if geometry.DimUnits != "KM,KM" {
 		return fmt.Errorf("knmi: grid dimensions in %q are not the verified kilometres", geometry.DimUnits)
 	}
-	if units := projection.LinearUnits(); units != "km" {
+	if units := projection.Units(); units != "km" {
 		return fmt.Errorf("knmi: the projection counts %s while the grid declares kilometres", units)
 	}
 	if geometry.ParAxes != "X,Y" {

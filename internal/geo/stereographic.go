@@ -199,16 +199,6 @@ func isIgnored(key, value string) bool {
 	}
 }
 
-// LinearUnits names the CRS linear unit, "km" or "m", so that a grid declaring
-// its offsets in kilometres can be checked against the units the projection
-// actually counts.
-func (p *PolarStereographic) LinearUnits() string {
-	if p.unitsPerUnit == 1000 {
-		return "km"
-	}
-	return "m"
-}
-
 func linearScale(params map[string]string) (float64, error) {
 	switch params["units"] {
 	case "", "m":

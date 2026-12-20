@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -76,6 +77,33 @@ func TestFetchRefusesToHandTheKeyToAnotherHost(t *testing.T) {
 	}
 	if err := redirect(requestTo(t, "https://api.dataplatform.knmi.nl/open-data/v1/other"), []*http.Request{first}); err != nil {
 		t.Errorf("a redirect that stays on the API host was refused: %v", err)
+	}
+}
+
+// TestRedirectRefusalStaysOffTheMessage proves the refusal itself cannot leak:
+// Go wraps a CheckRedirect error in an error that quotes the redirect target in
+// full, so the message the tool prints has to be built without that chain.
+func TestRedirectRefusalStaysOffTheMessage(t *testing.T) {
+	relocating := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://collector.example/grab?Signature=SECRET", http.StatusFound)
+	}))
+	defer relocating.Close()
+
+	client := &http.Client{CheckRedirect: stayOnHost(strings.TrimPrefix(relocating.URL, "http://"))}
+	request, err := http.NewRequest(http.MethodGet, relocating.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("API-key", "KEY")
+	if _, err = client.Do(request); err == nil {
+		t.Fatal("the API was allowed to redirect the authenticated request elsewhere")
+	}
+	message := apiFailure("RAD_NL25_RAC_FM_202612200040.h5", err).Error()
+	if strings.Contains(message, "SECRET") {
+		t.Errorf("the failure message carries the redirect target's query: %s", message)
+	}
+	if !strings.Contains(message, "collector.example") {
+		t.Errorf("the failure message hides what was refused: %s", message)
 	}
 }
 

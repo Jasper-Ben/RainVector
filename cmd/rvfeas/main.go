@@ -71,7 +71,7 @@ func (cmd *fetchCmd) Run() error {
 	request.Header.Set("API-key", cmd.APIKey)
 	response, err := client.Do(request)
 	if err != nil {
-		return fmt.Errorf("ask the KNMI Open Data API for %s: %w", cmd.File, err)
+		return apiFailure(cmd.File, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
@@ -202,6 +202,13 @@ func stayOnHTTPS(request *http.Request, via []*http.Request) error {
 		return fmt.Errorf("redirected to %s over plaintext", request.URL.Host)
 	}
 	return nil
+}
+
+// apiFailure describes a failed API request. Go wraps a refused redirect in an
+// error that quotes the URL it was refused for, so the reason is extracted here
+// rather than the chain being handed on to be printed (DESIGN.md 4.3).
+func apiFailure(file string, err error) error {
+	return fmt.Errorf("ask the KNMI Open Data API for %s: %s", file, transportReason(err))
 }
 
 // transportReason describes a failed request without repeating the URL it was
