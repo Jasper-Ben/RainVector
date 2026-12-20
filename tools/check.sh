@@ -36,23 +36,16 @@ esac
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-# What a check run decides must not depend on whose machine it runs on: the
-# toolchain comes from the environment, never from ~/.config/go/env or a
-# go.work file beside the checkout.
-export LC_ALL=C GOTOOLCHAIN=local GOENV=off GOWORK=off
-
-# Of an inherited GOFLAGS, keep only where Go gets its sources. Anything that
-# selects which code runs would otherwise let a runner's default environment
-# report a green check over tests it never ran: GOFLAGS=-run='^$' makes
-# `go test` report every package as having no tests and still exit 0. The Nix
-# driver arrives here with -mod=vendor -trimpath.
-kept_goflags=( )
-for flag in ${GOFLAGS- }; do
-    case $flag in
-        -mod=* | -trimpath | -tags=*) kept_goflags+=("$flag") ;;
-    esac
-done
-export GOFLAGS="${kept_goflags[*]-}"
+# What a check run decides must not depend on whose machine it runs on. The
+# toolchain comes from the environment, never from ~/.config/go/env or a go.work
+# file beside the checkout, and GOFLAGS is emptied rather than filtered because
+# an inherited flag that selects which code runs would otherwise report a green
+# check over tests it never ran: GOFLAGS=-run='^$' makes `go test` call every
+# package one with no tests and still exit 0. Nothing is lost by clearing it.
+# The Nix driver needs no flag from it: its build tree holds a vendor directory
+# beside a go.mod that declares Go 1.27, so module resolution is vendored
+# without being told, and the caches it does need are exported by the builder.
+export LC_ALL=C GOTOOLCHAIN=local GOENV=off GOWORK=off GOFLAGS=
 
 command -v go >/dev/null || fail 'put a Go 1.27 or newer toolchain on PATH, or run nix flake check'
 
@@ -66,11 +59,19 @@ go vet ./...
 
 step 'Check formatting'
 # Only the module's own packages: the vendored dependencies the Nix driver
-# copies into the build tree are not first-party style drift. pipefail carries
-# a `go list` failure into the step instead of formatting a partial list, and
-# xargs -r keeps gofmt from waiting on stdin when there is nothing to check.
-if ! unformatted=$(go list -f '{{.Dir}}' ./... | xargs -d '\n' -r gofmt -l); then
-    fail 'listing the module packages or formatting them failed, see the messages above'
+# copies into the build tree are not first-party style drift.
+if ! listing=$(go list -f '{{.Dir}}' ./...); then
+    fail 'could not list the packages of the module'
+fi
+source_dirs=( )
+while IFS= read -r dir; do
+    source_dirs+=("$dir")
+done <<<"$listing"
+if ((${#source_dirs[@]} == 0)); then
+    fail 'the module offered no Go packages to check'
+fi
+if ! unformatted=$(gofmt -l "${source_dirs[@]}"); then
+    fail 'gofmt could not check the module sources'
 fi
 if [[ -n $unformatted ]]; then
     printf '%s\n' "$unformatted" >&2
