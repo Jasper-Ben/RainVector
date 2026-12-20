@@ -8,7 +8,7 @@ nothing but Go on a desktop machine, and know what each step actually means?
 
 **Answer.** Yes for reading, with two documented gaps. A pure-Go decoder agrees
 with h5py + PROJ on every field of the fixture file, opens a 25-step forecast in
-45 ms and decodes all of its 13.4 million cells in 214 ms, and needs no C
+48 ms and decodes all of its 13.4 million cells in 198 ms, and needs no C
 toolchain. The gaps are both in the data, not in the reader: the forecast product
 states no domain mask, so "outside the composite" arrives as dry, and its own
 summary statistics are unreliable.
@@ -99,16 +99,20 @@ repository's own classifier: the accumulation product marks 65,263 cells 65535
 what `TestDecodedAccumulationMatchesReference` compares against. The forecast
 fixture cannot cover that, because it never emits a sentinel at all.
 
-Timing on the machine this was run on, whole process, best of four:
+Timing on the machine this was run on, whole process, best of four runs, each run
+in a fresh process so the reported resident size belongs to that operation alone:
 
 | Operation | Time | Peak RSS |
 | --- | --- | --- |
-| Open and report the wet-day file's metadata (25 rasters, 13.4 M cells) | 45 ms | 13 MB |
-| The same plus decoding every raster, summing and hashing it (`decode --out`) | 214 ms | 34 MB |
-| Prove the 25 step intervals against two accumulation products | 95 ms | 33 MB |
-| Build a contract and compare it field by field | 210 ms | – |
+| Open and report the wet-day file's metadata (25 rasters, 13.4 M cells) | 48 ms | 13 MB |
+| The same plus decoding every raster, summing and hashing it (`decode --out`) | 198 ms | 33 MB |
+| Prove the 25 step periods against two accumulation products | 88 ms | 32 MB |
+| Build a contract and compare it field by field | 212 ms | 33 MB |
 
-Measured as described in the reproduction section; each figure is a separate run.
+The script in the reproduction section produces this table; expect roughly a tenth
+variation between sessions. Download size is not measured here because the
+transfer is the source file: 0.34 MB dry, 1.15 MB wet, listed with checksums in
+`testdata/knmi/PROVENANCE.md`.
 
 ## Where the grid actually is
 
@@ -217,6 +221,14 @@ order other than the rasters around it, a calibration formula that is not
 survive), rasters that disagree with the declared grid, group numbering that does
 not run from 1, and timestamps that do not tile the span the product declares.
 
+The retrieval path keeps the personal key to itself: the API request is HTTPS and
+its client refuses any redirect that would take the `API-key` header to another
+host, the returned download link is required to be HTTPS with no embedded
+credentials and is fetched by a separate client that will not step down to
+plaintext, the response is bounded to 64 MiB with the partial file removed, and
+failures are described by their reason rather than by the URL that carried a
+temporary credential.
+
 Ergonomic constraints of the library, both worked around:
 
 - groups have `Attributes()` but no `ReadAttribute(name)`, so the decoder indexes
@@ -254,18 +266,49 @@ go test ./...
 the repository, and `TestDecodedContractMatchesReference` and
 `TestDecodedAccumulationMatchesReference` compare them on every run.
 
-The `intervals` command prints the alternate-hypothesis comparison of the table
-above as a side effect: it matches every step against whichever accumulation
-product declares that step's period, so the period that matches exactly cell for
-cell and the one that does not are both visible in one run (steps with no
-matching accumulation file print no match line).
+The `intervals` command reports, for each step, how many cells agree with the
+accumulation product that declares that step's own period - 100.00% for step 1,
+87.64% for step 2, and no match line for the steps whose accumulation products
+were not fetched. It deliberately does not compare a step against a period it
+does not claim, so the alternate-hypothesis row of the interval table comes from
+the test that compares both readings of the same label:
 
-To reproduce the timing table, run each operation from a fresh process and read
-the peak resident size of that one child:
+```sh
+go test ./internal/provider/knmi -run TestStepLabelIsIntervalEnd -v
+```
+
+```text
+intervals_test.go:51: 2026-12-13T05:55:00Z..2026-12-13T06:00:00Z: 470237 of 470237 cells identical, 65263 cells visible to the forecast only
+intervals_test.go:51: 2026-12-13T06:00:00Z..2026-12-13T06:05:00Z: 385647 of 470237 cells identical, 65263 cells visible to the forecast only
+```
+
+To reproduce the timing table, build once and run each operation four times, each
+in its own process, reporting the best wall time and the smallest peak resident
+size the child reached:
 
 ```sh
 go build -o /tmp/rvfeas ./cmd/rvfeas
-python3 -c 'import resource,subprocess;subprocess.run(["/tmp/rvfeas","decode","--out","/tmp/contract.json","testdata/knmi/RAD_NL25_RAC_FM_202612130600.h5"]);print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss/1024,"MB")'
+python3 - <<'PY'
+import resource, subprocess, sys
+operations = {
+  "open and report the wet-day metadata": ["decode", "testdata/knmi/RAD_NL25_RAC_FM_202612130600.h5"],
+  "decode every raster of that file": ["decode", "--out", "/tmp/contract.json", "testdata/knmi/RAD_NL25_RAC_FM_202612130600.h5"],
+  "prove the 25 periods against two accumulations": ["intervals", "testdata/knmi/RAD_NL25_RAC_FM_202612130600.h5", "testdata/knmi/RAD_NL25_RAC_RT_202612130600.h5", "testdata/knmi/RAD_NL25_RAC_RT_202612130605.h5"],
+  "build a contract and compare it field by field": ["compare", "--reference", "testdata/knmi/RAD_NL25_RAC_FM_202612200040.reference.json"],
+}
+probe = ("import resource,subprocess,time;"
+         "s=time.perf_counter();"
+         "subprocess.run({argv},stdout=subprocess.DEVNULL,check=True);"
+         "print(round((time.perf_counter()-s)*1000,1),round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss/1024,1))")
+for label, argv in operations.items():
+    runs = []
+    for _ in range(4):
+        quoted = ", ".join(repr(a) for a in ["/tmp/rvfeas"] + argv)
+        ms, kb = subprocess.run([sys.executable, "-c", probe.format(argv="[" + quoted + "]")],
+                                capture_output=True, text=True, check=True).stdout.split()
+        runs.append((float(ms), float(kb)))
+    print(f"{label}: {min(ms for ms, _ in runs):.0f} ms, {min(kb for _, kb in runs):.0f} MB")
+PY
 ```
 
 ## Carried into #1

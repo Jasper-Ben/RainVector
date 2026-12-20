@@ -42,7 +42,9 @@ curl -sf "$url" -o "testdata/knmi/$name"
 ```
 
 or with `go run ./cmd/rvfeas fetch --file "$name" --dataset "$ds" --version "$v"`,
-which refuses to log the signed URL.
+which refuses to log the signed URL, refuses a redirect that would carry the API
+key to another host, requires the download to be HTTPS without embedded
+credentials, and bounds the response to 64 MiB.
 
 ## Files
 

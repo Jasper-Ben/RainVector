@@ -492,7 +492,7 @@ F-Droid submission should follow a stable public release and satisfy the then-cu
 
 Provisional performance targets (measure before committing to them): evaluate a 50 km trip with 61 candidate departures in under one second on a representative Android device after decoding; avoid loading multiple full grids on mobile where possible; keep peak memory for a single illustrative forecast and evaluation below 150 MiB on the target device. Benchmark real datasets and compressed transfer size before fixing refresh frequency and regional partitioning.
 
-The desktop side of that measurement exists: opening a 25-step product's metadata takes 45 ms, decoding all 13.4 million cells 214 ms, at 34 MB peak resident memory, in a `CGO_ENABLED=0` binary. Anything Android costs beyond that is device work, not decoder work, so measure it on hardware before adjusting the target.
+The desktop side of that measurement exists: opening a 25-step product's metadata takes 48 ms, decoding all 13.4 million cells 198 ms, at 33 MB peak resident memory, in a `CGO_ENABLED=0` binary, measured by the script in `docs/feasibility/knmi-desktop-verification.md`. Anything Android costs beyond that is device work, not decoder work, so measure it on hardware before adjusting the target.
 
 ## 12. Delivery roadmap
 
