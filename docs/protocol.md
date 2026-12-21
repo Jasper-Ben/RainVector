@@ -32,9 +32,11 @@ api/v1/objects/{sha256}.bin.zz
 the whole object file. All three are relative references under one base URL the
 operator configures, which must be HTTPS except on loopback
 ([ADR 0003](../adr/0003-distribute-forecasts-over-https.md)). A client resolves
-them itself and refuses any reference from a manifest or catalog that escapes
-the base path or names a different scheme or host; the cache holds no data and
-has no reason to point anywhere else.
+them itself and refuses a reference that names another scheme or host, carries
+credentials, a query or a fragment, contains a `..` segment, or lands outside
+the `api/v1/` directory of the configured base. Every address in this protocol
+is derived from that base, so a manifest is never arbitrary remote input
+([DESIGN.md 5.2](../DESIGN.md)).
 
 ## Catalog
 

@@ -323,14 +323,20 @@ type compareFlags struct {
 // entirely inside the forecast's two-hour horizon.
 func compare(t *testing.T, flags compareFlags) []string {
 	t.Helper()
-	args := []string{
+	return append([]string{
 		"compare",
 		"--gpx", writeStraightGPX(t),
 		"--speed", "15",
 		testdata + "RAD_NL25_RAC_FM_202612130600.h5",
 		"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
 		"--revisions", testdata + "domain-mask-revisions.json",
-	}
+	}, compareArguments(flags)...)
+}
+
+// compareArguments are a comparison's own flags, apart from which forecast it
+// reads: two runs built with them differ only in where the forecast came from.
+func compareArguments(flags compareFlags) []string {
+	var args []string
 	if flags.earliest != "" {
 		args = append(args, "--earliest", flags.earliest)
 	}

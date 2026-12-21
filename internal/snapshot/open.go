@@ -179,6 +179,13 @@ func (s *Snapshot) ReferenceTime() time.Time { return s.grid.ReferenceTime() }
 // Provenance names the files and the licence behind the numbers.
 func (s *Snapshot) Provenance() []string { return s.grid.Provenance() }
 
+// Weather is the snapshot as the grid an evaluation samples — the very object
+// At reads, so a trip answered from a published payload is sampled by the same
+// code as one answered from the provider's files (DESIGN.md 9). Sharing it is
+// the point: two consumers of one snapshot would otherwise decode the same
+// rasters twice.
+func (s *Snapshot) Weather() *weather.Grid { return s.grid }
+
 // Projection is the transform between a route and the grid, for a reader that
 // wants to name a cell rather than a place.
 func (s *Snapshot) Projection() *geo.PolarStereographic { return s.projection }

@@ -23,6 +23,7 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
 	"github.com/Jasper-Ben/RainVector/internal/route"
+	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 	"github.com/Jasper-Ben/RainVector/internal/weather"
 )
 
@@ -72,26 +73,46 @@ func (flags evaluationFlags) options(answer time.Time) (forecast.Options, error)
 	}, nil
 }
 
-// snapshotFlags name the files of one forecast. Nothing here fetches
-// anything: the files are already on this machine, placed there by an
-// explicit refresh (issue #7+).
+// snapshotFlags name the one forecast a command evaluates. Nothing here fetches
+// anything: the files are already on this machine, placed there by an explicit
+// refresh — either the provider's own pair (issue #7) or a snapshot a cache
+// published (issue #9). Exactly one of the two, never a mixture: a comparison
+// that sampled part of its forecast from one source and part from another would
+// be comparing two forecasts.
 type snapshotFlags struct {
-	Forecast     string `arg:"" type:"existingfile" help:"KNMI radar_forecast HDF5 file."`
+	Forecast     string `arg:"" optional:"" type:"existingfile" help:"KNMI radar_forecast HDF5 file, or name --snapshot instead."`
+	Snapshot     string `type:"existingfile" help:"An installed snapshot payload (rainvector-snapshot-v1) rather than provider files."`
 	Accumulation string `type:"existingfile" help:"Exact-time precipitation accumulation carrying the domain mask (ADR 0008)."`
 	Revisions    string `type:"existingfile" help:"JSON map of KNMI Open Data revision records, required with --accumulation."`
 }
 
-// snapshot is a forecast decoded once and then only read. Every candidate of
-// a comparison reads this one object, so a refresh cannot move the basis of
-// comparison partway through (DESIGN.md 6.4). Decoding a product leaves no
-// file handle behind, so the snapshot is weather in memory and nothing that
-// needs releasing.
-type snapshot struct {
+// decoded is a forecast read once and then only sampled. Every candidate of a
+// comparison reads this one object, so a refresh cannot move the basis of
+// comparison partway through (DESIGN.md 6.4). Decoding leaves no file handle
+// behind, so it is weather in memory and nothing that needs releasing.
+type decoded struct {
 	grid *weather.Grid
 }
 
-// open decodes the forecast and the mask it must be paired with.
-func (flags snapshotFlags) open() (*snapshot, error) {
+// open decodes the forecast the flags name: a provider pair and the mask it
+// must be paired with, or the payload a cache published.
+func (flags snapshotFlags) open() (*decoded, error) {
+	switch {
+	case flags.Snapshot != "" && flags.Forecast != "":
+		return nil, errors.New("name one forecast source: provider files or --snapshot, not both")
+	case flags.Snapshot != "":
+		payload, err := readLimited(flags.Snapshot, snapshot.MaxPayloadBytes)
+		if err != nil {
+			return nil, err
+		}
+		opened, err := snapshot.Open(payload)
+		if err != nil {
+			return nil, err
+		}
+		return &decoded{grid: opened.Weather()}, nil
+	case flags.Forecast == "":
+		return nil, errors.New("name a forecast: provider files, or --snapshot with an installed snapshot")
+	}
 	product, err := knmi.Open(flags.Forecast)
 	if err != nil {
 		return nil, err
@@ -124,7 +145,7 @@ func (flags snapshotFlags) open() (*snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &snapshot{grid: grid}, nil
+	return &decoded{grid: grid}, nil
 }
 
 // validity is the span of predictions in the snapshot, which the answer
@@ -133,7 +154,7 @@ func (flags snapshotFlags) open() (*snapshot, error) {
 // and not at the first step, because the first step of reference time T holds
 // the observed 5 minutes before T — real rain, already fallen, and not a
 // prediction (knmi.StepInterval).
-func (s *snapshot) validity() (from, to time.Time) {
+func (s *decoded) validity() (from, to time.Time) {
 	return s.grid.Reference, s.grid.Steps[len(s.grid.Steps)-1].To
 }
 
@@ -142,7 +163,7 @@ func (s *snapshot) validity() (from, to time.Time) {
 // of a coverage answer, and it is not a prediction, so the answer names it
 // beside the predicted span instead of letting one span describe the whole
 // snapshot (GLOSSARY, Coverage).
-func (s *snapshot) measured() (from, to time.Time) {
+func (s *decoded) measured() (from, to time.Time) {
 	return s.grid.Steps[0].From, s.grid.Steps[0].To
 }
 

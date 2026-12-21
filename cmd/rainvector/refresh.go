@@ -32,7 +32,13 @@ type refreshCmd struct {
 	Dir     string `help:"Directory the refreshed forecast is installed into. Defaults to rainvector/knmi inside the OS cache directory." type:"path"`
 	APIURL  string `name:"api-url" default:"https://api.dataplatform.knmi.nl" help:"KNMI Open Data API endpoint. Reachable over HTTPS only, except a loopback URL for tests."`
 	KeyFile string `help:"File holding the personal KNMI Open Data API key, readable by nobody but its owner. Defaults to rainvector/knmi-open-data-api-key inside the OS configuration directory; KNMI_OPEN_DATA_API_KEY is honoured when no file is configured." type:"path"`
+	Cache   string `help:"Refresh from a RainVector cache at this HTTPS address instead of from KNMI directly: one anonymous fetch of a forecast somebody else already verified and published (ADR 0003). Takes the place of the endpoint and the key, never in addition to them."`
 }
+
+// directAPIURL is the endpoint above spelled as a value, so the two ways of
+// running this command can tell whether an endpoint was merely defaulted or
+// actually named alongside --cache.
+const directAPIURL = "https://api.dataplatform.knmi.nl"
 
 // Discovery looks at the newest files the API lists (its page limit) and
 // refuses to dig deeper than maxCandidates into them: a refresh that cannot
@@ -52,6 +58,28 @@ const (
 var forecastFileName = regexp.MustCompile(`^RAD_NL25_RAC_FM_(\d{12})\.h5$`)
 
 func (cmd *refreshCmd) Run(host runContext) error {
+	dir := cmd.Dir
+	if dir == "" {
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			return fmt.Errorf("no default directory for refreshed weather: pass --dir (%w)", err)
+		}
+		dir = filepath.Join(cache, "rainvector", "knmi")
+	}
+	ctx := context.Background()
+	if cmd.Cache != "" {
+		// A cache needs no provider key, so asking for one here would be a
+		// needless secret in a path that does not need it — and naming a KNMI
+		// endpoint beside --cache is a contradiction rather than a preference.
+		if cmd.APIURL != directAPIURL || cmd.KeyFile != "" {
+			return errors.New("--cache replaces direct access: name either a cache or a KNMI endpoint and key, not both")
+		}
+		client, err := cacheClient(cmd.Cache)
+		if err != nil {
+			return err
+		}
+		return refreshCache(ctx, client, dir, host.stdout)
+	}
 	// A personal key is only ever offered to KNMI itself (or to a loopback
 	// fake in the tests); an override that names any other endpoint is a
 	// misconfiguration, not a feature (DESIGN.md 4.3).
@@ -62,16 +90,8 @@ func (cmd *refreshCmd) Run(host runContext) error {
 	if err != nil {
 		return err
 	}
-	dir := cmd.Dir
-	if dir == "" {
-		cache, err := os.UserCacheDir()
-		if err != nil {
-			return fmt.Errorf("no default directory for refreshed weather: pass --dir (%w)", err)
-		}
-		dir = filepath.Join(cache, "rainvector", "knmi")
-	}
 	client := &opendata.Client{BaseURL: cmd.APIURL, APIKey: key}
-	return cmd.refresh(context.Background(), client, dir, host.stdout)
+	return cmd.refresh(ctx, client, dir, host.stdout)
 }
 
 // refresh installs the newest forecast-and-mask pair whose publication
