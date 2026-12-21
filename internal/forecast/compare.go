@@ -73,16 +73,23 @@ const minSpacing = time.Minute
 // traveler should ask for instead.
 const maxCandidates = 1000
 
-// depthQuantumMM is a nanometre of rain. It has to sit between two scales:
-// five orders under the 0.01 mm the source quantizes a cell to, so that any
-// difference the radar could report spans hundreds of buckets; and above the
-// round-off of summing a trip's subintervals, about 5e-11 mm for a hundred
-// millimetres of rain integrated in thirty-second steps, so that candidates
-// with the same rain share a bucket and tie on the next key instead of being
-// ordered by the last bits of a summation. Ranking on a grid rather than on a
-// tolerance window is also what keeps it transitive: under a window a chain of
-// near-equal candidates can end in a recommendation the comparator itself
-// ranks below a candidate it passed over.
+// depthQuantumMM is a picometre of rain, and comparing depths on a grid rather
+// than bit for bit is a decision about what "less rain first" means. It has to
+// sit between two scales: seven orders under the 0.01 mm the source quantizes a
+// cell to, so that any difference the radar itself could report spans hundreds
+// of buckets; and above the round-off of summing a trip's subintervals, about
+// 5e-11 mm for a hundred millimetres of rain integrated in thirty-second steps,
+// so that candidates with the same rain share a bucket and tie on the next key
+// instead of being ordered by the last bits of a summation. Ranking on a grid
+// rather than on a tolerance window is also what keeps it transitive: under a
+// window a chain of near-equal candidates can end in a recommendation the
+// comparator itself ranks below a candidate it passed over.
+//
+// The rule therefore says that depths in one bucket are the same rain, and that
+// the answer between them comes from the keys after depth. A raw comparison
+// would instead let any difference in the last bits decide, so a candidate that
+// accumulated a tenth of a picometre more would rank below one that saw the same
+// weather summed in a different order.
 const depthQuantumMM = 1e-9
 
 // Compare evaluates the same timed route at every candidate departure of a

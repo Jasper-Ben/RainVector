@@ -21,7 +21,6 @@ func (cmd *measureRastersCmd) Run() error {
 	if err != nil {
 		return err
 	}
-	defer product.Close()
 
 	var cells int
 	start := time.Now()

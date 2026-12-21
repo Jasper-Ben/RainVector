@@ -197,12 +197,10 @@ func TestKNMIFixtureParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open forecast: %v", err)
 	}
-	defer product.Close()
 	observation, err := knmi.Open(root + "RAD_NL25_RAC_RT_202612130600.h5")
 	if err != nil {
 		t.Fatalf("open accumulation: %v", err)
 	}
-	defer observation.Close()
 	raw, err := os.ReadFile(root + "domain-mask-revisions.json")
 	if err != nil {
 		t.Fatal(err)

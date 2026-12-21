@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"sort"
@@ -188,7 +189,6 @@ type File struct {
 	// RasterProduct is the product name the rasters themselves carry.
 	RasterProduct string
 
-	hdf    *hdf5.File
 	Source Source
 }
 
@@ -198,9 +198,6 @@ type Source struct {
 	SHA256 string
 	Bytes  int64
 }
-
-// Close releases the underlying HDF5 file.
-func (f *File) Close() error { return f.hdf.Close() }
 
 // Projection returns the verified projection for the product's CRS.
 func (f *File) Projection() (*geo.PolarStereographic, error) {
@@ -251,27 +248,35 @@ func Open(path string) (*File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("knmi: open %s: %w", path, err)
 	}
-	file, err := decode(handle, path, identify(path, raw))
-	if err != nil {
-		handle.Close()
-		return nil, err
-	}
-	return file, nil
+	// Nothing to release afterwards: a handle opened on a reader holds no
+	// descriptor, and the bytes it decodes from are kept by those reads.
+	return decode(handle, path, identify(path, raw))
 }
 
-// readProduct takes a KNMI file into memory, bounded: the decoder reads
-// lazily, so the bound is what keeps a wrong file from being read at all.
+// readProduct takes a KNMI file into memory within the bound above. The bound
+// is enforced by reading one byte past it from the same handle that supplies
+// the bytes: a size checked first and read afterwards describes a file that
+// may no longer be the one that arrives.
 func readProduct(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+	file, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("knmi: open %s: %w", path, err)
 	}
-	if info.Size() > maxProductBytes {
+	defer file.Close()
+
+	// The size is worth asking for even though it cannot be trusted: it lets a
+	// wrong file be refused without allocating for it. The read below is what
+	// enforces the bound, so a file that grows after this line is still refused.
+	if info, err := file.Stat(); err == nil && info.Size() > maxProductBytes {
 		return nil, fmt.Errorf("knmi: %s is %d bytes, far beyond any KNMI radar file; refusing to decode it", path, info.Size())
 	}
-	raw, err := os.ReadFile(path)
+
+	raw, err := io.ReadAll(io.LimitReader(file, maxProductBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("knmi: read %s: %w", path, err)
+	}
+	if int64(len(raw)) > maxProductBytes {
+		return nil, fmt.Errorf("knmi: %s is over %d bytes, far beyond any KNMI radar file; refusing to decode it", path, maxProductBytes)
 	}
 	return raw, nil
 }
@@ -325,10 +330,12 @@ func decode(handle *hdf5.File, path string, source Source) (*File, error) {
 		return nil, err
 	}
 
+	// The steps keep the datasets they read from, so the product itself holds no
+	// handle to the decoded file: after decode returns, the only copy of the
+	// weather is the bytes Open read and the rasters those datasets read.
 	product := &File{
 		Path:     path,
 		Geometry: geometry,
-		hdf:      handle,
 		Source:   source,
 	}
 	if product.HDFTagVersion, err = readText(index, "overview", "hdftag_version_number"); err != nil {

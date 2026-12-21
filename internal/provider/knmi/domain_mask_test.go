@@ -166,7 +166,6 @@ func BenchmarkPairDomainMask(b *testing.B) {
 			b.Fatal(err)
 		}
 		_, err = forecast.WithDomainMask(observation, revisions[outageForecast], revisions[outageObservation])
-		observation.Close()
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -179,6 +178,5 @@ func openDomainFixture(t testing.TB, filename string) *File {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { p.Close() })
 	return p
 }

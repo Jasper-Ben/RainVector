@@ -131,7 +131,6 @@ func (cmd *fetchCmd) Run() error {
 	if err != nil {
 		return fmt.Errorf("the downloaded file does not decode: %w", err)
 	}
-	defer product.Close()
 	report(product, os.Stdout)
 	// The files carry no licence or attribution text of their own; usage terms
 	// come from the catalogue record the download came from.
@@ -232,7 +231,6 @@ func (cmd *decodeCmd) Run() error {
 	if err != nil {
 		return err
 	}
-	defer product.Close()
 
 	if cmd.Out == "" {
 		report(product, os.Stdout)
@@ -268,7 +266,6 @@ func (cmd *compareCmd) Run() error {
 	if err != nil {
 		return err
 	}
-	defer product.Close()
 	got, err := verify.Build(product)
 	if err != nil {
 		return err
@@ -305,7 +302,6 @@ func (cmd *intervalsCmd) Run() error {
 	if err != nil {
 		return err
 	}
-	defer product.Close()
 
 	fmt.Printf("%s: reference time %s, horizon %s, %d steps of %v\n",
 		product.Product,
@@ -314,11 +310,6 @@ func (cmd *intervalsCmd) Run() error {
 		len(product.Steps), product.Interval)
 
 	accumulations := make([]*knmi.File, 0, len(cmd.Observations))
-	defer func() {
-		for _, product := range accumulations {
-			product.Close()
-		}
-	}()
 	for _, path := range cmd.Observations {
 		accumulation, err := knmi.Open(path)
 		if err != nil {

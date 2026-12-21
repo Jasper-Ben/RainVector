@@ -81,41 +81,27 @@ type snapshotFlags struct {
 
 // snapshot is a forecast decoded once and then only read. Every candidate of
 // a comparison reads this one object, so a refresh cannot move the basis of
-// comparison partway through (DESIGN.md 6.4).
+// comparison partway through (DESIGN.md 6.4). Decoding a product leaves no
+// file handle behind, so the snapshot is weather in memory and nothing that
+// needs releasing.
 type snapshot struct {
-	grid        *weather.Grid
-	product     *knmi.File
-	observation *knmi.File
+	grid *weather.Grid
 }
 
-// open decodes the forecast and the mask it must be paired with. Ownership of
-// both files passes to the returned snapshot; every path that gives up closes
-// what it already opened, so a refused pairing leaks no descriptor.
+// open decodes the forecast and the mask it must be paired with.
 func (flags snapshotFlags) open() (*snapshot, error) {
-	product, err := openForecast(flags.Forecast)
+	product, err := knmi.Open(flags.Forecast)
 	if err != nil {
 		return nil, err
 	}
-	ownProduct := true // until the snapshot takes it over
-	defer func() {
-		if ownProduct {
-			product.Close()
-		}
-	}()
 	if flags.Accumulation == "" {
 		companion, _ := product.DomainMaskFilename()
 		return nil, fmt.Errorf("%s requires its domain mask: pass --accumulation with %s (ADR 0008)", product.Source.Name, companion)
 	}
-	observation, err := openForecast(flags.Accumulation)
+	observation, err := knmi.Open(flags.Accumulation)
 	if err != nil {
 		return nil, err
 	}
-	ownObservation := true // until the snapshot takes it over
-	defer func() {
-		if ownObservation {
-			observation.Close()
-		}
-	}()
 	if flags.Revisions == "" {
 		return nil, errors.New("pairing requires --revisions with KNMI Open Data file records")
 	}
@@ -136,14 +122,7 @@ func (flags snapshotFlags) open() (*snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	ownProduct, ownObservation = false, false
-	return &snapshot{grid: grid, product: product, observation: observation}, nil
-}
-
-func (s *snapshot) Close() error {
-	first := s.product.Close()
-	second := s.observation.Close()
-	return errors.Join(first, second)
+	return &snapshot{grid: grid}, nil
 }
 
 // validity is the span of predictions in the snapshot, which the answer
@@ -183,7 +162,6 @@ func (cmd *tripCmd) Run(host runContext) error {
 	if err != nil {
 		return err
 	}
-	defer snap.Close()
 
 	result, err := forecast.Evaluate(context.Background(), timed, departure, snap.grid, options)
 	if err != nil {
@@ -285,12 +263,6 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 	return context.Run(runContext{stdout: stdout})
-}
-
-// openForecast opens one product file. The bound on what may be read into
-// memory lives with the decoder, which is the code that reads it.
-func openForecast(path string) (*knmi.File, error) {
-	return knmi.Open(path)
 }
 
 func main() {

@@ -119,10 +119,10 @@ func TestCompareRanksByDepthThenWetDurationThenDeparture(t *testing.T) {
 		},
 		{
 			// 0.1 mm/h for one five-minute interval is 0.0083 mm: nothing wet
-			// at this test's 1 mm/h threshold, and eight thousand ranking
+			// at this test's 1 mm/h threshold, and eight million ranking
 			// quanta away from dry. A candidate that saw any measurable rain
 			// is never mistaken for one that saw none, whichever leaves first,
-			// which is what keeps the nanometre grid from ever letting a wet
+			// which is what keeps the picometre grid from ever letting a wet
 			// candidate tie a dry one at the shipped 0.1 mm/h threshold
 			// either.
 			name:    "rain below the wet threshold still ranks below dry",
@@ -144,15 +144,15 @@ func TestCompareRanksByDepthThenWetDurationThenDeparture(t *testing.T) {
 			why:     "08:00 takes 1 mm/h throughout and 08:10 takes 2 then 0 mm/h: both 0.167 mm, but 10 wet minutes against 5",
 		},
 		{
-			name:    "a one-nanometre depth gap still ranks",
+			name:    "a one-picometre depth gap still ranks",
 			rates:   []float64{2.4e-8, 0, 1.2e-8, 0},
 			spacing: 10 * time.Minute,
 			latest:  reference.Add(10 * time.Minute),
 			want:    reference.Add(10 * time.Minute),
-			why:     "two nanometres of rain against one, neither reaching the wet threshold: the shallower candidate wins although it leaves later",
+			why:     "two picometres of rain against one, neither reaching the wet threshold: the shallower candidate wins although it leaves later",
 		},
 		{
-			// Depths 1.8, 1.2 and 0.6 nanometres of rain: half a quantum apart
+			// Depths 1.8, 1.2 and 0.6 picometres of rain: half a quantum apart
 			// between neighbours, 1.2 quanta between the first and the last. A
 			// tolerance of one quantum would call the first two equal and the
 			// last shallower than the first, so a scan would recommend 08:10,
@@ -438,7 +438,7 @@ func TestCompareRefusalNamesASpacingThatFits(t *testing.T) {
 }
 
 // TestCompareRanksDepthsThatOverflowItsGrid: ranking scales a depth onto a
-// nanometre grid, and past about 10^303 mm that scaling overflows to infinity
+// picometre grid, and past about 10^303 mm that scaling overflows to infinity
 // for every candidate. No forecast can come close; an interface implementation
 // that did must still rank by depth rather than let a tie fall through to the
 // wet-duration key.
@@ -462,6 +462,36 @@ func TestCompareRanksDepthsThatOverflowItsGrid(t *testing.T) {
 	if want := reference.Add(5 * time.Minute); !best.Departure.Equal(want) {
 		t.Errorf("recommended %s, want %s, the candidate with a thousand times less rain",
 			best.Departure.UTC(), want.UTC())
+	}
+}
+
+// TestCompareIgnoresDepthDifferencesBelowItsGrid: the two candidates differ
+// only in a depth below the grid's picometre, which the ranking calls the same
+// rain, so the answer comes from the keys after depth. Those are equal here
+// too, so the earlier departure wins even though the arithmetic gives it more
+// rain. Ranking on raw doubles would recommend the later one: the grid decides
+// that a tenth of a picometre of rain is not a difference worth choosing a
+// different departure over, whatever the wet threshold says about it.
+func TestCompareIgnoresDepthDifferencesBelowItsGrid(t *testing.T) {
+	reference := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	// 2.4e-9 mm/h for five minutes is 2e-10 mm of rain, and 1.6e-9 mm/h over
+	// the same span is 1.33e-10 mm: a fifth and a thirteenth of a picometre.
+	weather := intervalSteps{from: reference, step: 5 * time.Minute,
+		rates: []float64{2.4e-9, 0, 1.6e-9, 0}}
+	window := forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(5 * time.Minute)}
+
+	comparison, err := forecast.Compare(context.Background(), tenMinutesOnTheSpot(), window, weather,
+		compareOptions(reference, 5*time.Minute))
+	if err != nil {
+		t.Fatalf("compare: %v", err)
+	}
+	best := comparison.Recommendation()
+	if best == nil {
+		t.Fatal("no recommendation for two candidates with rain")
+	}
+	if !best.Departure.Equal(reference) {
+		t.Errorf("recommended %s, want the earliest %s: their rain differs by less than a picometre",
+			best.Departure.UTC(), reference.UTC())
 	}
 }
 

@@ -55,7 +55,6 @@ func (cmd *compareCmd) Run(host runContext) error {
 	if err != nil {
 		return err
 	}
-	defer snap.Close()
 
 	comparison, err := forecast.Compare(context.Background(), timed,
 		forecast.DepartureWindow{Earliest: earliest, Latest: latest}, snap.grid,

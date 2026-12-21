@@ -22,7 +22,6 @@ func (cmd *domainMaskCmd) Run() error {
 	if err != nil {
 		return err
 	}
-	defer forecast.Close()
 	if cmd.Accumulation == "" {
 		name, err := forecast.DomainMaskFilename()
 		if err != nil {
@@ -36,7 +35,6 @@ func (cmd *domainMaskCmd) Run() error {
 	if err != nil {
 		return err
 	}
-	defer observation.Close()
 	if cmd.Revisions == "" {
 		return fmt.Errorf("pairing requires --revisions with KNMI Open Data file records")
 	}

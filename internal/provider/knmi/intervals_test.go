@@ -18,7 +18,6 @@ const (
 // and their rasters are the same numbers.
 func TestStepLabelIsIntervalEnd(t *testing.T) {
 	forecast := open(t, wetForecastFile)
-	defer forecast.Close()
 
 	step := forecast.Steps[0]
 	if !step.HasLabel {
@@ -45,7 +44,6 @@ func TestStepLabelIsIntervalEnd(t *testing.T) {
 		t.Run(hypothesis.name, func(t *testing.T) {
 			from, to := hypothesis.span(step.Label, forecast.Interval)
 			observation := openObservationCovering(t, from, to)
-			defer observation.Close()
 
 			compared, agreed, forecastOnly := compareRasters(t, &step, &observation.Steps[0])
 			t.Logf("%s..%s: %d of %d cells identical, %d cells visible to the forecast only",
@@ -69,9 +67,7 @@ func TestStepLabelIsIntervalEnd(t *testing.T) {
 // outside its composite domain, the forecast does not.
 func TestForecastNeverMarksOutOfImageCells(t *testing.T) {
 	observation := open(t, wetRadarFile)
-	defer observation.Close()
 	forecast := open(t, wetForecastFile)
-	defer forecast.Close()
 
 	outOfImage := countState(t, &observation.Steps[0], OutOfImage)
 	if outOfImage == 0 {
@@ -91,7 +87,6 @@ func TestForecastNeverMarksOutOfImageCells(t *testing.T) {
 // each with its own scale and sentinel codes.
 func TestAccumulationProductCalibrationPerRaster(t *testing.T) {
 	observation := open(t, wetRadarFile)
-	defer observation.Close()
 
 	if len(observation.Steps) != 1 {
 		t.Fatalf("decoded %d precipitation rasters, want 1 (the product holds %d image groups)",
@@ -133,7 +128,6 @@ func openObservationCovering(t *testing.T, from, to time.Time) *File {
 			matches = append(matches, product)
 			continue
 		}
-		product.Close()
 	}
 	if len(matches) != 1 {
 		t.Fatalf("%d accumulation products cover %s to %s, want exactly 1", len(matches), from.Format(time.RFC3339), to.Format(time.RFC3339))

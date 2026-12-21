@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -31,12 +32,20 @@ func TestOpenKeepsTheBytesItWasGiven(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	defer file.Close()
 
 	if want := hex.EncodeToString(sum(original)); file.Source.SHA256 != want {
 		t.Errorf("Source.SHA256 = %s, want %s, the digest of the bytes read", file.Source.SHA256, want)
 	}
-	before := rasterDigest(t, file)
+
+	// What this product's rasters must decode to, taken from a second handle so
+	// that the subject below stays entirely unread: an implementation that
+	// decodes a raster the first time it is asked could otherwise satisfy the
+	// comparison from a cache it warmed above and still read the file again.
+	reference, err := Open(path)
+	if err != nil {
+		t.Fatalf("open reference: %v", err)
+	}
+	expected := rasterDigest(t, reference)
 
 	// Swap the file out from under the open snapshot: another real product on
 	// the same grid, so a decoder still reading the path would answer rather
@@ -52,8 +61,21 @@ func TestOpenKeepsTheBytesItWasGiven(t *testing.T) {
 		t.Fatal("the swap put the same bytes back")
 	}
 
-	if after := rasterDigest(t, file); after != before {
-		t.Errorf("the rasters changed after the file behind the snapshot did: %s became %s", before, after)
+	// The subject's rasters are read for the first time here, after the swap.
+	// Nothing may still be reading through a handle Open gave up on its way out,
+	// so drop everything unreachable before asking for the first raster.
+	runtime.GC()
+	if got := rasterDigest(t, file); got != expected {
+		t.Errorf("the rasters changed after the file behind the snapshot did: %s became %s", expected, got)
+	}
+	// And the swap reached a snapshot opened after it, so the two openings above
+	// really were different products rather than one fixture read twice.
+	swapped, err := Open(path)
+	if err != nil {
+		t.Fatalf("open the swapped file: %v", err)
+	}
+	if got := rasterDigest(t, swapped); got == expected {
+		t.Error("a snapshot opened after the swap reads the original product")
 	}
 }
 

@@ -23,7 +23,6 @@ func TestDecodedContractMatchesReference(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open fixture: %v", err)
 	}
-	defer product.Close()
 
 	got, err := Build(product)
 	if err != nil {
@@ -106,7 +105,6 @@ func TestDecodedAccumulationMatchesReference(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open accumulation product: %v", err)
 	}
-	defer product.Close()
 
 	got, err := Build(product)
 	if err != nil {
