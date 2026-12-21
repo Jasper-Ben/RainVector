@@ -31,6 +31,7 @@ func TestCompareRecommendsAFullyCoveredDeparture(t *testing.T) {
 		"window=2026-12-13T06:00:00Z..2026-12-13T07:47:30Z spacing=15m0s",
 		"candidates=9",
 		"reference=2026-12-13T06:00:00Z", "age=0s", "fresh",
+		"valid=2026-12-13T05:55:00Z..2026-12-13T08:00:00Z",
 		"departure=2026-12-13T07:47:30Z",
 		"coverage=100.0%", "complete",
 		"recommend departure=",
@@ -122,6 +123,38 @@ func TestCompareRecommendsNothingWithoutFullCoverage(t *testing.T) {
 	}
 	if !strings.Contains(out, "no-estimate") || strings.Contains(out, "rain=0.00mm wet=0s peak=0.0mm/h coverage=0.0%") {
 		t.Errorf("a candidate with no coverage at all read as dry instead of unknown:\n%s", out)
+	}
+}
+
+// TestCompareDefaultsToFiveMinuteSpacing: the default candidate interval is
+// the design's five minutes (DESIGN.md 6.4), anchored at the earliest
+// departure and reaching the latest one exactly.
+func TestCompareDefaultsToFiveMinuteSpacing(t *testing.T) {
+	var stdout bytes.Buffer
+	if err := run(compare(t, compareFlags{
+		earliest: "2026-12-13T06:00:00Z",
+		latest:   "2026-12-13T06:20:00Z",
+		now:      "2026-12-13T06:00:00Z",
+	}), &stdout); err != nil {
+		t.Fatalf("compare: %v\n%s", err, stdout.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{"spacing=5m0s", "candidates=5", "departure=2026-12-13T06:20:00Z"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("default spacing answer misses %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestCompareResolvesNowOnce: a window whose endpoints both say now names one
+// instant, not the two the clock happened to read a few microseconds apart.
+func TestCompareResolvesNowOnce(t *testing.T) {
+	var stdout bytes.Buffer
+	if err := run(compare(t, compareFlags{earliest: "now", latest: "now"}), &stdout); err != nil {
+		t.Fatalf("compare: %v\n%s", err, stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "candidates=1") {
+		t.Errorf("two clock readings made two candidates:\n%s", stdout.String())
 	}
 }
 

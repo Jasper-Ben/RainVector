@@ -100,7 +100,7 @@ func Compare(ctx context.Context, route TimedRoute, window DepartureWindow, weat
 	}
 	if window.Latest.Before(window.Earliest) {
 		return Comparison{}, fmt.Errorf("forecast: the latest departure %s precedes the earliest %s",
-			window.Latest.Format(time.RFC3339Nano), window.Earliest.Format(time.RFC3339))
+			window.Latest.Format(time.RFC3339Nano), window.Earliest.Format(time.RFC3339Nano))
 	}
 	if opts.Spacing < minSpacing {
 		return Comparison{}, fmt.Errorf("forecast: candidate spacing %v is finer than the %v the forecast resolves", opts.Spacing, minSpacing)
@@ -112,7 +112,8 @@ func Compare(ctx context.Context, route TimedRoute, window DepartureWindow, weat
 		// A span wider than a Duration cannot be measured, and a saturated
 		// one would leave the enumeration below skipping over departures it
 		// never visited.
-		return Comparison{}, fmt.Errorf("forecast: the window %s to %s is wider than this package can count", window.Earliest, window.Latest)
+		return Comparison{}, fmt.Errorf("forecast: the window %s to %s spans more than one duration can count; narrow the window",
+			window.Earliest.Format(time.RFC3339Nano), window.Latest.Format(time.RFC3339Nano))
 	}
 
 	departures, err := candidates(window, opts.Spacing)
@@ -205,6 +206,23 @@ func better(a, b CandidateDeparture) bool {
 	return a.Departure.Before(b.Departure)
 }
 
+// depthKey turns a depth into its place on that grid. Nothing the forecast can
+// produce comes near the ceiling, and an interface implementation that handed
+// over a depth that huge still gets a usable order rather than an integer
+// wrap-around that would rank it as the driest trip imaginable.
 func depthKey(rainMM float64) int64 {
-	return int64(math.Round(rainMM / depthQuantumMM))
+	steps := math.Round(rainMM / depthQuantumMM)
+	switch {
+	case steps >= maxInt64AsFloat:
+		return math.MaxInt64
+	case steps <= -maxInt64AsFloat:
+		return math.MinInt64
+	default:
+		return int64(steps)
+	}
 }
+
+// maxInt64AsFloat is the largest magnitude whose int64 conversion is defined;
+// a float64 cannot hold math.MaxInt64 exactly, so the comparison is against
+// 2^63 and the extremes fall back to the boundary keys.
+const maxInt64AsFloat = 1 << 63

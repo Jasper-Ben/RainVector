@@ -15,26 +15,37 @@ type compareCmd struct {
 	evaluationFlags
 	snapshotFlags
 
-	Earliest   string        `required:"" help:"Earliest acceptable departure as RFC 3339, or now."`
-	Latest     string        `required:"" help:"Latest acceptable departure as RFC 3339, or now."`
-	Spacing    time.Duration `default:"5m" help:"Candidate interval, anchored at the earliest departure; the latest departure is checked too."`
-	StaleAfter time.Duration `default:"15m" help:"Age from the forecast reference time past which the answer says stale; provisional, three times the verified 5-minute forecast step."`
+	Earliest string        `required:"" help:"Earliest acceptable departure as RFC 3339, or now."`
+	Latest   string        `required:"" help:"Latest acceptable departure as RFC 3339, or now."`
+	Spacing  time.Duration `default:"5m" help:"Candidate interval, anchored at the earliest departure; the latest departure is checked too."`
+	// The product publishes five-minute steps, which is what a snapshot ages
+	// against; no measured skill curve says how many of them may pass before
+	// the answer should say stale, so the default is stated as provisional
+	// rather than dressed up as a derivation (DESIGN.md 13, spec "Further
+	// Notes": no defaults resting on unverified properties).
+	StaleAfter time.Duration `default:"15m" help:"Age from the forecast reference time past which the answer says stale; provisional, three 5-minute forecast steps, no measured freshness threshold yet."`
 }
 
 func (cmd *compareCmd) Run(host runContext) error {
 	stdout := host.stdout
-	options, err := cmd.evaluationFlags.options()
+	// One reading of the clock: an endpoint that says now names the same
+	// instant the forecast age is measured at, not a later one.
+	answer, err := answerTime(cmd.evaluationFlags.Now)
+	if err != nil {
+		return fmt.Errorf("--now: %w", err)
+	}
+	options, err := cmd.evaluationFlags.options(answer)
 	if err != nil {
 		return err
 	}
 	if cmd.StaleAfter <= 0 {
 		return fmt.Errorf("--stale-after %v is not a positive duration", cmd.StaleAfter)
 	}
-	earliest, err := parseTime(cmd.Earliest)
+	earliest, err := parseTime(cmd.Earliest, answer)
 	if err != nil {
 		return fmt.Errorf("--earliest: %w", err)
 	}
-	latest, err := parseTime(cmd.Latest)
+	latest, err := parseTime(cmd.Latest, answer)
 	if err != nil {
 		return fmt.Errorf("--latest: %w", err)
 	}
@@ -64,6 +75,8 @@ func (cmd *compareCmd) Run(host runContext) error {
 	}
 	fmt.Fprintf(stdout, "reference=%s age=%s %s\n",
 		formatTime(comparison.ReferenceTime), comparison.ForecastAge, current)
+	validFrom, validTo := snap.validity()
+	fmt.Fprintf(stdout, "valid=%s..%s\n", formatTime(validFrom), formatTime(validTo))
 	for _, candidate := range comparison.Candidates {
 		fmt.Fprintln(stdout, candidateLine(candidate, travel))
 	}

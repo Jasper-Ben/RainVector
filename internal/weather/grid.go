@@ -24,12 +24,13 @@ type Step struct {
 }
 
 // Grid samples a regular grid of steps. A Grid is safe for one evaluation at
-// a time. Each raster is read through its step's Values at most once and kept
-// for the Grid's lifetime: a departure comparison revisits the same steps for
-// every candidate, and re-decoding them costs about 4 ms per raster, which is
-// what turned a 61-candidate comparison into six seconds. The bound is the
-// product itself — 25 steps of 765x700 samples is 25.5 MiB — because a step
-// cannot be dropped and re-read without paying exactly the cost above.
+// a time. A raster is read through its step's Values once and then kept, while
+// the cache has room for it: a departure comparison revisits the same steps for
+// every candidate, and re-decoding costs about 4 ms per raster, which is what
+// turned a 61-candidate comparison into six seconds. The verified product's 25
+// steps of 765x700 samples, 25.5 MiB, fit; past the limit below a step is
+// decoded again on each visit instead, the behaviour before comparisons made
+// the repeat cost visible.
 //
 // Spatial weights are bilinear between cell centers. A masked, missing or
 // off-grid neighbour with positive weight makes the whole sample unknown:

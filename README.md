@@ -23,7 +23,7 @@ go run ./cmd/rainvector compare --gpx ride.gpx --speed 28 \
   --revisions testdata/knmi/domain-mask-revisions.json
 ```
 
-It recommends a departure only when the forecast covers that candidate's whole trip, ranking the fully covered ones by rain depth, then wet duration, then earliest departure. Candidates with gaps stay listed as partial and are never ranked as dry, and if none is fully covered the answer says so instead of naming a winner. `--stale-after` (15 minutes by default) marks an old snapshot; a stale one that still covers every candidate can still carry a recommendation.
+It recommends a departure only when the forecast covers that candidate's whole trip, ranking the fully covered ones by rain depth, then wet duration, then earliest departure. Candidates with gaps stay listed as partial and are never ranked as dry, and if none is fully covered the answer says so instead of naming a winner. The answer also reports the snapshot's age and the span it is valid for, so you can see which candidates ran past the end of the forecast. `--stale-after` (15 minutes by default, provisional) marks an old snapshot; a stale one that still covers every candidate can still carry a recommendation. A window needing more than 1000 candidates is refused with the spacing to ask for instead of being shortened.
 
 ## What RainVector will do
 

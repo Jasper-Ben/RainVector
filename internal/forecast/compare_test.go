@@ -118,12 +118,15 @@ func TestCompareRanksByDepthThenWetDurationThenDeparture(t *testing.T) {
 			why:     "08:00 takes 3 then 0 mm/h for 0.25 mm in 5 wet minutes; 08:10 takes 1 mm/h throughout for 0.167 mm in 10 wet minutes",
 		},
 		{
+			// The shallower-wet candidate leaves later on purpose: were the
+			// wet-duration key ever dropped, the earliest-departure key would
+			// silently answer here and this case would still pass.
 			name:    "wet duration breaks a depth tie",
-			rates:   []float64{2, 0, 1, 1},
+			rates:   []float64{1, 1, 2, 0},
 			spacing: 10 * time.Minute,
 			latest:  reference.Add(10 * time.Minute),
-			want:    reference,
-			why:     "08:00 takes 2 then 0 mm/h and 08:10 takes 1 mm/h throughout: both 0.167 mm, but 5 wet minutes against 10",
+			want:    reference.Add(10 * time.Minute),
+			why:     "08:00 takes 1 mm/h throughout and 08:10 takes 2 then 0 mm/h: both 0.167 mm, but 10 wet minutes against 5",
 		},
 		{
 			name:    "a sub-micrometre depth gap still ranks",
@@ -132,6 +135,22 @@ func TestCompareRanksByDepthThenWetDurationThenDeparture(t *testing.T) {
 			latest:  reference.Add(10 * time.Minute),
 			want:    reference.Add(10 * time.Minute),
 			why:     "0.000002 mm against 0.000001 mm, neither reaching the wet threshold: the shallower candidate wins although it leaves later",
+		},
+		{
+			// Depths 0.0000000018, 0.0000000012 and 0.0000000006 mm, gaps of
+			// half a nanometre between neighbours and 1.2 nanometres between
+			// the first and the last. Ranking with a tolerance would call the
+			// first two equal, the last shallower than the first, and so
+			// recommend 08:10 — a candidate the comparator itself ranks below
+			// the 08:05 it passed over. On a fixed grid all three are the
+			// same key, the tie breaks to the earliest, and the answer agrees
+			// with the comparator.
+			name:    "nanometre differences tie instead of cycling",
+			rates:   []float64{10.8e-9, 10.8e-9, 3.6e-9, 3.6e-9},
+			spacing: 5 * time.Minute,
+			latest:  reference.Add(10 * time.Minute),
+			want:    reference,
+			why:     "all three depths land on one ranking key, so the earliest departure recommends",
 		},
 	}
 	for _, testCase := range cases {
@@ -333,7 +352,7 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 				Options: forecast.Options{Now: reference},
 				Spacing: 100 * 365 * 24 * time.Hour,
 			},
-			want: "wider",
+			want: "narrow the window",
 		},
 	}
 	for _, testCase := range cases {

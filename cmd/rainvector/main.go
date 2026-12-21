@@ -52,8 +52,8 @@ type evaluationFlags struct {
 	Now            string        `default:"now" help:"Time the answer is given at, for forecast age."`
 }
 
-func (flags evaluationFlags) options() (forecast.Options, error) {
-	now, err := parseTime(flags.Now)
+func (flags evaluationFlags) options(answer time.Time) (forecast.Options, error) {
+	now, err := parseTime(flags.Now, answer)
 	if err != nil {
 		return forecast.Options{}, fmt.Errorf("--now: %w", err)
 	}
@@ -146,6 +146,13 @@ func (s *snapshot) Close() error {
 	return errors.Join(first, second)
 }
 
+// validity is the span the snapshot speaks for, which the answer reports next
+// to the age: a candidate departure whose trip runs past the end of it is not
+// dry out there, it is uncovered.
+func (s *snapshot) validity() (from, to time.Time) {
+	return s.grid.Steps[0].From, s.grid.Steps[len(s.grid.Steps)-1].To
+}
+
 type tripCmd struct {
 	routeFlags
 	evaluationFlags
@@ -156,11 +163,15 @@ type tripCmd struct {
 
 func (cmd *tripCmd) Run(host runContext) error {
 	stdout := host.stdout
-	options, err := cmd.evaluationFlags.options()
+	answer, err := answerTime(cmd.evaluationFlags.Now)
+	if err != nil {
+		return fmt.Errorf("--now: %w", err)
+	}
+	options, err := cmd.evaluationFlags.options(answer)
 	if err != nil {
 		return err
 	}
-	departure, err := parseTime(cmd.Depart)
+	departure, err := parseTime(cmd.Depart, answer)
 	if err != nil {
 		return fmt.Errorf("--depart: %w", err)
 	}
@@ -223,6 +234,13 @@ func readLimited(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+// answerTime resolves the instant the answer is given at, reading the clock
+// once. Every other "now" in the arguments resolves to it, so one answer
+// cannot name two different instants for the same moment.
+func answerTime(value string) (time.Time, error) {
+	return parseTime(value, time.Now())
+}
+
 // formatTime prints an instant with every nanosecond the input carried: an
 // off-grid latest departure a fraction of a second from a grid candidate must
 // not print as the same departure, and RFC 3339 accepts sub-second input.
@@ -231,10 +249,10 @@ func formatTime(at time.Time) string {
 	return at.Format(time.RFC3339Nano)
 }
 
-// parseTime reads an RFC 3339 instant; "now" resolves to the clock.
-func parseTime(value string) (time.Time, error) {
+// parseTime reads an RFC 3339 instant; "now" resolves to the given clock.
+func parseTime(value string, now time.Time) (time.Time, error) {
 	if value == "now" {
-		return time.Now(), nil
+		return now, nil
 	}
 	at, err := time.Parse(time.RFC3339, value)
 	if err != nil {
