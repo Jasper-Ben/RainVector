@@ -146,11 +146,14 @@ func (s *snapshot) Close() error {
 	return errors.Join(first, second)
 }
 
-// validity is the span the snapshot speaks for, which the answer reports next
-// to the age: a candidate departure whose trip runs past the end of it is not
-// dry out there, it is uncovered.
+// validity is the span of predictions in the snapshot, which the answer
+// reports next to the age: a candidate departure whose trip runs past the end
+// of it is not dry out there, it is uncovered. It starts at the reference time
+// and not at the first step, because the first step of reference time T holds
+// the observed 5 minutes before T — real rain, already fallen, and not a
+// prediction (knmi.StepInterval).
 func (s *snapshot) validity() (from, to time.Time) {
-	return s.grid.Steps[0].From, s.grid.Steps[len(s.grid.Steps)-1].To
+	return s.grid.Reference, s.grid.Steps[len(s.grid.Steps)-1].To
 }
 
 type tripCmd struct {

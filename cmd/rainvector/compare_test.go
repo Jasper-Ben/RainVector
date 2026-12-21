@@ -32,7 +32,9 @@ func TestCompareRecommendsAFullyCoveredDeparture(t *testing.T) {
 		"window=2026-12-13T06:00:00Z..2026-12-13T07:47:30Z spacing=15m0s",
 		"candidates=9",
 		"reference=2026-12-13T06:00:00Z", "age=0s", "fresh",
-		"valid=2026-12-13T05:55:00Z..2026-12-13T08:00:00Z",
+		// Predictions only: the first step of the reference time is the
+		// measured five minutes before it, so validity starts at 06:00.
+		"valid=2026-12-13T06:00:00Z..2026-12-13T08:00:00Z",
 		"departure=2026-12-13T07:47:30Z",
 		"coverage=100.0%", "complete",
 		"recommend departure=",

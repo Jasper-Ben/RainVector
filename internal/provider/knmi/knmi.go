@@ -227,7 +227,17 @@ func StepInterval(label time.Time, interval time.Duration) (from, to time.Time) 
 	return label.Add(-interval), label
 }
 
-// Open decodes a KNMI product file.
+// Open decodes a KNMI product file. Everything later read from it comes from
+// the one handle opened here, which is what makes an evaluation's snapshot one
+// file rather than a set of files assembled during the run. What that does not
+// buy is immutability: rasters decode as they are first sampled, so a process
+// rewriting this same file in place mid-run would be read through this handle,
+// and the provenance digest recorded here would describe the bytes as they
+// were at open, not as they were at each raster. Nothing in this product
+// rewrites a published file — ADR 0001 has no background refresh and ADR 0005
+// publishes immutable payloads and replaces a manifest pointer — so the answer
+// is not a re-hash here but a checksum-verified install where the file
+// arrives, which is the refresh path's job.
 func Open(path string) (*File, error) {
 	handle, err := hdf5.Open(path)
 	if err != nil {

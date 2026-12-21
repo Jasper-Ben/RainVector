@@ -118,6 +118,21 @@ func TestCompareRanksByDepthThenWetDurationThenDeparture(t *testing.T) {
 			why:     "08:00 takes 3 then 0 mm/h for 0.25 mm in 5 wet minutes; 08:10 takes 1 mm/h throughout for 0.167 mm in 10 wet minutes",
 		},
 		{
+			// 0.1 mm/h for one five-minute interval is 0.0083 mm: nothing wet
+			// at this test's 1 mm/h threshold, and eight thousand ranking
+			// quanta away from dry. A candidate that saw any measurable rain
+			// is never mistaken for one that saw none, whichever leaves first,
+			// which is what keeps the nanometre grid from ever letting a wet
+			// candidate tie a dry one at the shipped 0.1 mm/h threshold
+			// either.
+			name:    "rain below the wet threshold still ranks below dry",
+			rates:   []float64{0.1, 0, 0, 0},
+			spacing: 10 * time.Minute,
+			latest:  reference.Add(10 * time.Minute),
+			want:    reference.Add(10 * time.Minute),
+			why:     "08:00 trickles at 0.1 mm/h for five minutes and 08:10 stays dry: the dry candidate ranks first although it leaves later",
+		},
+		{
 			// The shallower-wet candidate leaves later on purpose: were the
 			// wet-duration key ever dropped, the earliest-departure key would
 			// silently answer here and this case would still pass.
@@ -382,6 +397,10 @@ func TestCompareRefusalNamesASpacingThatFits(t *testing.T) {
 	}{
 		{span: 24 * time.Hour, want: 1000},
 		{span: 16*time.Hour + 55*time.Minute + 39*time.Second, want: 1000},
+		// The same span and one nanosecond more no longer divides by 999, so
+		// the extra off-grid visit is due and the suggestion must be a second
+		// coarser; rounding the quotient down would ask for 1001 candidates.
+		{span: 16*time.Hour + 55*time.Minute + 39*time.Second + time.Nanosecond, want: 1000},
 	}
 	for _, testCase := range cases {
 		day := intervalSteps{from: reference, step: 5 * time.Minute, rates: make([]float64, 24*12)}

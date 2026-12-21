@@ -179,13 +179,17 @@ func candidates(window DepartureWindow, spacing time.Duration) ([]time.Time, err
 		count++
 	}
 	if count > maxCandidates {
-		// The finest whole-second spacing that fits: a window needs the extra
-		// off-grid visit only when the spacing does not divide the span, and
-		// then the spacing above span/(limit−1) already costs two fewer visits
-		// than the limit allows. A 16h55m39s window divides by 999 exactly, so
-		// 1m1s answers it with 1000 candidates and 1m2s would skip a departure
-		// nobody asked to lose.
-		suggested := span / (maxCandidates - 1)
+		// The finest whole-second spacing that fits. Dividing by one fewer
+		// than the limit leaves room for the extra off-grid visit, which is
+		// only due when the spacing does not divide the span, and rounding up
+		// the quotient is what makes the nanosecond case work: 16h55m39s
+		// divides by 999 exactly, so 1m1s answers it with 1000 candidates,
+		// while 16h55m39s and a nanosecond needs 1m2s or it asks for 1001.
+		fit := time.Duration(maxCandidates - 1)
+		suggested := span / fit
+		if span%fit != 0 {
+			suggested++
+		}
 		if rest := suggested % time.Second; rest != 0 {
 			suggested += time.Second - rest
 		}
@@ -230,6 +234,13 @@ func better(a, b CandidateDeparture) bool {
 // past that ceiling would tie. Past 2^53 quanta adjacent places stop resolving
 // and past about 10^303 mm the scaling overflows outright, both of which are
 // depths no forecast describes; better falls back to the raw numbers there.
+//
+// The grid is fine enough that it never blurs a difference the source could
+// have reported. The 0.1 mm/h wet threshold, sampled thirty seconds apart,
+// leaves at least 0.00083 mm on a candidate that was wet at all: over eight
+// thousand quanta. A candidate that saw rain and one that saw none therefore
+// cannot share a key, and the tie-breaking the grid forces only happens
+// between depths no radar could tell apart.
 func depthKey(rainMM float64) float64 {
 	return math.Round(rainMM / depthQuantumMM)
 }

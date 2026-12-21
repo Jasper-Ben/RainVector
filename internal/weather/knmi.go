@@ -49,6 +49,7 @@ func KNMI(product *knmi.File, masked *knmi.MaskedForecast) (*Grid, error) {
 				knmi.DomainMaskDataset, knmi.DomainMaskVersion, masked.MaskSource().Name, masked.MaskSource().SHA256),
 			"data attribution: KNMI, https://dataplatform.knmi.nl, CC BY 4.0",
 			"modification: accumulation depths divided by the forecast interval to precipitation rates",
+			"interval semantics: the first step of the reference time holds measured rain for the five minutes before it; later steps are forecasts",
 		},
 	}, nil
 }
