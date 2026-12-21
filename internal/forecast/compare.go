@@ -73,7 +73,7 @@ const minSpacing = time.Minute
 // traveler should ask for instead.
 const maxCandidates = 1000
 
-// depthQuantumMM is a micrometre of rain: four orders below the 0.01 mm the
+// depthQuantumMM is a nanometre of rain: four orders below the 0.01 mm the
 // source quantizes each cell to, and some fourteen orders above the
 // round-off of summing a trip's subintervals. Ranking on that grid is what
 // makes equal depths tie on the next key rather than on summation order and,
@@ -179,8 +179,18 @@ func candidates(window DepartureWindow, spacing time.Duration) ([]time.Time, err
 		count++
 	}
 	if count > maxCandidates {
-		return nil, fmt.Errorf("forecast: %s at %s spacing needs %d candidates, over the %d limit; coarsen the spacing deliberately",
-			span, spacing, count, maxCandidates)
+		// Rounding the suggestion up to a whole second, and dividing by two
+		// fewer than the limit, leaves the extra visit for an off-grid latest
+		// departure: the smallest spacing that is guaranteed to fit.
+		suggested := span / (maxCandidates - 2)
+		if rest := suggested % time.Second; rest != 0 {
+			suggested += time.Second - rest
+		}
+		if suggested < minSpacing {
+			suggested = minSpacing
+		}
+		return nil, fmt.Errorf("forecast: %s at %s spacing needs %d candidates, over the %d limit; ask for at least %s and decide what that skips",
+			span, spacing, count, maxCandidates, suggested)
 	}
 	departures := make([]time.Time, 0, count)
 	for step := int64(0); step <= int64(steps); step++ {
@@ -206,23 +216,11 @@ func better(a, b CandidateDeparture) bool {
 	return a.Departure.Before(b.Departure)
 }
 
-// depthKey turns a depth into its place on that grid. Nothing the forecast can
-// produce comes near the ceiling, and an interface implementation that handed
-// over a depth that huge still gets a usable order rather than an integer
-// wrap-around that would rank it as the driest trip imaginable.
-func depthKey(rainMM float64) int64 {
-	steps := math.Round(rainMM / depthQuantumMM)
-	switch {
-	case steps >= maxInt64AsFloat:
-		return math.MaxInt64
-	case steps <= -maxInt64AsFloat:
-		return math.MinInt64
-	default:
-		return int64(steps)
-	}
+// depthKey turns a depth into its place on that grid. The place stays a
+// float64: beyond 2^53 quanta, 9 million metres of rain, adjacent places stop
+// resolving, which is also where a float stops resolving the depth itself. An
+// integer key would instead have needed a ceiling to convert to, and two
+// absurd depths sharing that ceiling would tie.
+func depthKey(rainMM float64) float64 {
+	return math.Round(rainMM / depthQuantumMM)
 }
-
-// maxInt64AsFloat is the largest magnitude whose int64 conversion is defined;
-// a float64 cannot hold math.MaxInt64 exactly, so the comparison is against
-// 2^63 and the extremes fall back to the boundary keys.
-const maxInt64AsFloat = 1 << 63

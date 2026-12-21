@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testdata = "../../testdata/knmi/"
@@ -42,6 +43,39 @@ func TestTripEndToEnd(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("output misses %q:\n%s", want, out)
 		}
+	}
+}
+
+// TestTripNowAgesTheForecastWithoutMovingTheDeparture: --now is the freshness
+// reference, not a departure. A traveler who replays an answer against a
+// stated instant must still be asked where they are going.
+func TestTripNowAgesTheForecastWithoutMovingTheDeparture(t *testing.T) {
+	var stdout bytes.Buffer
+	err := run([]string{
+		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
+		"--now", "2026-12-13T06:00:00Z",
+		testdata + "RAD_NL25_RAC_FM_202612130600.h5",
+		"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
+		"--revisions", testdata + "domain-mask-revisions.json",
+	}, &stdout)
+	if err != nil {
+		t.Fatalf("trip: %v\n%s", err, stdout.String())
+	}
+	out := stdout.String()
+	first := strings.SplitN(out, "\n", 2)[0]
+	if len(strings.Fields(first)) == 0 || !strings.HasPrefix(strings.Fields(first)[0], "departure=") {
+		t.Fatalf("no departure on the first line:\n%s", out)
+	}
+	printed := strings.TrimPrefix(strings.Fields(first)[0], "departure=")
+	departed, err := time.Parse(time.RFC3339Nano, printed)
+	if err != nil {
+		t.Fatalf("departure %q: %v", printed, err)
+	}
+	if !departed.After(time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)) {
+		t.Errorf("--now moved the departure to %s instead of leaving it when it is:\n%s", printed, out)
+	}
+	if !strings.Contains(out, "age=0s") {
+		t.Errorf("--now stopped ageing the forecast:\n%s", out)
 	}
 }
 

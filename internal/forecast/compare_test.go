@@ -129,7 +129,7 @@ func TestCompareRanksByDepthThenWetDurationThenDeparture(t *testing.T) {
 			why:     "08:00 takes 1 mm/h throughout and 08:10 takes 2 then 0 mm/h: both 0.167 mm, but 10 wet minutes against 5",
 		},
 		{
-			name:    "a sub-micrometre depth gap still ranks",
+			name:    "a one-nanometre depth gap still ranks",
 			rates:   []float64{2.4e-5, 0, 1.2e-5, 0},
 			spacing: 10 * time.Minute,
 			latest:  reference.Add(10 * time.Minute),
@@ -137,15 +137,14 @@ func TestCompareRanksByDepthThenWetDurationThenDeparture(t *testing.T) {
 			why:     "0.000002 mm against 0.000001 mm, neither reaching the wet threshold: the shallower candidate wins although it leaves later",
 		},
 		{
-			// Depths 0.0000000018, 0.0000000012 and 0.0000000006 mm, gaps of
-			// half a nanometre between neighbours and 1.2 nanometres between
-			// the first and the last. Ranking with a tolerance would call the
-			// first two equal, the last shallower than the first, and so
-			// recommend 08:10 — a candidate the comparator itself ranks below
-			// the 08:05 it passed over. On a fixed grid all three are the
-			// same key, the tie breaks to the earliest, and the answer agrees
-			// with the comparator.
-			name:    "nanometre differences tie instead of cycling",
+			// Depths 1.8, 1.2 and 0.6 picometres of rain: half a picometre
+			// between neighbours, 1.2 picometres between the first and the
+			// last. Ranking with a tolerance would call the first two equal,
+			// the last shallower than the first, and so recommend 08:10 — a
+			// candidate the comparator itself ranks below the 08:05 it passed
+			// over. On a fixed grid all three share a key, the tie breaks to
+			// the earliest, and the answer agrees with the comparator.
+			name:    "picometre differences tie instead of cycling",
 			rates:   []float64{10.8e-9, 10.8e-9, 3.6e-9, 3.6e-9},
 			spacing: 5 * time.Minute,
 			latest:  reference.Add(10 * time.Minute),
@@ -335,7 +334,7 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 			options: forecast.CompareOptions{
 				Options: forecast.Options{Now: reference}, Spacing: time.Minute,
 			},
-			want: "coarsen the spacing",
+			want: "ask for at least",
 		},
 		{
 			// Two thousand years apart: the span no longer fits a Duration,
@@ -367,6 +366,44 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 		if len(comparison.Candidates) != 0 {
 			t.Errorf("%s: err = %v, and still got %d candidates", testCase.name, err, len(comparison.Candidates))
 		}
+	}
+}
+
+// TestCompareRefusalNamesASpacingThatFits: a limit is only guidance if the
+// traveler can act on it, so the spacing the refusal prints must bring the
+// same window under the limit rather than refuse again.
+func TestCompareRefusalNamesASpacingThatFits(t *testing.T) {
+	reference := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	day := intervalSteps{from: reference, step: 5 * time.Minute, rates: make([]float64, 24*12)}
+	route := tenMinutesOnTheSpot()
+	window := forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(24 * time.Hour)}
+	options := compareOptions(reference, time.Minute)
+
+	_, refused := forecast.Compare(context.Background(), route, window, day, options)
+	if refused == nil {
+		t.Fatal("a 24 hour window at one minute spacing returned no refusal")
+	}
+	const marker = "ask for at least "
+	at := strings.Index(refused.Error(), marker)
+	if at < 0 {
+		t.Fatalf("refusal names no spacing: %v", refused)
+	}
+	named := refused.Error()[at+len(marker):]
+	if space := strings.IndexByte(named, ' '); space >= 0 {
+		named = named[:space]
+	}
+	suggested, err := time.ParseDuration(named)
+	if err != nil {
+		t.Fatalf("refusal names %q, which is no duration: %v", named, err)
+	}
+	options.Spacing = suggested
+	comparison, err := forecast.Compare(context.Background(), route, window, day, options)
+	if err != nil {
+		t.Fatalf("the suggested spacing %s is refused too: %v", suggested, err)
+	}
+	if len(comparison.Candidates) > 1000 {
+		t.Errorf("the suggested spacing %s gives %d candidates, over the 1000 limit",
+			suggested, len(comparison.Candidates))
 	}
 }
 

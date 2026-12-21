@@ -28,24 +28,22 @@ type compareCmd struct {
 
 func (cmd *compareCmd) Run(host runContext) error {
 	stdout := host.stdout
-	// One reading of the clock: an endpoint that says now names the same
-	// instant the forecast age is measured at, not a later one.
-	answer, err := answerTime(cmd.evaluationFlags.Now)
-	if err != nil {
-		return fmt.Errorf("--now: %w", err)
-	}
-	options, err := cmd.evaluationFlags.options(answer)
+	// One reading of the clock for the whole answer: two endpoints that both
+	// say now name the same instant, so the window cannot open a hairline
+	// between them and offer two departures that are the same moment.
+	wall := wallClock()
+	options, err := cmd.evaluationFlags.options(wall)
 	if err != nil {
 		return err
 	}
 	if cmd.StaleAfter <= 0 {
 		return fmt.Errorf("--stale-after %v is not a positive duration", cmd.StaleAfter)
 	}
-	earliest, err := parseTime(cmd.Earliest, answer)
+	earliest, err := parseTime(cmd.Earliest, wall)
 	if err != nil {
 		return fmt.Errorf("--earliest: %w", err)
 	}
-	latest, err := parseTime(cmd.Latest, answer)
+	latest, err := parseTime(cmd.Latest, wall)
 	if err != nil {
 		return fmt.Errorf("--latest: %w", err)
 	}

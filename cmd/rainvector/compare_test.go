@@ -147,14 +147,27 @@ func TestCompareDefaultsToFiveMinuteSpacing(t *testing.T) {
 }
 
 // TestCompareResolvesNowOnce: a window whose endpoints both say now names one
-// instant, not the two the clock happened to read a few microseconds apart.
+// instant, not the two readings the clock happened to take microseconds apart.
+// An explicit --now ages the forecast without moving that instant.
 func TestCompareResolvesNowOnce(t *testing.T) {
 	var stdout bytes.Buffer
 	if err := run(compare(t, compareFlags{earliest: "now", latest: "now"}), &stdout); err != nil {
 		t.Fatalf("compare: %v\n%s", err, stdout.String())
 	}
-	if !strings.Contains(stdout.String(), "candidates=1") {
-		t.Errorf("two clock readings made two candidates:\n%s", stdout.String())
+	out := stdout.String()
+	if !strings.Contains(out, "candidates=1") {
+		t.Errorf("two clock readings made two candidates:\n%s", out)
+	}
+
+	// The same answer aged against an instant of the caller's choosing must
+	// still offer one candidate: --now measures the forecast, it does not
+	// decide when the traveler leaves.
+	var aged bytes.Buffer
+	if err := run(compare(t, compareFlags{earliest: "now", latest: "now", now: "2026-12-13T06:00:00Z"}), &aged); err != nil {
+		t.Fatalf("compare --now: %v\n%s", err, aged.String())
+	}
+	if !strings.Contains(aged.String(), "candidates=1") {
+		t.Errorf("--now split the window:\n%s", aged.String())
 	}
 }
 

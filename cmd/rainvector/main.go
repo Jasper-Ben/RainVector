@@ -163,15 +163,12 @@ type tripCmd struct {
 
 func (cmd *tripCmd) Run(host runContext) error {
 	stdout := host.stdout
-	answer, err := answerTime(cmd.evaluationFlags.Now)
-	if err != nil {
-		return fmt.Errorf("--now: %w", err)
-	}
-	options, err := cmd.evaluationFlags.options(answer)
+	wall := wallClock()
+	options, err := cmd.evaluationFlags.options(wall)
 	if err != nil {
 		return err
 	}
-	departure, err := parseTime(cmd.Depart, answer)
+	departure, err := parseTime(cmd.Depart, wall)
 	if err != nil {
 		return fmt.Errorf("--depart: %w", err)
 	}
@@ -234,12 +231,12 @@ func readLimited(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// answerTime resolves the instant the answer is given at, reading the clock
-// once. Every other "now" in the arguments resolves to it, so one answer
-// cannot name two different instants for the same moment.
-func answerTime(value string) (time.Time, error) {
-	return parseTime(value, time.Now())
-}
+// wallClock is the one reading of the clock behind an answer: every "now" in
+// the arguments — a departure, a window endpoint — names this instant, so an
+// answer cannot compare a candidate two microseconds apart with its neighbour.
+// --now does not move it; that flag says what to measure the forecast age
+// against, which is a different question from when the traveler leaves.
+func wallClock() time.Time { return time.Now() }
 
 // formatTime prints an instant with every nanosecond the input carried: an
 // off-grid latest departure a fraction of a second from a grid candidate must
