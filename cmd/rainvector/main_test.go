@@ -38,6 +38,8 @@ func TestTripEndToEnd(t *testing.T) {
 		"rain=", "wet=", "peak=",
 		"coverage=100.0%", "complete",
 		"reference=2026-12-13T06:00:00Z", "age=0s",
+		"valid=2026-12-13T06:00:00Z..2026-12-13T08:00:00Z",
+		"measured=2026-12-13T05:55:00Z..2026-12-13T06:00:00Z",
 		"RAD_NL25_RAC_FM_202612130600.h5",
 	} {
 		if !strings.Contains(out, want) {
@@ -178,9 +180,10 @@ func TestTripRefusesTrailingGPX(t *testing.T) {
 	}
 }
 
-// TestRefusedPairingLeaksNoDescriptor: refusing a forecast without its mask
-// must still close the file that was already open, or a run that refuses many
-// files ends in "too many open files" instead of a list of refusals.
+// TestRefusedPairingLeaksNoDescriptor: opening a product takes its bytes and
+// gives the file back, so a command that refuses eight files in a row holds no
+// descriptor from any of them. Were a decoder ever to keep a file open and read
+// from it lazily again, this is where the creeping count would show up.
 func TestRefusedPairingLeaksNoDescriptor(t *testing.T) {
 	before := openDescriptors(t)
 	for range 8 {

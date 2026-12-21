@@ -135,6 +135,15 @@ func (s *snapshot) validity() (from, to time.Time) {
 	return s.grid.Reference, s.grid.Steps[len(s.grid.Steps)-1].To
 }
 
+// measured is the span of the first step, which a nowcast product fills with
+// rain already fallen rather than rain to come (knmi.StepInterval). It is part
+// of a coverage answer, and it is not a prediction, so the answer names it
+// beside the predicted span instead of letting one span describe the whole
+// snapshot (GLOSSARY, Coverage).
+func (s *snapshot) measured() (from, to time.Time) {
+	return s.grid.Steps[0].From, s.grid.Steps[0].To
+}
+
 type tripCmd struct {
 	routeFlags
 	evaluationFlags
@@ -181,6 +190,10 @@ func (cmd *tripCmd) Run(host runContext) error {
 			result.RainMM, result.WetDuration, result.PeakRateMMPerHour, coverage, result.CoveredDuration, result.TotalDuration)
 	}
 	fmt.Fprintf(stdout, "forecast reference=%s age=%s\n", formatTime(result.ReferenceTime), result.ForecastAge)
+	validFrom, validTo := snap.validity()
+	measuredFrom, measuredTo := snap.measured()
+	fmt.Fprintf(stdout, "valid=%s..%s\n", formatTime(validFrom), formatTime(validTo))
+	fmt.Fprintf(stdout, "measured=%s..%s\n", formatTime(measuredFrom), formatTime(measuredTo))
 	for _, line := range result.Provenance {
 		fmt.Fprintf(stdout, "  %s\n", line)
 	}

@@ -119,12 +119,9 @@ func TestCompareRanksByDepthThenWetDurationThenDeparture(t *testing.T) {
 		},
 		{
 			// 0.1 mm/h for one five-minute interval is 0.0083 mm: nothing wet
-			// at this test's 1 mm/h threshold, and eight million ranking
-			// quanta away from dry. A candidate that saw any measurable rain
-			// is never mistaken for one that saw none, whichever leaves first,
-			// which is what keeps the picometre grid from ever letting a wet
-			// candidate tie a dry one at the shipped 0.1 mm/h threshold
-			// either.
+			// at this test's 1 mm/h threshold, and eight million ranking quanta
+			// away from dry: five whole minutes of it, so the grid's picometre
+			// cannot call it dry whichever candidate leaves first.
 			name:    "rain below the wet threshold still ranks below dry",
 			rates:   []float64{0.1, 0, 0, 0},
 			spacing: 10 * time.Minute,
@@ -475,7 +472,8 @@ func TestCompareRanksDepthsThatOverflowItsGrid(t *testing.T) {
 func TestCompareIgnoresDepthDifferencesBelowItsGrid(t *testing.T) {
 	reference := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
 	// 2.4e-9 mm/h for five minutes is 2e-10 mm of rain, and 1.6e-9 mm/h over
-	// the same span is 1.33e-10 mm: a fifth and a thirteenth of a picometre.
+	// the same span is 1.33e-10 mm: 0.2 pm and 0.133 pm, both inside the
+	// picometre bucket that dry shares.
 	weather := intervalSteps{from: reference, step: 5 * time.Minute,
 		rates: []float64{2.4e-9, 0, 1.6e-9, 0}}
 	window := forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(5 * time.Minute)}

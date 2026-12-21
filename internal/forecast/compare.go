@@ -245,12 +245,11 @@ func better(a, b CandidateDeparture) bool {
 // and past about 10^303 mm the scaling overflows outright, both of which are
 // depths no forecast describes; better falls back to the raw numbers there.
 //
-// The grid is fine enough that it never blurs a difference the source could
-// have reported. The 0.1 mm/h wet threshold, sampled thirty seconds apart,
-// leaves at least 0.00083 mm on a candidate that was wet at all: over eight
-// thousand quanta. A candidate that saw rain and one that saw none therefore
-// cannot share a key, and the tie-breaking the grid forces only happens
-// between depths no radar could tell apart.
+// Sharing a bucket is the only equality this grid defines. Whether two depths
+// land in the same one is a question about their difference and where it sits
+// against a bucket edge, so nothing here claims that a difference too small to
+// straddle one is too small to matter: a candidate that saw rain shares a key
+// with a dry one exactly when the rain it saw amounts to under a picometre.
 func depthKey(rainMM float64) float64 {
 	return math.Round(rainMM / depthQuantumMM)
 }

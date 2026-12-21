@@ -74,6 +74,8 @@ func (cmd *compareCmd) Run(host runContext) error {
 		formatTime(comparison.ReferenceTime), comparison.ForecastAge, current)
 	validFrom, validTo := snap.validity()
 	fmt.Fprintf(stdout, "valid=%s..%s\n", formatTime(validFrom), formatTime(validTo))
+	measuredFrom, measuredTo := snap.measured()
+	fmt.Fprintf(stdout, "measured=%s..%s\n", formatTime(measuredFrom), formatTime(measuredTo))
 	for _, candidate := range comparison.Candidates {
 		fmt.Fprintln(stdout, candidateLine(candidate, travel))
 	}
