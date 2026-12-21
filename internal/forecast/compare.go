@@ -179,10 +179,13 @@ func candidates(window DepartureWindow, spacing time.Duration) ([]time.Time, err
 		count++
 	}
 	if count > maxCandidates {
-		// Rounding the suggestion up to a whole second, and dividing by two
-		// fewer than the limit, leaves the extra visit for an off-grid latest
-		// departure: the smallest spacing that is guaranteed to fit.
-		suggested := span / (maxCandidates - 2)
+		// The finest whole-second spacing that fits: a window needs the extra
+		// off-grid visit only when the spacing does not divide the span, and
+		// then the spacing above span/(limit−1) already costs two fewer visits
+		// than the limit allows. A 16h55m39s window divides by 999 exactly, so
+		// 1m1s answers it with 1000 candidates and 1m2s would skip a departure
+		// nobody asked to lose.
+		suggested := span / (maxCandidates - 1)
 		if rest := suggested % time.Second; rest != 0 {
 			suggested += time.Second - rest
 		}
@@ -210,6 +213,12 @@ func better(a, b CandidateDeparture) bool {
 	if aDepth != bDepth {
 		return aDepth < bDepth
 	}
+	if math.IsInf(aDepth, 0) && a.Result.RainMM != b.Result.RainMM {
+		// Scaling to the grid overflowed for both, so the grid carries no
+		// information here and the depths speak for themselves: 10^303 mm
+		// does not tie with 10^304 mm just because both are a flood.
+		return a.Result.RainMM < b.Result.RainMM
+	}
 	if a.Result.WetDuration != b.Result.WetDuration {
 		return a.Result.WetDuration < b.Result.WetDuration
 	}
@@ -217,10 +226,10 @@ func better(a, b CandidateDeparture) bool {
 }
 
 // depthKey turns a depth into its place on that grid. The place stays a
-// float64: beyond 2^53 quanta, 9 million metres of rain, adjacent places stop
-// resolving, which is also where a float stops resolving the depth itself. An
-// integer key would instead have needed a ceiling to convert to, and two
-// absurd depths sharing that ceiling would tie.
+// float64: an integer key would need a ceiling to convert to, and two depths
+// past that ceiling would tie. Past 2^53 quanta adjacent places stop resolving
+// and past about 10^303 mm the scaling overflows outright, both of which are
+// depths no forecast describes; better falls back to the raw numbers there.
 func depthKey(rainMM float64) float64 {
 	return math.Round(rainMM / depthQuantumMM)
 }

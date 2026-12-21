@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestCompareRecommendsAFullyCoveredDeparture: a window whose candidates all
@@ -147,28 +148,70 @@ func TestCompareDefaultsToFiveMinuteSpacing(t *testing.T) {
 }
 
 // TestCompareResolvesNowOnce: a window whose endpoints both say now names one
-// instant, not the two readings the clock happened to take microseconds apart.
-// An explicit --now ages the forecast without moving that instant.
+// instant — the one reading the answer takes from the clock — and not the two
+// readings microseconds apart that the clock would give each endpoint on its
+// own. An explicit --now ages the forecast against an instant of the caller's
+// choosing without moving that window, so the check is repeated with one.
 func TestCompareResolvesNowOnce(t *testing.T) {
-	var stdout bytes.Buffer
-	if err := run(compare(t, compareFlags{earliest: "now", latest: "now"}), &stdout); err != nil {
-		t.Fatalf("compare: %v\n%s", err, stdout.String())
+	for _, answers := range []struct {
+		label string
+		flags compareFlags
+	}{
+		{"the clock", compareFlags{earliest: "now", latest: "now"}},
+		{"an explicit --now", compareFlags{earliest: "now", latest: "now", now: "2026-12-13T06:00:00Z"}},
+	} {
+		before := time.Now()
+		var stdout bytes.Buffer
+		if err := run(compare(t, answers.flags), &stdout); err != nil {
+			t.Fatalf("%s: compare: %v\n%s", answers.label, err, stdout.String())
+		}
+		after := time.Now()
+		out := stdout.String()
+		if !strings.Contains(out, "candidates=1") {
+			t.Errorf("%s: two clock readings made two candidates:\n%s", answers.label, out)
+		}
+		earliest, latest := windowEndpoints(t, out)
+		if !earliest.Equal(latest) {
+			t.Errorf("%s: the window opened between %s and %s, so the endpoints are different answers",
+				answers.label, earliest.UTC(), latest.UTC())
+		}
+		// The instant has to be the one the run took from the clock: were it
+		// the fixture's reference time, one candidate would still look fine.
+		if earliest.Before(before.Add(-time.Second)) || earliest.After(after.Add(time.Second)) {
+			t.Errorf("%s: window at %s, outside the run from %s to %s",
+				answers.label, earliest.UTC(), before.UTC(), after.UTC())
+		}
 	}
-	out := stdout.String()
-	if !strings.Contains(out, "candidates=1") {
-		t.Errorf("two clock readings made two candidates:\n%s", out)
-	}
+}
 
-	// The same answer aged against an instant of the caller's choosing must
-	// still offer one candidate: --now measures the forecast, it does not
-	// decide when the traveler leaves.
-	var aged bytes.Buffer
-	if err := run(compare(t, compareFlags{earliest: "now", latest: "now", now: "2026-12-13T06:00:00Z"}), &aged); err != nil {
-		t.Fatalf("compare --now: %v\n%s", err, aged.String())
+// windowEndpoints reads back the two instants the answer says it compared.
+func windowEndpoints(t *testing.T, out string) (earliest, latest time.Time) {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		rest, ok := strings.CutPrefix(line, "window=")
+		if !ok {
+			continue
+		}
+		span, _, _ := strings.Cut(rest, " spacing=")
+		first, second, ok := strings.Cut(span, "..")
+		if !ok {
+			break
+		}
+		for i, printed := range []string{first, second} {
+			at, err := time.Parse(time.RFC3339Nano, printed)
+			if err != nil {
+				t.Fatalf("window endpoint %q: %v", printed, err)
+			}
+			if i == 0 {
+				earliest = at
+			} else {
+				latest = at
+			}
+		}
+		return earliest, latest
 	}
-	if !strings.Contains(aged.String(), "candidates=1") {
-		t.Errorf("--now split the window:\n%s", aged.String())
-	}
+	t.Fatalf("no window line in:\n%s", out)
+	return time.Time{}, time.Time{}
 }
 
 // TestCompareIsRepeatableAgainstOneSnapshot: the same window, route and

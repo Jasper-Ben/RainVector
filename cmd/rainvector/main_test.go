@@ -51,6 +51,7 @@ func TestTripEndToEnd(t *testing.T) {
 // stated instant must still be asked where they are going.
 func TestTripNowAgesTheForecastWithoutMovingTheDeparture(t *testing.T) {
 	var stdout bytes.Buffer
+	before := time.Now()
 	err := run([]string{
 		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
 		"--now", "2026-12-13T06:00:00Z",
@@ -61,6 +62,7 @@ func TestTripNowAgesTheForecastWithoutMovingTheDeparture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("trip: %v\n%s", err, stdout.String())
 	}
+	after := time.Now()
 	out := stdout.String()
 	first := strings.SplitN(out, "\n", 2)[0]
 	if len(strings.Fields(first)) == 0 || !strings.HasPrefix(strings.Fields(first)[0], "departure=") {
@@ -71,8 +73,12 @@ func TestTripNowAgesTheForecastWithoutMovingTheDeparture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("departure %q: %v", printed, err)
 	}
-	if !departed.After(time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)) {
-		t.Errorf("--now moved the departure to %s instead of leaving it when it is:\n%s", printed, out)
+	// The departure has to be the instant the answer was given, wherever the
+	// fixture's own reference time sits: that is what --depart now means, and
+	// what --now must not steal.
+	if departed.Before(before.Add(-time.Second)) || departed.After(after.Add(time.Second)) {
+		t.Errorf("departure %s is outside the run from %s to %s; --now moved it:\n%s",
+			printed, before.UTC(), after.UTC(), out)
 	}
 	if !strings.Contains(out, "age=0s") {
 		t.Errorf("--now stopped ageing the forecast:\n%s", out)

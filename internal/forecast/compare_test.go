@@ -371,39 +371,78 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 
 // TestCompareRefusalNamesASpacingThatFits: a limit is only guidance if the
 // traveler can act on it, so the spacing the refusal prints must bring the
-// same window under the limit rather than refuse again.
+// same window under the limit rather than refuse again — and must not ask for
+// a departure lost for nothing, which is why the boundary below divides by the
+// limit exactly.
 func TestCompareRefusalNamesASpacingThatFits(t *testing.T) {
 	reference := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
-	day := intervalSteps{from: reference, step: 5 * time.Minute, rates: make([]float64, 24*12)}
-	route := tenMinutesOnTheSpot()
-	window := forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(24 * time.Hour)}
-	options := compareOptions(reference, time.Minute)
+	cases := []struct {
+		span time.Duration
+		want int
+	}{
+		{span: 24 * time.Hour, want: 1000},
+		{span: 16*time.Hour + 55*time.Minute + 39*time.Second, want: 1000},
+	}
+	for _, testCase := range cases {
+		day := intervalSteps{from: reference, step: 5 * time.Minute, rates: make([]float64, 24*12)}
+		window := forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(testCase.span)}
+		options := compareOptions(reference, time.Minute)
 
-	_, refused := forecast.Compare(context.Background(), route, window, day, options)
-	if refused == nil {
-		t.Fatal("a 24 hour window at one minute spacing returned no refusal")
+		_, refused := forecast.Compare(context.Background(), tenMinutesOnTheSpot(), window, day, options)
+		if refused == nil {
+			t.Fatalf("%s at one minute spacing returned no refusal", testCase.span)
+		}
+		const marker = "ask for at least "
+		at := strings.Index(refused.Error(), marker)
+		if at < 0 {
+			t.Fatalf("refusal names no spacing: %v", refused)
+		}
+		named := refused.Error()[at+len(marker):]
+		if space := strings.IndexByte(named, ' '); space >= 0 {
+			named = named[:space]
+		}
+		suggested, err := time.ParseDuration(named)
+		if err != nil {
+			t.Fatalf("refusal names %q, which is no duration: %v", named, err)
+		}
+		options.Spacing = suggested
+		comparison, err := forecast.Compare(context.Background(), tenMinutesOnTheSpot(), window, day, options)
+		if err != nil {
+			t.Errorf("%s: the suggested spacing %s is refused too: %v", testCase.span, suggested, err)
+			continue
+		}
+		if len(comparison.Candidates) > testCase.want {
+			t.Errorf("%s: the suggested spacing %s gives %d candidates, over the %d limit",
+				testCase.span, suggested, len(comparison.Candidates), testCase.want)
+		}
 	}
-	const marker = "ask for at least "
-	at := strings.Index(refused.Error(), marker)
-	if at < 0 {
-		t.Fatalf("refusal names no spacing: %v", refused)
-	}
-	named := refused.Error()[at+len(marker):]
-	if space := strings.IndexByte(named, ' '); space >= 0 {
-		named = named[:space]
-	}
-	suggested, err := time.ParseDuration(named)
+}
+
+// TestCompareRanksDepthsThatOverflowItsGrid: ranking scales a depth onto a
+// nanometre grid, and past about 10^303 mm that scaling overflows to infinity
+// for every candidate. No forecast can come close; an interface implementation
+// that did must still rank by depth rather than let a tie fall through to the
+// wet-duration key.
+func TestCompareRanksDepthsThatOverflowItsGrid(t *testing.T) {
+	reference := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	// Both candidates are wet for exactly one interval, so only the depth key
+	// can separate them: 10^304 mm against 10^303 mm.
+	weather := intervalSteps{from: reference, step: 5 * time.Minute,
+		rates: []float64{1.2e305, 0, 1.2e304, 0}}
+	window := forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(5 * time.Minute)}
+
+	comparison, err := forecast.Compare(context.Background(), tenMinutesOnTheSpot(), window, weather,
+		compareOptions(reference, 5*time.Minute))
 	if err != nil {
-		t.Fatalf("refusal names %q, which is no duration: %v", named, err)
+		t.Fatalf("compare: %v", err)
 	}
-	options.Spacing = suggested
-	comparison, err := forecast.Compare(context.Background(), route, window, day, options)
-	if err != nil {
-		t.Fatalf("the suggested spacing %s is refused too: %v", suggested, err)
+	best := comparison.Recommendation()
+	if best == nil {
+		t.Fatal("no recommendation for two candidates with rain")
 	}
-	if len(comparison.Candidates) > 1000 {
-		t.Errorf("the suggested spacing %s gives %d candidates, over the 1000 limit",
-			suggested, len(comparison.Candidates))
+	if want := reference.Add(5 * time.Minute); !best.Departure.Equal(want) {
+		t.Errorf("recommended %s, want %s, the candidate with a thousand times less rain",
+			best.Departure.UTC(), want.UTC())
 	}
 }
 
