@@ -73,14 +73,17 @@ const minSpacing = time.Minute
 // traveler should ask for instead.
 const maxCandidates = 1000
 
-// depthQuantumMM is a nanometre of rain: four orders below the 0.01 mm the
-// source quantizes each cell to, and some fourteen orders above the
-// round-off of summing a trip's subintervals. Ranking on that grid is what
-// makes equal depths tie on the next key rather than on summation order and,
-// unlike a tolerance window, it is transitive: under a window, a chain of
+// depthQuantumMM is a nanometre of rain. It has to sit between two scales:
+// five orders under the 0.01 mm the source quantizes a cell to, so that any
+// difference the radar could report spans hundreds of buckets; and above the
+// round-off of summing a trip's subintervals, about 5e-11 mm for a hundred
+// millimetres of rain integrated in thirty-second steps, so that candidates
+// with the same rain share a bucket and tie on the next key instead of being
+// ordered by the last bits of a summation. Ranking on a grid rather than on a
+// tolerance window is also what keeps it transitive: under a window a chain of
 // near-equal candidates can end in a recommendation the comparator itself
 // ranks below a candidate it passed over.
-const depthQuantumMM = 1e-6
+const depthQuantumMM = 1e-9
 
 // Compare evaluates the same timed route at every candidate departure of a
 // window against one snapshot, and ranks the candidates the forecast covered

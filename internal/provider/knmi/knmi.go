@@ -11,9 +11,11 @@
 package knmi
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -227,23 +229,29 @@ func StepInterval(label time.Time, interval time.Duration) (from, to time.Time) 
 	return label.Add(-interval), label
 }
 
-// Open decodes a KNMI product file. Everything later read from it comes from
-// the one handle opened here, which is what makes an evaluation's snapshot one
-// file rather than a set of files assembled during the run. What that does not
-// buy is immutability: rasters decode as they are first sampled, so a process
-// rewriting this same file in place mid-run would be read through this handle,
-// and the provenance digest recorded here would describe the bytes as they
-// were at open, not as they were at each raster. Nothing in this product
-// rewrites a published file — ADR 0001 has no background refresh and ADR 0005
-// publishes immutable payloads and replaces a manifest pointer — so the answer
-// is not a re-hash here but a checksum-verified install where the file
-// arrives, which is the refresh path's job.
+// maxProductBytes bounds what Open reads into memory. A real KNMI radar file
+// is a few megabytes, so anything past the limit is a wrong file rather than a
+// forecast, and it is refused before its bytes are kept.
+const maxProductBytes = 64 << 20
+
+// Open decodes a KNMI product file. The file is read once, here, and the
+// decoder and the provenance digest work from those bytes: an evaluation's
+// snapshot is then one fixed set of bytes, so a rasters' decode can never see
+// a file that someone rewrote underneath it, and the digest an answer prints
+// covers every byte the evaluation could read. What Open cannot know is
+// whether those bytes are what the provider published — that is the checksum
+// in the catalog record, checked where the file is installed (ADR 0005), not
+// here where one is handed a path.
 func Open(path string) (*File, error) {
-	handle, err := hdf5.Open(path)
+	raw, err := readProduct(path)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := hdf5.OpenReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
 		return nil, fmt.Errorf("knmi: open %s: %w", path, err)
 	}
-	file, err := decode(handle, path)
+	file, err := decode(handle, path, identify(path, raw))
 	if err != nil {
 		handle.Close()
 		return nil, err
@@ -251,12 +259,25 @@ func Open(path string) (*File, error) {
 	return file, nil
 }
 
-func decode(handle *hdf5.File, path string) (*File, error) {
-	index, err := index(handle)
+// readProduct takes a KNMI file into memory, bounded: the decoder reads
+// lazily, so the bound is what keeps a wrong file from being read at all.
+func readProduct(path string) ([]byte, error) {
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	source, err := identify(path)
+	if info.Size() > maxProductBytes {
+		return nil, fmt.Errorf("knmi: %s is %d bytes, far beyond any KNMI radar file; refusing to decode it", path, info.Size())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("knmi: read %s: %w", path, err)
+	}
+	return raw, nil
+}
+
+func decode(handle *hdf5.File, path string, source Source) (*File, error) {
+	index, err := index(handle)
 	if err != nil {
 		return nil, err
 	}

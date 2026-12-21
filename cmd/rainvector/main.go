@@ -287,19 +287,9 @@ func run(args []string, stdout io.Writer) error {
 	return context.Run(runContext{stdout: stdout})
 }
 
-// maxForecastBytes bounds an HDF5 file before its bytes are decoded and
-// hashed: real KNMI radar files are well under a megabyte, so anything
-// past the limit is a wrong file, not a forecast.
-const maxForecastBytes = 64 << 20
-
+// openForecast opens one product file. The bound on what may be read into
+// memory lives with the decoder, which is the code that reads it.
 func openForecast(path string) (*knmi.File, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if info.Size() > maxForecastBytes {
-		return nil, fmt.Errorf("%s is %d bytes, far beyond any KNMI radar file; refusing to decode it", path, info.Size())
-	}
 	return knmi.Open(path)
 }
 

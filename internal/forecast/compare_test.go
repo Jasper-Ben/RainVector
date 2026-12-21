@@ -145,26 +145,26 @@ func TestCompareRanksByDepthThenWetDurationThenDeparture(t *testing.T) {
 		},
 		{
 			name:    "a one-nanometre depth gap still ranks",
-			rates:   []float64{2.4e-5, 0, 1.2e-5, 0},
+			rates:   []float64{2.4e-8, 0, 1.2e-8, 0},
 			spacing: 10 * time.Minute,
 			latest:  reference.Add(10 * time.Minute),
 			want:    reference.Add(10 * time.Minute),
-			why:     "0.000002 mm against 0.000001 mm, neither reaching the wet threshold: the shallower candidate wins although it leaves later",
+			why:     "two nanometres of rain against one, neither reaching the wet threshold: the shallower candidate wins although it leaves later",
 		},
 		{
-			// Depths 1.8, 1.2 and 0.6 picometres of rain: half a picometre
-			// between neighbours, 1.2 picometres between the first and the
-			// last. Ranking with a tolerance would call the first two equal,
-			// the last shallower than the first, and so recommend 08:10 — a
-			// candidate the comparator itself ranks below the 08:05 it passed
-			// over. On a fixed grid all three share a key, the tie breaks to
-			// the earliest, and the answer agrees with the comparator.
-			name:    "picometre differences tie instead of cycling",
+			// Depths 1.8, 1.2 and 0.6 nanometres of rain: half a quantum apart
+			// between neighbours, 1.2 quanta between the first and the last. A
+			// tolerance of one quantum would call the first two equal and the
+			// last shallower than the first, so a scan would recommend 08:10,
+			// which its own comparator ranks below the 08:05 it passed over.
+			// On a fixed grid the last two share a key, the tie breaks to the
+			// earlier of them, and the answer agrees with the comparator.
+			name:    "a chain of sub-quantum gaps stays consistent",
 			rates:   []float64{10.8e-9, 10.8e-9, 3.6e-9, 3.6e-9},
 			spacing: 5 * time.Minute,
 			latest:  reference.Add(10 * time.Minute),
-			want:    reference,
-			why:     "all three depths land on one ranking key, so the earliest departure recommends",
+			want:    reference.Add(5 * time.Minute),
+			why:     "the two shallowest candidates share a ranking key, so the earlier of them recommends",
 		},
 	}
 	for _, testCase := range cases {

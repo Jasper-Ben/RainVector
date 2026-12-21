@@ -3,8 +3,6 @@ package knmi
 import (
 	"crypto/sha256"
 	"fmt"
-	"io"
-	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -13,20 +11,17 @@ import (
 	"github.com/scigolib/hdf5"
 )
 
-// identify records what file a product was decoded from, so provenance travels
-// with anything built from it.
-func identify(filePath string) (Source, error) {
-	file, err := os.Open(filePath)
-	if err != nil {
-		return Source{}, fmt.Errorf("knmi: open %s: %w", filePath, err)
+// identify records what a product was decoded from, so provenance travels with
+// anything built from it. It digests the bytes the caller already read, which
+// are the same bytes the decoder was handed: the digest an answer prints then
+// describes every byte the evaluation could read, rather than a snapshot of
+// the file taken at some other moment.
+func identify(filePath string, raw []byte) Source {
+	return Source{
+		Name:   path.Base(filePath),
+		SHA256: fmt.Sprintf("%x", sha256.Sum256(raw)),
+		Bytes:  int64(len(raw)),
 	}
-	defer file.Close()
-	hash := sha256.New()
-	size, err := io.Copy(hash, file)
-	if err != nil {
-		return Source{}, fmt.Errorf("knmi: read %s: %w", filePath, err)
-	}
-	return Source{Name: path.Base(filePath), SHA256: fmt.Sprintf("%x", hash.Sum(nil)), Bytes: size}, nil
 }
 
 func readText(index *objectIndex, group, attribute string) (string, error) {
