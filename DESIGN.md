@@ -190,43 +190,47 @@ An immutable forecast snapshot contains:
 
 The initial proposal is a small JSON manifest plus a compressed binary payload containing `uint16` quantized precipitation rates and a reserved no-data sentinel. Define scale, offset, quantization bounds and sentinel in the format specification. Use a standard compression codec (Zstandard is a candidate), with deterministic encoding and golden test vectors. The format is MIT-documented and independently implementable; the weather data retains its original licence.
 
+What was a candidate is now measured: v1 states scale and offset per step, keeps both of the provider's no-data codes, splits the samples into byte planes under DEFLATE-9, and carries the mask as its own bitmap ([docs/protocol.md](docs/protocol.md), measured in [docs/feasibility/knmi-snapshot-encoding.md](docs/feasibility/knmi-snapshot-encoding.md)). The golden vectors are the payload and expected values committed under `testdata/protocol/`, written by an implementation that shares no code with the Go one. Zstandard remains the largest known saving and remains unchosen, for the dependency reasons recorded in 5.2.
+
 A payload sentinel alone does not express what is known. `radar_forecast` 2.0 can store zero outside the radar composite, indistinguishable from a dry prediction. The publisher and direct client derive a mask from the same reference-time KNMI accumulation and retain its provenance with the snapshot (ADR 0008). Cache clients consume that mask without requesting the accumulation themselves.
 
 A native projected grid avoids needless resampling and loss of precision. The client transforms WGS84 route coordinates to grid space. Any reprojection introduced later must be tested against a reference implementation.
 
-### 5.2 HTTP interface (proposed)
+### 5.2 HTTP interface (v1 implemented)
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/api/v1/catalog.json` | Available providers and fixed coverage regions |
-| GET | `/api/v1/forecasts/{provider}/{region}/latest.json` | Manifest for newest validated snapshot |
-| GET | `/api/v1/objects/{sha256}.bin.zst` | Immutable compressed weather object |
-| GET | `/healthz` | Process liveness |
-| GET | `/readyz` | Whether an acceptably fresh snapshot is available |
-| GET | `/metrics` | Operator-only Prometheus metrics |
-| GET | `/source` | Corresponding server source and deployed revision |
+| Method | Path | Purpose | Status |
+| --- | --- | --- | --- |
+| GET | `/api/v1/catalog.json` | Available providers and fixed coverage regions, derived from the store | implemented |
+| GET | `/api/v1/forecasts/{provider}/{region}/latest.json` | Manifest for the newest validated snapshot | implemented |
+| GET | `/api/v1/objects/{sha256}.bin.zz` | Immutable compressed weather object | implemented |
+| GET | `/healthz` | Process liveness | open |
+| GET | `/readyz` | Whether an acceptably fresh snapshot is available | open |
+| GET | `/metrics` | Operator-only Prometheus metrics | open |
+| GET | `/source` | Corresponding server source and deployed revision | open |
 
-Manifest example (illustrative, not a finalized schema):
+The schema above this table was illustrative; v1 is specified in
+[docs/protocol.md](docs/protocol.md) and is what `internal/protocol`,
+`internal/server` and `cmd/rainvector-cache` implement. Where v1 differs from
+the proposal, the reason is measurement or an argument that the proposal left
+open:
 
-```json
-{
-  "schemaVersion": 1,
-  "provider": "knmi",
-  "dataset": "radar_forecast/2.0",
-  "region": "nl",
-  "referenceTime": "2026-12-20T12:00:00Z",
-  "validUntil": "2026-12-20T14:00:00Z",
-  "stepSeconds": 300,
-  "stepCount": 25,
-  "variable": "precipitation_rate",
-  "unit": "mm/h",
-  "encoding": "rainvector-grid-v1+zstd",
-  "object": "api/v1/objects/<sha256>.bin.zst",
-  "attribution": "KNMI, CC BY 4.0"
-}
-```
+- Objects are `.bin.zz` (DEFLATE), not `.bin.zst`: measured on three real
+  KNMI pairs, zstd-19 was 25% smaller than DEFLATE-9 on the same layout
+  ([measurements](docs/feasibility/knmi-snapshot-encoding.md)), and it was
+  still not taken — Go has no standard-library zstd, the module stays cgo-free
+  with two dependencies (ADR 0006), and a format any language can read with
+  what it already has is what let a second implementation check the first
+  (docs/protocol.md: independent implementation).
+- Payload names carry the digest of the whole file, and the manifest states two
+  digests: the file's address and the digest of the uncompressed body inside
+  it. One digest cannot tell a complete forecast from a truncated one.
+- Provenance moved from the manifest into the payload, where it cannot disagree
+  with the bytes it describes (ADR 0001).
+- The manifest's own `updatedAt`, the snapshot's `publishedAt` and the
+  `replaces` time it supersedes are what let a client tell "nothing new" from
+  "I missed a generation".
 
-All API paths above are relative to the configured cache base URL (the leading slash denotes the root of the RainVector API deployment, not necessarily the origin root). Manifest object references must be relative to that same base; the illustrative schema uses `api/v1/objects/<sha256>.bin.zst` without a leading slash to preserve deployment prefixes. The complete schema will additionally define grid metadata, interval boundaries, checksums and safe decoding limits. Clients use conditional GET (ETag) for manifests and immutable cache headers for content-addressed objects. Publish manifest updates only after all referenced objects are available. Retain prior objects long enough for in-flight downloads and clients with older manifests. The public data paths map to S3 object keys and may be served through the Go HTTP service or a configured HTTPS origin/CDN. Health, metrics and source endpoints belong to the service, not the bucket.
+All API paths above are relative to the configured cache base URL (the leading slash denotes the root of the RainVector API deployment, not necessarily the origin root). Manifest object references must be relative to that same base; v1 states them without a leading slash to preserve deployment prefixes, and a client refuses a reference that names another host or scheme, carries a query, or lands outside the base's `api/v1/` directory. Grid metadata, interval boundaries, checksums and safe decoding limits are defined in docs/protocol.md, and enforced by `internal/snapshot`. Clients use conditional GET (ETag) for manifests and immutable cache headers for content-addressed objects, which is what `internal/server/distribution` serves and `internal/protocol` speaks. Publish manifest updates only after all referenced objects are available — `internal/server/storage` writes and verifies an object before it replaces a manifest, so a failed publication leaves the previous forecast readable. Retain prior objects long enough for in-flight downloads and clients with older manifests. The public data paths map to S3 object keys and may be served through the Go HTTP service or a configured HTTPS origin/CDN; what is implemented today serves the same three paths from a filesystem root. Health, metrics and source endpoints belong to the service, not the bucket, and remain open.
 
 ### 5.3 Privacy versus bandwidth
 

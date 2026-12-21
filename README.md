@@ -2,7 +2,7 @@
 
 RainVector helps cyclists and commuters decide **when to leave on a route they already plan to take**. It compares predicted rain along the route at different departure times. The initial focus is the Netherlands, using KNMI radar forecasts.
 
-**Status: first buildable slice.** The offline CLI works: point it at a GPX route and two local KNMI radar files and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` downloads one from KNMI with your own personal key, with no RainVector service involved. There is no app or hosted cache yet. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
+**Status: first buildable slice.** The offline CLI works: point it at a GPX route and two local KNMI radar files and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one either from KNMI with your own personal key, or from a RainVector cache with no key and nothing about your trip in the request. There is no app or hosted cache yet, though a cache is now something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
@@ -41,6 +41,37 @@ go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
 
 An unchanged listing downloads nothing, a provider-corrected file is never installed, and any failure keeps the last usable forecast in place.
 
+The other way to refresh is through a cache — RainVector's own distribution endpoint, run by someone else or by you (`--help` names the directory it installs into):
+
+```sh
+go run ./cmd/rainvector refresh --cache https://cache.example
+```
+
+That fetches the whole Netherlands forecast and its full horizon as one immutable snapshot: no route, no departure time, no coordinates and no API key in the request, because the request is the same for every region resident on the machine [issue #9](https://github.com/Jasper-Ben/RainVector/issues/9). The snapshot arrives as a single file, so `trip` and `compare` can evaluate it directly, with no HDF5 decoding and no provider pair:
+
+```sh
+go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
+  --snapshot ~/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz
+```
+
+A refresh that finds nothing new revalidates what is installed with one conditional request and leaves the reported age alone; a cache that is unreachable, incompatible, oversized or corrupt never replaces a usable local copy. Which source a refresh used is fixed by which flags you give it — `--cache` and a KNMI key are mutually exclusive, and a failure never switches sources on its own.
+
+A cache is a directory and a process, and both halves are this repository ([`docs/protocol.md`](docs/protocol.md) is the contract between them). Publishing reads a forecast pair the way `trip` does and writes one immutable payload plus the pointer that names it:
+
+```sh
+go run ./cmd/rainvector-cache publish --root /var/lib/rainvector-cache \
+  --forecast RAD_NL25_RAC_FM_202612130600.h5 \
+  --accumulation RAD_NL25_RAC_RT_202612130600.h5 \
+  --revisions testdata/knmi/domain-mask-revisions.json
+# or publish a snapshot somebody else already encoded, reading no key and no provider:
+go run ./cmd/rainvector-cache publish --root /var/lib/rainvector-cache --payload snapshot.bin.zz
+
+go run ./cmd/rainvector-cache serve --root /var/lib/rainvector-cache --listen 127.0.0.1:8080
+go run ./cmd/rainvector refresh --cache http://127.0.0.1:8080
+```
+
+Serving beyond loopback requires `--base-url https://cache.example`, which is also the address the cache's own documents name; a plain HTTP cache answers only loopback requests. The store never deletes an object, because the protocol's retention rule is easier to keep by never taking the licence to break it.
+
 It recommends a departure only when the forecast covers that candidate's whole trip, ranking the fully covered ones by rain depth, then wet duration, then earliest departure. Candidates with gaps stay listed as partial and are never ranked as dry, and if none is fully covered the answer says so instead of naming a winner. The answer also reports the snapshot's age, the span it predicts and the span it measured, so you can see which candidates ran past the end of the forecast and which rested on rain that had already fallen. `--stale-after` (15 minutes by default, provisional) marks an old snapshot; a stale one that still covers every candidate can still carry a recommendation. A window needing more than 1000 candidates is refused with the spacing to ask for instead of being shortened.
 
 ## What RainVector will do
@@ -53,9 +84,9 @@ RainVector evaluates existing routes. It does not choose roads, reroute trips, o
 
 Route import, storage, and evaluation stay on the device. Refreshing weather is a separate, explicit action: clients download a fixed regional forecast, not weather queries based on the route or departure window. Cached forecasts can be evaluated offline. No RainVector account or Google Play Services is required by the design.
 
-- **Hosted cache:** Use RainVector's public forecast distribution endpoint.
-- **Self-hosted cache:** Use your own HTTPS endpoint. Planned deployments are Docker Compose with persistent local storage or Helm with external S3-compatible storage.
-- **Direct access:** Use a personal KNMI API key without contacting RainVector infrastructure. Public availability depends on KNMI confirming this use and viable on-device decoding.
+- **Hosted cache:** Use RainVector's public forecast distribution endpoint. No such service exists yet; the client half of the protocol is what `--cache` speaks.
+- **Self-hosted cache:** Use your own HTTPS endpoint. `cmd/rainvector-cache publish` and `serve` implement the whole protocol on a filesystem directory; packaged deployments are not in this repository yet. Planned shapes are Docker Compose with persistent local storage or Helm with external S3-compatible storage.
+- **Direct access:** Use a personal KNMI API key without contacting RainVector infrastructure. Public availability depends on KNMI confirming this use and viable on-device decoding. This is the path `refresh` takes when `--cache` is absent, and it is the only one that has run against a live provider.
 
 A refresh failure will not silently switch weather sources.
 

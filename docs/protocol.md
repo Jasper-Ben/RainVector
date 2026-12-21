@@ -91,7 +91,7 @@ catalog's own `publishedAt` is when this document was derived.
     "validTo": "2026-12-13T08:00:00Z"
   },
   "source": {
-    "etag": "\"9df2c1e0a7b5f4e6\"",
+    "etag": "5f4e6d3c2b1a09988776655443322110ffeeddccbbaa99887766554433221100",
     "lastModified": "2026-12-13T06:01:37Z",
     "revision": "RAD_NL25_RAC_FM_202612130600.h5",
     "url": "https://dataplatform.knmi.nl/datasets/radar_forecast/2.0/files/RAD_NL25_RAC_FM_202612130600.h5"
@@ -114,6 +114,15 @@ Two digests, because they answer different questions:
 `replaces` is the `publishedAt` of the snapshot this one superseded, so a client
 that last refreshed at that publication can tell it missed a generation rather
 than merely seeing a different file ([DESIGN.md 5.2](../DESIGN.md)).
+
+`source` is the provider record behind the payload, repeated from the payload's
+own provenance rather than asserted beside it. Its `etag` is the SHA-256 of the
+provider's file: the provider publishes no weaker validator that survives a file
+being overwritten after publication, and an overwriting is precisely what this
+field exists to detect. `source.url` is a human-readable pointer into the
+provider's catalogue, built from the dataset, version and file name — never a
+stored download link, which would be signed, would expire, and would turn a
+cache's documents into a route into a provider's bucket.
 
 ## Forecast payload
 
@@ -302,11 +311,27 @@ what make a hostile cache unable to exhaust a device's memory.
 
 ## HTTP rules
 
-| Resource | `Cache-Control` | Validator |
-| --- | --- | --- |
-| `catalog.json` | `no-cache` | strong `ETag` |
-| `latest.json` | `no-cache` | strong `ETag` |
-| `objects/…` | `public, max-age=31536000, immutable` | `ETag` of the object digest |
+| Resource | `Content-Type` | `Cache-Control` | Validator |
+| --- | --- | --- | --- |
+| `catalog.json` | `application/json` | `no-cache` | strong `ETag` |
+| `latest.json` | `application/json` | `no-cache` | strong `ETag` |
+| `objects/…` | `application/octet-stream` | `public, max-age=31536000, immutable` | `ETag` of the object digest |
+
+An `ETag` on the wire is quoted as RFC 9110 requires, and is the same token the
+JSON documents carry unquoted in their `etag` fields, so a client that reads a
+catalog and then asks a question about one of its entries sends back the token it
+was given. `If-None-Match` is matched exactly, or as `*`.
+
+Anything else a client may send has one answer each: a method other than `GET` or
+`HEAD` is `405` with `Allow: GET, HEAD` (writing is not part of this protocol, at
+any path); a URL carrying a query is `400`, because nothing here is a parameter
+and a cache that answered one would be guessing what a stranger meant; a path
+outside `api/v1/`, a path with a `.` or `..` segment left in it after cleaning, or
+a region nothing was published for is `404`. A cache that cannot read its own
+store answers `503` rather than `404`, because a failing disk and an empty region
+must not look alike to the machine deciding whether to throw away a usable
+snapshot. An empty cache serves a catalog with an empty `forecasts` list, which
+is a true statement rather than an absence.
 
 A manifest and the catalog are revalidated on every refresh, so a client's notion
 of "current" costs one conditional `GET`, and an unchanged forecast returns `304`

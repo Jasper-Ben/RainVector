@@ -145,12 +145,12 @@ func TestClientRefusesAnAddressItCannotProtect(t *testing.T) {
 		"http://cache.example", "http://cache.example/path", "ftp://cache.example",
 		"https://cache.example?token=1", "https://user:pass@cache.example", "not a url", "https://",
 	} {
-		if client, err := NewClient(refused, &http.Client{}); err == nil {
+		if client, err := NewClient(refused); err == nil {
 			t.Errorf("NewClient(%q) built a client for %s", refused, client.Base)
 		}
 	}
 	for _, accepted := range []string{"https://cache.example", "https://cache.example/storage", "http://127.0.0.1:8080"} {
-		if _, err := NewClient(accepted, &http.Client{}); err != nil {
+		if _, err := NewClient(accepted); err != nil {
 			t.Errorf("NewClient(%q) refused a usable address: %v", accepted, err)
 		}
 	}
@@ -378,14 +378,13 @@ func mustClient(t *testing.T, server *httptest.Server) *Client {
 	if !strings.HasPrefix(server.URL, "https://") {
 		t.Fatalf("the test cache should have answered over HTTPS, got %s", server.URL)
 	}
-	// server.Client() trusts the test certificate and nothing else, so the
-	// client under test proves it verifies the chain rather than accepting any.
-	trust := server.Client()
-	trust.Timeout = 10 * time.Second
-	client, err := NewClient(server.URL, trust)
+	client, err := NewClient(server.URL)
 	if err != nil {
 		t.Fatalf("the test cache address was refused: %v", err)
 	}
+	// The test certificate authority, and no system trust store: the client
+	// under test proves it verifies the chain rather than accepting anything.
+	client.HTTP.Transport = server.Client().Transport
 	return client
 }
 

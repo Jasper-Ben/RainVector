@@ -216,6 +216,9 @@ func TestEvaluationPackagesNeverImportNet(t *testing.T) {
 	directories := []string{
 		".", "../../internal/route", "../../internal/forecast", "../../internal/weather",
 		"../../internal/geo", "../../internal/provider/knmi",
+		// A snapshot is the offline artifact a cache hands over: reading one has
+		// to be as network-free as reading a provider file (issue #9).
+		"../../internal/snapshot",
 	}
 	fset := token.NewFileSet()
 	for _, dir := range directories {

@@ -42,6 +42,12 @@ Whether a forecast snapshot is recent enough to be considered current based on i
 **Forecast provenance**:
 The identity of a snapshot's source forecast and the changes made to it before use or redistribution.
 
+**Snapshot payload**:
+The one immutable file that holds a forecast snapshot: its samples, grid, domain mask and provenance, in an encoding that describes itself and is addressed by the digest of its own bytes. A payload is what a client decodes; nothing about a forecast is answered from a directory listing.
+
+**Latest manifest**:
+What a cache keeps for one forecast region naming which payload is current. A client asks it whether anything changed, and asks the payload whether it is what it claimed to be, in that order.
+
 **Coverage**:
 The portion of travel time for which the forecast gives a precipitation rate at the traveler's predicted position and time. A known zero rate is covered; missing data and cells the domain mask excludes are not. A nowcast's first step reports rain measured in the minutes before its reference time rather than predicted, and it counts as coverage: measured rain is evidence about that trip. An answer states both spans, the one the snapshot predicts and the one it measured, so coverage and forecast validity stay different claims about different minutes.
 

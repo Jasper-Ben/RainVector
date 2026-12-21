@@ -16,6 +16,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
@@ -48,11 +49,17 @@ type Client struct {
 	HTTP *http.Client
 }
 
+// requestTimeout bounds one request. A payload is at most what a reader may
+// hold, so a cache that has not answered in a minute is not a slow cache but a
+// silent one, and a silent cache must stop holding a refresh open rather than
+// leave a device waiting for weather it will not get.
+const requestTimeout = 60 * time.Second
+
 // NewClient points a client at a cache. HTTPS is required everywhere except
 // loopback, where the tests' own server lives: a forecast is redistributable
 // data, so there is no reason to hand it over in plaintext to anyone who can
 // watch the wire, and a cache that requires a credential is not this cache.
-func NewClient(base string, transport *http.Client) (*Client, error) {
+func NewClient(base string) (*Client, error) {
 	parsed, err := url.Parse(base)
 	if err != nil {
 		return nil, errors.New("the cache address is not a URL")
@@ -66,14 +73,14 @@ func NewClient(base string, transport *http.Client) (*Client, error) {
 	if parsed.Host == "" {
 		return nil, errors.New("the cache address names no host")
 	}
-	client := *transport
+	transport := &http.Client{Timeout: requestTimeout}
 	// A redirect would take the request off the configured cache, and nothing
 	// in this protocol needs one: every address is derived or content-named.
-	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+	transport.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 		return fmt.Errorf("the cache redirected to %s, which is not the configured cache: %w",
 			request.URL.Hostname(), ErrUnavailable)
 	}
-	return &Client{Base: parsed, HTTP: &client}, nil
+	return &Client{Base: parsed, HTTP: transport}, nil
 }
 
 // Catalog asks for the catalog, presenting etag when the client already holds

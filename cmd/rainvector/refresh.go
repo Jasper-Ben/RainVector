@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi/opendata"
 )
@@ -74,7 +75,7 @@ func (cmd *refreshCmd) Run(host runContext) error {
 		if cmd.APIURL != directAPIURL || cmd.KeyFile != "" {
 			return errors.New("--cache replaces direct access: name either a cache or a KNMI endpoint and key, not both")
 		}
-		client, err := cacheClient(cmd.Cache)
+		client, err := protocol.NewClient(cmd.Cache)
 		if err != nil {
 			return err
 		}

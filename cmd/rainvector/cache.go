@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -315,11 +314,4 @@ func printCacheAnswer(verb string, out io.Writer, dir string, state cacheState) 
 	}
 	fmt.Fprintf(out, "valid=%s..%s\n", formatTime(state.ValidFrom), formatTime(state.ValidTo))
 	fmt.Fprintf(out, "cache=%s\n", filepath.Join(dir, cacheStateName))
-}
-
-// cacheClient is the one HTTP client a cache refresh needs: no credentials are
-// configured, so none can leak, and the whole conversation is bounded by one
-// timeout rather than by a retry policy this protocol does not need.
-func cacheClient(address string) (*protocol.Client, error) {
-	return protocol.NewClient(address, &http.Client{Timeout: cacheTimeout})
 }
