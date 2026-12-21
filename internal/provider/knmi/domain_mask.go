@@ -40,9 +40,11 @@ func (f *File) DomainMaskFilename() (string, error) {
 // the bytes Open took in, and the accumulation is left with nothing to give but
 // the bitmap, which says which cells it supports and not how much fell there.
 type MaskedForecast struct {
-	forecast *File
-	covered  []byte
-	source   Source
+	forecast    *File
+	covered     []byte
+	source      Source
+	forecastRev FileRevision
+	maskRev     FileRevision
 }
 
 // FileRevision is the file's entry in the KNMI Open Data listing. The caller
@@ -110,7 +112,17 @@ func (f *File) WithDomainMask(observation *File, forecastRevision, observationRe
 		}
 		covered[i/8] |= 1 << (i % 8)
 	}
-	return &MaskedForecast{forecast: f, covered: covered, source: observation.Source}, nil
+	return &MaskedForecast{forecast: f, covered: covered, source: observation.Source,
+		forecastRev: forecastRevision, maskRev: observationRevision}, nil
+}
+
+// Revisions returns what the provider's own listing said about the two files
+// this forecast was made from, in the order forecast then domain mask. The
+// pairing already refused to proceed unless both name unchanged originals, so a
+// snapshot's provenance can state a retrieval time without repeating the check
+// (DESIGN.md 5.2, ADR 0008).
+func (m *MaskedForecast) Revisions() (forecast, domainMask FileRevision) {
+	return m.forecastRev, m.maskRev
 }
 
 func sameMaskGrid(a, b Geometry) bool {

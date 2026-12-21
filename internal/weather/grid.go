@@ -14,11 +14,26 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
 )
 
-// Step is one interval of the grid: a raster of accumulation depths read
-// through Values, calibrated, and the half-open interval they describe.
+// Units says what a step's Calibration decodes to.
+type Units uint8
+
+const (
+	// AccumulatedMM decodes an accumulation depth in millimetres over the step
+	// interval, which is what a provider's precipitation raster stores.
+	AccumulatedMM Units = iota
+	// IntervalRateMMPerHour decodes the interval-average rate the step already
+	// describes, which is what a normalized snapshot stores: dividing it by the
+	// interval again would report rain an hour away from where it falls.
+	IntervalRateMMPerHour
+)
+
+// Step is one interval of the grid: a raster of samples read through Values,
+// calibrated to one of the units above, and the half-open interval they
+// describe.
 type Step struct {
 	From        time.Time
 	To          time.Time
+	Units       Units
 	Calibration knmi.Calibration
 	Values      func() ([]uint16, error)
 }
@@ -121,8 +136,12 @@ func (g *Grid) At(position forecast.Coordinate, at time.Time) (forecast.Sample, 
 		return forecast.Sample{IntervalFrom: step.From, IntervalTo: step.To}, nil
 	}
 	// Accumulation depth over the step becomes a rate: this is the whole
-	// point of interval-aware sampling for accumulated products.
-	rate := depth / weight * (3600.0 / step.To.Sub(step.From).Seconds())
+	// point of interval-aware sampling for accumulated products. A snapshot
+	// already states rates, so it is not divided by its interval a second time.
+	rate := depth / weight
+	if step.Units != IntervalRateMMPerHour {
+		rate *= 3600.0 / step.To.Sub(step.From).Seconds()
+	}
 	return forecast.Sample{
 		RateMMPerHour: rate,
 		Available:     true,

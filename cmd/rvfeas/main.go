@@ -27,12 +27,13 @@ import (
 )
 
 var cli struct {
-	Fetch          fetchCmd          `cmd:"" help:"Download a KNMI Open Data file and report what it says about itself."`
-	Decode         decodeCmd         `cmd:"" help:"Describe a KNMI file with the pure-Go decoder."`
-	Compare        compareCmd        `cmd:"" help:"Compare the Go contract with the h5py+PROJ reference contract of the same file."`
-	Intervals      intervalsCmd      `cmd:"" help:"State which period each forecast step covers, proved against accumulation products."`
-	DomainMask     domainMaskCmd     `cmd:"" help:"Identify the companion accumulation or verify a forecast's domain mask."`
-	MeasureRasters measureRastersCmd `cmd:"" help:"Measure decoding every precipitation raster on Linux or Android."`
+	Fetch           fetchCmd           `cmd:"" help:"Download a KNMI Open Data file and report what it says about itself."`
+	Decode          decodeCmd          `cmd:"" help:"Describe a KNMI file with the pure-Go decoder."`
+	Compare         compareCmd         `cmd:"" help:"Compare the Go contract with the h5py+PROJ reference contract of the same file."`
+	Intervals       intervalsCmd       `cmd:"" help:"State which period each forecast step covers, proved against accumulation products."`
+	DomainMask      domainMaskCmd      `cmd:"" help:"Identify the companion accumulation or verify a forecast's domain mask."`
+	MeasureRasters  measureRastersCmd  `cmd:"" help:"Measure decoding every precipitation raster on Linux or Android."`
+	MeasureEncoding measureEncodingCmd `cmd:"" help:"Measure what a normalized forecast snapshot costs on a real KNMI pair."`
 }
 
 func main() {
