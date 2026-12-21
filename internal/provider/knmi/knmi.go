@@ -27,6 +27,14 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/geo"
 )
 
+// RadarForecastDataset and RadarForecastVersion identify the deterministic
+// nowcast product, named here because provenance, discovery and the domain
+// mask all speak of the same file.
+const (
+	RadarForecastDataset = "radar_forecast"
+	RadarForecastVersion = "2.0"
+)
+
 // PrecipParameter names the current precipitation accumulation raster.
 const PrecipParameter = "PRECIP_[MM]"
 
@@ -231,6 +239,20 @@ func StepInterval(label time.Time, interval time.Duration) (from, to time.Time) 
 // forecast, and it is refused before its bytes are kept.
 const maxProductBytes = 64 << 20
 
+// maxDecodedBytes bounds what the HDF5 library may materialise from those
+// bytes: a sparse file can describe (and barely fill) a raster far larger
+// than itself. The verified products decode to roughly 26 MiB of samples, so
+// the ceiling is a tenth of the file-size bound and still two orders of
+// magnitude past any legitimate raster.
+const maxDecodedBytes = 256 << 20
+
+// A KNMI radar grid is 765 by 700 cells; the bounds below refuse a grid no
+// real product declares before its dimensions become an allocation.
+const (
+	maxGridSpan  = 8192
+	maxGridCells = 4_200_000
+)
+
 // Open decodes a KNMI product file. The file is read once, here, and the
 // decoder and the provenance digest work from those bytes: an evaluation's
 // snapshot is then one fixed set of bytes, so a rasters' decode can never see
@@ -248,6 +270,7 @@ func Open(path string) (*File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("knmi: open %s: %w", path, err)
 	}
+	handle.SetReadLimit(maxDecodedBytes)
 	// Nothing to release afterwards: a handle opened on a reader holds no
 	// descriptor, and the bytes it decodes from are kept by those reads.
 	return decode(handle, path, identify(path, raw))
@@ -616,6 +639,11 @@ func checkGeometry(geometry Geometry) error {
 	}
 	if geometry.Rows <= 0 || geometry.Columns <= 0 {
 		return fmt.Errorf("knmi: grid of %d rows by %d columns", geometry.Rows, geometry.Columns)
+	}
+	if geometry.Rows > maxGridSpan || geometry.Columns > maxGridSpan ||
+		int64(geometry.Rows)*int64(geometry.Columns) > maxGridCells {
+		return fmt.Errorf("knmi: grid of %d rows by %d columns is far beyond any KNMI radar product",
+			geometry.Rows, geometry.Columns)
 	}
 	if geometry.XSize == 0 || geometry.YSize == 0 {
 		return fmt.Errorf("knmi: cell size %v by %v is degenerate", geometry.XSize, geometry.YSize)

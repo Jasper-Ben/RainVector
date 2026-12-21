@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 // Command rainvector evaluates planned trips against a locally available
-// forecast snapshot. It performs no network requests: weather arrives
-// through explicit refresh commands (issue #7+), and everything from GPX
-// parsing to departure ranking happens on this machine (ADR 0001).
+// forecast snapshot. trip and compare perform no network requests; refresh
+// is the one command that reaches out, and it reaches exactly one place —
+// the KNMI Open Data API, with the user's own key (DESIGN.md 4.3).
+// Everything from GPX parsing to departure ranking happens on this machine
+// (ADR 0001).
 package main
 
 import (
@@ -262,6 +264,7 @@ func run(args []string, stdout io.Writer) error {
 	var cli struct {
 		Trip    tripCmd    `cmd:"" help:"Evaluate one GPX route and departure against a local forecast snapshot."`
 		Compare compareCmd `cmd:"" help:"Compare candidate departures in a window against one local forecast snapshot."`
+		Refresh refreshCmd `cmd:"" help:"Download the newest KNMI forecast with your own Open Data key, for offline evaluation."`
 	}
 	parser, err := kong.New(&cli,
 		kong.Name("rainvector"),

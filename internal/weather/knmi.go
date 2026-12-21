@@ -8,11 +8,6 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
 )
 
-const (
-	radarForecastDataset = "radar_forecast"
-	radarForecastVersion = "2.0"
-)
-
 // KNMI adapts a verified radar_forecast product and its domain mask to the
 // calculation core. The mask is not optional (ADR 0008): without it every
 // cell outside the radar composite would read as a dry zero.
@@ -44,7 +39,7 @@ func KNMI(product *knmi.File, masked *knmi.MaskedForecast) (*Grid, error) {
 		Reference:  product.ReferenceTime,
 		Sources: []string{
 			fmt.Sprintf("KNMI Open Data dataset %s %s, file %s (SHA-256 %s)",
-				radarForecastDataset, radarForecastVersion, product.Source.Name, product.Source.SHA256),
+				knmi.RadarForecastDataset, knmi.RadarForecastVersion, product.Source.Name, product.Source.SHA256),
 			fmt.Sprintf("domain mask: KNMI Open Data dataset %s %s, file %s (SHA-256 %s)",
 				knmi.DomainMaskDataset, knmi.DomainMaskVersion, masked.MaskSource().Name, masked.MaskSource().SHA256),
 			"data attribution: KNMI, https://dataplatform.knmi.nl, CC BY 4.0",
