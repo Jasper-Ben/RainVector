@@ -35,9 +35,10 @@ func (f *File) DomainMaskFilename() (string, error) {
 }
 
 // MaskedForecast keeps the coverage of the input analysis attached to all of
-// its nowcast intervals. Pairing decides the coverage once, into a bitmap, so
+// its nowcast intervals. Pairing decides that coverage once, into a bitmap, so
 // neither product's file is needed afterwards: the forecast's rasters read from
-// the bytes Open took in, and the accumulation's from here.
+// the bytes Open took in, and the accumulation is left with nothing to give but
+// the bitmap, which says which cells it supports and not how much fell there.
 type MaskedForecast struct {
 	forecast *File
 	covered  []byte

@@ -79,11 +79,14 @@ const maxCandidates = 1000
 // cell to, so that any difference the radar itself could report spans hundreds
 // of buckets; and above the round-off of summing a trip's subintervals, about
 // 5e-11 mm for a hundred millimetres of rain integrated in thirty-second steps,
-// so that candidates with the same rain share a bucket and tie on the next key
-// instead of being ordered by the last bits of a summation. Ranking on a grid
-// rather than on a tolerance window is also what keeps it transitive: under a
-// window a chain of near-equal candidates can end in a recommendation the
-// comparator itself ranks below a candidate it passed over.
+// which puts equal depths far inside one bucket's width. That makes a tie
+// likely rather than certain: round-off near a bucket edge can still split two
+// candidates whose rain is equal, as can two depths either side of an edge. The
+// grid promises only the rule stated below, and it is what a raw comparison
+// would not. Ranking on a grid rather than on a tolerance window is also what
+// keeps the order transitive: under a window a chain of near-equal candidates
+// can end in a recommendation the comparator itself ranks below a candidate it
+// passed over.
 //
 // The rule therefore says that depths in one bucket are the same rain, and that
 // the answer between them comes from the keys after depth. A raw comparison
@@ -245,11 +248,10 @@ func better(a, b CandidateDeparture) bool {
 // and past about 10^303 mm the scaling overflows outright, both of which are
 // depths no forecast describes; better falls back to the raw numbers there.
 //
-// Sharing a bucket is the only equality this grid defines. Whether two depths
-// land in the same one is a question about their difference and where it sits
-// against a bucket edge, so nothing here claims that a difference too small to
-// straddle one is too small to matter: a candidate that saw rain shares a key
-// with a dry one exactly when the rain it saw amounts to under a picometre.
+// Sharing a bucket is the only equality this grid defines. A depth rounds to the
+// nearest place, so a candidate that saw rain shares dry's key exactly when that
+// rain is under half a picometre; any larger difference has a key of its own,
+// wherever it then falls relative to another candidate.
 func depthKey(rainMM float64) float64 {
 	return math.Round(rainMM / depthQuantumMM)
 }
