@@ -535,7 +535,10 @@ func TestAManifestThatPointsSomewhereElse(t *testing.T) {
 		"https://elsewhere.example/api/v1/objects/" + digestA + ".bin.zz",
 		"//elsewhere.example/api/v1/objects/" + digestA + ".bin.zz",
 		"../../objects/" + digestA + ".bin.zz",
-		"api/v1/objects/" + digestA + ".bin.zz?token=1",
+		"api/v1/objects/" + digestA + ".bin.zz?token=" + aSecret,
+		// A pointer that carries a password is refused for carrying it, and the
+		// refusal is the place a secret must not arrive (DESIGN.md 8).
+		"https://traveller:" + aSecret + "@elsewhere.example/api/v1/objects/" + digestA + ".bin.zz",
 	} {
 		server, _ := testCache(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/api/v1/forecasts/knmi/nl/latest.json" {
@@ -548,8 +551,13 @@ func TestAManifestThatPointsSomewhereElse(t *testing.T) {
 			writeJSON(t, w, manifest)
 		})
 		client := mustClient(t, server)
-		if _, _, err := client.Forecast(context.Background(), "knmi", "nl", ""); err == nil {
+		_, _, err := client.Forecast(context.Background(), "knmi", "nl", "")
+		if err == nil {
 			t.Errorf("a manifest naming the object as %q was accepted", reference)
+			continue
+		}
+		if strings.Contains(err.Error(), aSecret) {
+			t.Errorf("the refusal repeated a secret out of the manifest: %v", err)
 		}
 	}
 }

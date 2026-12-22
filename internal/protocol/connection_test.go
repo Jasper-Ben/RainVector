@@ -159,7 +159,7 @@ func TestAConnectionTestSaysWhetherTheRegionWantedIsServed(t *testing.T) {
 			name: "a listing that asks a question",
 			catalog: func() *Catalog {
 				catalog := goodCatalog()
-				catalog.Forecasts[0].Href = "api/v1/forecasts/knmi/nl/latest.json?cache=bust"
+				catalog.Forecasts[0].Href = "api/v1/forecasts/knmi/nl/latest.json?key=" + aSecret
 				return catalog
 			},
 			wants: "reference",

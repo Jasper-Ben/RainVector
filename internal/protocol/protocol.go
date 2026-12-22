@@ -197,8 +197,8 @@ func (m *Manifest) Check(provider, region string) error {
 		// The manifest's own promise is the digest; its pointer must be the
 		// address that digest is stored at, or a client would fetch one object
 		// and check it against another.
-		return fmt.Errorf("protocol: the snapshot hashes to %s but points at %q: %w",
-			m.Snapshot.SHA256, m.Snapshot.Href, ErrIncompatible)
+		return fmt.Errorf("protocol: the snapshot hashes to %s but points at %s: %w",
+			m.Snapshot.SHA256, showReference(m.Snapshot.Href), ErrIncompatible)
 	}
 	// The body digest is what a client checks the samples against rather than the
 	// file's, and the length the inflated stream must have: a manifest without one

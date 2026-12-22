@@ -267,11 +267,12 @@ func TestServedCacheAnswersAClientEndToEnd(t *testing.T) {
 	}
 	// The certificate belongs to this listener rather than to the machine, so this is
 	// the one place the test carries its own verifier instead of the operating
-	// system's. A real cache address is HTTPS with a certificate the trust store
-	// vouches for, which is how the client is tested in cmd/rainvector; what this test
-	// is about is what the served documents say, over a wire that is at least the
-	// right kind of wire.
-	client.HTTP = server.Client()
+	// system's — and only the verifier: taking the transport and nothing else leaves
+	// the client's own timeout and its refusal of redirects in place, so a redirect
+	// regression would still fail here. A real cache address is HTTPS with a
+	// certificate the trust store vouches for, which is how the client is exercised in
+	// cmd/rainvector; what this test is about is what the served documents say.
+	client.HTTP.Transport = server.Client().Transport
 	catalog, _, err := client.Catalog(t.Context(), "")
 	if err != nil {
 		t.Fatalf("the served catalog could not be read: %v", err)
