@@ -368,21 +368,27 @@ func (s Segment) Summary() string {
 	span := last.Sub(first)
 	switch {
 	case backwards:
-		return text + ", clock runs backwards"
+		text += ", clock runs backwards"
 	case motionless:
-		return text + ", movement without elapsed time"
-	case timed == 0 && unreadable > 0:
-		return fmt.Sprintf("%s, %d unreadable timestamps", text, unreadable)
+		text += ", movement without elapsed time"
 	case timed == 0:
-		return text + ", no timestamps"
+		if unreadable > 0 {
+			text += fmt.Sprintf(", %d unreadable timestamps", unreadable)
+		} else {
+			text += ", no timestamps"
+		}
 	case !first.Add(span).Equal(last):
-		return text + ", clock spans more than a travel time can hold"
-	case timed < len(s.Points) && unreadable > 0:
-		return fmt.Sprintf("%s, recorded %s across %d of %d points, %d unreadable",
-			text, span, timed, len(s.Points), unreadable)
+		text += ", clock spans more than a travel time can hold"
 	case timed < len(s.Points):
-		return fmt.Sprintf("%s, recorded %s across %d of %d points", text, span, timed, len(s.Points))
+		text += fmt.Sprintf(", recorded %s across %d of %d points", span, timed, len(s.Points))
 	default:
-		return fmt.Sprintf("%s, recorded %s", text, span)
+		text += fmt.Sprintf(", recorded %s", span)
 	}
+	// A broken clock does not explain away the timestamps that could not be
+	// read: a file that mumbled and a file that stayed silent would otherwise
+	// print alike, and only one of them can be fixed by a recorder update.
+	if unreadable > 0 && timed > 0 {
+		text += fmt.Sprintf(", %d unreadable", unreadable)
+	}
+	return text
 }

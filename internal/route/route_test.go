@@ -260,13 +260,17 @@ func TestSummariesTellTheSegmentsApart(t *testing.T) {
   </trkseg><trkseg>
     <trkpt lat="52.60" lon="5.00"><time>2026-12-13T09:00:00Z</time></trkpt>
     <trkpt lat="52.61" lon="5.00"><time>2026-12-13T09:00:00Z</time></trkpt>
+  </trkseg><trkseg>
+    <trkpt lat="52.70" lon="5.00"><time>2026-12-13T09:00:00Z</time></trkpt>
+    <trkpt lat="52.71" lon="5.00"><time>soon</time></trkpt>
+    <trkpt lat="52.72" lon="5.00"><time>2026-12-13T09:00:00Z</time></trkpt>
   </trkseg></trk>
 </gpx>`))
 	if err != nil {
 		t.Fatalf("import: %v", err)
 	}
-	if len(segments) != 7 {
-		t.Fatalf("got %d segments, want 7", len(segments))
+	if len(segments) != 8 {
+		t.Fatalf("got %d segments, want 8", len(segments))
 	}
 	for i, wants := range [][]string{
 		{"2 points", "1.11 km", "recorded 10m0s"},
@@ -280,6 +284,9 @@ func TestSummariesTellTheSegmentsApart(t *testing.T) {
 		// timestamp that will make the selection refuse the segment.
 		{"3 points", "recorded 20m0s across 2 of 3 points", "1 unreadable"},
 		{"2 points", "movement without elapsed time"},
+		// Two faults at once: naming one may not hide the other, or the
+		// traveler cannot tell a mumbled timestamp from a missing one.
+		{"3 points", "movement without elapsed time", "1 unreadable"},
 	} {
 		summary := segments[i].Summary()
 		for _, want := range wants {
