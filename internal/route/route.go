@@ -331,8 +331,10 @@ func (s Segment) Summary() string {
 		timed      int
 		unreadable int
 		backwards  bool
+		motionless bool
 		first      time.Time
 		last       time.Time
+		before     Point
 	)
 	for i, point := range s.Points {
 		if i > 0 {
@@ -344,24 +346,31 @@ func (s Segment) Summary() string {
 			}
 			continue
 		}
-		if timed > 0 && point.At.Before(last) {
-			backwards = true
-		}
-		if timed == 0 {
+		if timed > 0 {
+			switch {
+			case point.At.Before(last):
+				backwards = true
+			case point.At.Equal(last) && point.Position != before.Position:
+				motionless = true
+			}
+		} else {
 			first = point.At
 		}
 		timed++
-		last = point.At
+		last, before = point.At, point
 	}
 	text := fmt.Sprintf("%d points, %.2f km", len(s.Points), metres/1000)
 	// The span is the difference the timing would take, saturating rather than
-	// overflowing; a clock that went backwards, or whose span saturates, would
-	// be refused if it were selected, so it is named as such rather than shown
-	// as a travel time.
+	// overflowing. Anything the timing would refuse — a clock that went
+	// backwards, a position that moved while the clock stood still, a span no
+	// travel time can hold — is named rather than shown as a duration, because
+	// the listing is a promise that the choice it offers works.
 	span := last.Sub(first)
 	switch {
 	case backwards:
 		return text + ", clock runs backwards"
+	case motionless:
+		return text + ", movement without elapsed time"
 	case timed == 0 && unreadable > 0:
 		return fmt.Sprintf("%s, %d unreadable timestamps", text, unreadable)
 	case timed == 0:

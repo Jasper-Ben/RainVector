@@ -31,7 +31,7 @@ func TestSegmentsStayApart(t *testing.T) {
   <rte><rtept lat="50" lon="3"/><rtept lat="50" lon="3.1"/></rte>
 </gpx>`))
 	if err != nil {
-		t.Fatalf("import a four-run file: %v", err)
+		t.Fatalf("import a file with four segments: %v", err)
 	}
 	want := [][]forecast.Coordinate{
 		{{Latitude: 52, Longitude: 5}, {Latitude: 52, Longitude: 5.1}},
@@ -193,7 +193,7 @@ func TestRecordedTimingsRefuseAClockThatCannotTimeTheRide(t *testing.T) {
   <trkpt lat="52" lon="5"><time>last tuesday</time></trkpt>
   <trkpt lat="52" lon="5.1"><time>2026-12-13T09:00:00Z</time></trkpt>
 </trkseg></trk></gpx>`, `records "last tuesday", which is not an instant`},
-		{"a whole run over in no time", `<?xml version="1.0"?>
+		{"a whole segment over in no time", `<?xml version="1.0"?>
 <gpx version="1.1"><trk><trkseg>
   <trkpt lat="52" lon="5"><time>2026-12-13T09:00:00Z</time></trkpt>
   <trkpt lat="52" lon="5"><time>2026-12-13T09:00:00Z</time></trkpt>
@@ -257,13 +257,16 @@ func TestSummariesTellTheSegmentsApart(t *testing.T) {
     <trkpt lat="52.50" lon="5.00"><time>2026-12-13T09:00:00Z</time></trkpt>
     <trkpt lat="52.51" lon="5.00"><time>soon</time></trkpt>
     <trkpt lat="52.52" lon="5.00"><time>2026-12-13T09:20:00Z</time></trkpt>
+  </trkseg><trkseg>
+    <trkpt lat="52.60" lon="5.00"><time>2026-12-13T09:00:00Z</time></trkpt>
+    <trkpt lat="52.61" lon="5.00"><time>2026-12-13T09:00:00Z</time></trkpt>
   </trkseg></trk>
 </gpx>`))
 	if err != nil {
 		t.Fatalf("import: %v", err)
 	}
-	if len(segments) != 6 {
-		t.Fatalf("got %d segments, want 6", len(segments))
+	if len(segments) != 7 {
+		t.Fatalf("got %d segments, want 7", len(segments))
 	}
 	for i, wants := range [][]string{
 		{"2 points", "1.11 km", "recorded 10m0s"},
@@ -276,6 +279,7 @@ func TestSummariesTellTheSegmentsApart(t *testing.T) {
 		// Partly readable: the readable span is shown, and so is the
 		// timestamp that will make the selection refuse the segment.
 		{"3 points", "recorded 20m0s across 2 of 3 points", "1 unreadable"},
+		{"2 points", "movement without elapsed time"},
 	} {
 		summary := segments[i].Summary()
 		for _, want := range wants {
