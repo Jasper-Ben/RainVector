@@ -133,6 +133,18 @@ func publishedPair(t *testing.T, forecastName, accumulationName string) string {
 // payloadOfPair encodes one KNMI pair into the payload a cache would publish.
 func payloadOfPair(t *testing.T, forecastName, accumulationName string) []byte {
 	t.Helper()
+	normalized := normalizedOfPair(t, forecastName, accumulationName)
+	payload, err := snapshot.Encode(normalized)
+	if err != nil {
+		t.Fatalf("encode the pair: %v", err)
+	}
+	return payload
+}
+
+// normalizedOfPair is what a cache ingestion would hold before writing it down:
+// one pair, paired and normalized, with nothing added.
+func normalizedOfPair(t *testing.T, forecastName, accumulationName string) *snapshot.Forecast {
+	t.Helper()
 	name := func(one string) string { return filepath.Join(testdata, one) }
 	product, err := knmi.Open(name(forecastName))
 	if err != nil {
@@ -159,11 +171,7 @@ func payloadOfPair(t *testing.T, forecastName, accumulationName string) []byte {
 	if err != nil {
 		t.Fatalf("normalize the pair: %v", err)
 	}
-	payload, err := snapshot.Encode(normalized)
-	if err != nil {
-		t.Fatalf("encode the pair: %v", err)
-	}
-	return payload
+	return normalized
 }
 
 func compareFromSnapshot(t *testing.T, payload string, flags compareFlags) []string {

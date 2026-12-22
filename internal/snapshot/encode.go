@@ -70,7 +70,7 @@ func KNMI(product *knmi.File, masked *knmi.MaskedForecast) (*Forecast, error) {
 			ParAxes:        geometry.ParAxes,
 			Registration:   geometry.Registration,
 			DisplayOrigin:  geometry.DisplayOrigin,
-			CRS:            geometry.Proj4,
+			CRS:            geometry.ProjectionString(),
 		},
 		Steps: make([]Step, 0, len(product.Steps)),
 		Covers: func(row, column int) bool {
@@ -92,7 +92,7 @@ func KNMI(product *knmi.File, masked *knmi.MaskedForecast) (*Forecast, error) {
 			},
 			Sources: []Source{
 				{
-					Role:           "forecast",
+					Role:           RoleForecast,
 					Dataset:        knmi.RadarForecastDataset,
 					DatasetVersion: knmi.RadarForecastVersion,
 					File:           product.Source.Name,
@@ -102,7 +102,7 @@ func KNMI(product *knmi.File, masked *knmi.MaskedForecast) (*Forecast, error) {
 					LastModified:   forecastRevision.LastModified,
 				},
 				{
-					Role:           "domain-mask",
+					Role:           RoleDomainMask,
 					Dataset:        knmi.DomainMaskDataset,
 					DatasetVersion: knmi.DomainMaskVersion,
 					File:           masked.MaskSource().Name,
@@ -248,8 +248,12 @@ func describe(forecast *Forecast) (*Metadata, []byte, error) {
 		if math.IsNaN(step.Offset.Float()) || math.IsInf(step.Offset.Float(), 0) {
 			return nil, nil, fmt.Errorf("snapshot: step %d states an offset of %v", index, step.Offset.Float())
 		}
-		if len(step.NoData) == 0 {
-			return nil, nil, fmt.Errorf("snapshot: step %d states no code for no data, so nothing could tell dry from unknown", index)
+		// The same bound the reader enforces: two codes have two meanings here, and a
+		// payload that stated a third would be written happily by this program and
+		// refused by the next one to open it.
+		if len(step.NoData) == 0 || len(step.NoData) > maxNoDataCodes {
+			return nil, nil, fmt.Errorf("snapshot: step %d states %d codes for no data; a step names the missing value and out of image, two at most",
+				index, len(step.NoData))
 		}
 		for at, code := range step.NoData {
 			if contains(step.NoData[:at], code) {
@@ -338,15 +342,8 @@ func checkRegion(region Region) error {
 }
 
 func checkGrid(grid *Grid) error {
-	if grid.Rows <= 0 {
-		return fmt.Errorf("snapshot: a grid needs rows, not %d", grid.Rows)
-	}
-	if grid.Columns <= 0 {
-		return fmt.Errorf("snapshot: a grid needs columns, not %d", grid.Columns)
-	}
-	if grid.Rows > MaxCellsPerStep/grid.Columns || grid.Rows*grid.Columns > MaxCellsPerStep {
-		return fmt.Errorf("snapshot: a grid of %d by %d columns is past the %d cells a reader will lay out",
-			grid.Rows, grid.Columns, MaxCellsPerStep)
+	if _, err := cellCount(grid); err != nil {
+		return err
 	}
 	for _, field := range []struct {
 		name  string
@@ -374,6 +371,32 @@ const (
 	axesEastNorth      = "X,Y"
 	unitsKilometres    = "KM,KM"
 )
+
+// cellCount is how many samples one step holds, and the bound on what any
+// program will lay out for it. The division comes before the multiplication:
+// two dimensions that each fit an int can still multiply to a number that does
+// not, and a wrapped cell count would size an allocation, a body length and a
+// row stride from arithmetic that went negative on the way (docs/protocol.md:
+// limits). Both the writer and the reader ask here, so the two can never disagree
+// about what a grid of a given size means.
+func cellCount(grid *Grid) (int, error) {
+	if grid.Rows <= 0 {
+		return 0, fmt.Errorf("snapshot: a grid needs rows, not %d", grid.Rows)
+	}
+	if grid.Columns <= 0 {
+		return 0, fmt.Errorf("snapshot: a grid needs columns, not %d", grid.Columns)
+	}
+	if grid.Rows > MaxCellsPerStep/grid.Columns {
+		return 0, fmt.Errorf("snapshot: a grid of %d by %d columns is past the %d cells a reader will lay out",
+			grid.Rows, grid.Columns, MaxCellsPerStep)
+	}
+	cells := grid.Rows * grid.Columns
+	if cells <= 0 || cells > MaxCellsPerStep {
+		return 0, fmt.Errorf("snapshot: %d cells in one step is past the %d a reader will lay out",
+			cells, MaxCellsPerStep)
+	}
+	return cells, nil
+}
 
 func checkPlacement(grid *Grid) error {
 	for _, field := range []struct {
@@ -413,6 +436,9 @@ func checkProvenance(provenance *Provenance) error {
 	}
 	if len(provenance.Sources) == 0 {
 		return fmt.Errorf("snapshot: provenance names no source files")
+	}
+	if err := checkSources(*provenance); err != nil {
+		return err
 	}
 	for _, source := range provenance.Sources {
 		if source.File == "" || source.Role == "" {

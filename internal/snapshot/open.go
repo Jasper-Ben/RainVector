@@ -64,8 +64,21 @@ func Open(payload []byte) (*Snapshot, error) {
 	body := payload[len(magic)+4+int(declared):]
 
 	var metadata Metadata
-	if err := json.Unmarshal(header, &metadata); err != nil {
+	// Unknown keys are refused rather than ignored: a payload naming a field this
+	// reader has never heard of is describing a format it has not read, and
+	// sampling its numbers anyway would be a guess presented as weather. Format
+	// alone cannot catch this, because a key can be added inside one version.
+	decoder := json.NewDecoder(bytes.NewReader(header))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&metadata); err != nil {
 		return nil, fmt.Errorf("snapshot: the metadata is unreadable: %w", err)
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		// The framed region holds one JSON object and nothing else. Asking for the
+		// end of it, rather than for the absence of a second object, is what also
+		// catches a stray closing delimiter: either way there are bytes here whose
+		// meaning nothing states, where the body was supposed to begin.
+		return nil, fmt.Errorf("snapshot: the metadata is followed by bytes this format does not read: %v", err)
 	}
 	if metadata.Format != Format {
 		return nil, fmt.Errorf("snapshot: the payload format %q is not the %q this reader knows",
@@ -102,6 +115,15 @@ func Open(payload []byte) (*Snapshot, error) {
 		return nil, fmt.Errorf("snapshot: the mask covers %d cells, not the %d in one step of this grid",
 			metadata.Body.MaskBits, cells)
 	}
+	// A payload is read on the strength of its provenance, so the provenance is
+	// checked on the way in rather than only on the way out: a file that names
+	// provider records without their digests and publication times cannot be checked
+	// against the provider's listing afterwards, and a reader that accepted it could
+	// be pointed at such a payload by a publisher who never looked inside it
+	// (ADR 0002, ADR 0005, ADR 0008).
+	if err := checkProvenance(&metadata.Provenance); err != nil {
+		return nil, err
+	}
 	if err := checkStepsForRead(metadata.Steps, metadata.ReferenceTime); err != nil {
 		return nil, err
 	}
@@ -133,6 +155,9 @@ func Open(payload []byte) (*Snapshot, error) {
 	projection, err := geo.PolarStereographicFromProj4(metadata.Grid.CRS)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: %w", err)
+	}
+	if err := checkProjection(&metadata.Grid, projection); err != nil {
+		return nil, err
 	}
 
 	snapshot := &Snapshot{
@@ -176,6 +201,20 @@ func (s *Snapshot) At(position forecast.Coordinate, at time.Time) (forecast.Samp
 // honest origin of a forecast age.
 func (s *Snapshot) ReferenceTime() time.Time { return s.grid.ReferenceTime() }
 
+// ForecastSource is the file this payload credits its samples to, which Open has
+// already settled is exactly one: a snapshot that named two forecast files would
+// leave every reader to pick which claim to believe, and the reader that publishes
+// and the reader that installs would not necessarily pick the same one
+// (ADR 0005's provenance records).
+func (s *Snapshot) ForecastSource() Source {
+	for _, one := range s.metadata.Provenance.Sources {
+		if one.Role == RoleForecast {
+			return one
+		}
+	}
+	return Source{}
+}
+
 // Provenance names the files and the licence behind the numbers.
 func (s *Snapshot) Provenance() []string { return s.grid.Provenance() }
 
@@ -194,14 +233,6 @@ func (s *Snapshot) Projection() *geo.PolarStereographic { return s.projection }
 // to the end of the last step.
 func (s *Snapshot) Validity() (from, to time.Time) {
 	return s.metadata.ReferenceTime, s.metadata.Steps[len(s.metadata.Steps)-1].To
-}
-
-// Measured is the span of the first step, which a nowcast fills with rain that
-// has already fallen rather than rain to come. It is part of a coverage answer
-// and it is not a prediction, so the two spans stay separate
-// (GLOSSARY "Coverage").
-func (s *Snapshot) Measured() (from, to time.Time) {
-	return s.metadata.Steps[0].From, s.metadata.Steps[0].To
 }
 
 // Region names the fixed area this snapshot describes.
@@ -324,17 +355,87 @@ func provenanceLines(metadata *Metadata) []string {
 	return lines
 }
 
+// The domain this format carries: the Netherlands on the pole-centred polar
+// stereographic projection of the WGS84 ellipsoid, true scale at 60 degrees north
+// from Greenwich, a kilometre of ground per cell, rows running south from an
+// upper-left corner (DESIGN.md 4.1). What is pinned here is the shape of the world
+// these numbers are measured on, not the corner or the extent, which belong to the
+// reader's arithmetic and to whoever asks for a region.
+const (
+	domainStandardParallel = 60.0
+	domainCentralMeridian  = 0.0
+	domainEccentricity     = 0.08181919084462523 // WGS84
+	domainSemiMajor        = 6378.137            // km, WGS84, in either spelling
+	radiusTolerance        = 0.05                // km, which is how the kilometre spelling rounds
+	degreesTolerance       = 1e-9
+	originTolerance        = 1e-9
+	eccentricityTolerance  = 1e-4
+)
+
+// radiusInKilometres is the semimajor axis the projection's coordinates are scaled by,
+// brought back to kilometres from whatever unit its own string declared — which is why
+// the two spellings this repository accepts land on the same number.
+func radiusInKilometres(projection *geo.PolarStereographic) float64 {
+	if projection.OutputUnit() == "m" {
+		return projection.SemiMajor() / 1000
+	}
+	return projection.SemiMajor()
+}
+
+// checkProjection refuses a payload that projects the world some other way. The
+// projection parses happily for a meridian turned away from Greenwich, another
+// standard parallel, a shifted origin, or a spherical earth, and every offset and
+// cell size beside it stays self-consistent while the country described is not the
+// one being asked about. Nothing downstream would notice: plausible rain, placed
+// somewhere else, or placed in the right country at the wrong scale.
+func checkProjection(grid *Grid, projection *geo.PolarStereographic) error {
+	if parallel := projection.StandardParallel(); math.Abs(parallel-domainStandardParallel) > degreesTolerance {
+		return fmt.Errorf("snapshot: the payload is projected with a true scale at %g degrees north, not this domain's %g",
+			parallel, domainStandardParallel)
+	}
+	if meridian := projection.CentralMeridian(); math.Abs(meridian-domainCentralMeridian) > degreesTolerance {
+		return fmt.Errorf("snapshot: the payload is projected from the meridian %g degrees, not this domain's %g",
+			meridian, domainCentralMeridian)
+	}
+	if eccentric := projection.Eccentricity(); math.Abs(eccentric-domainEccentricity) > eccentricityTolerance {
+		return fmt.Errorf("snapshot: the payload is projected on an ellipsoid of eccentricity %.9f, not WGS84's %.9f",
+			eccentric, domainEccentricity)
+	}
+	// Which way the cells run is not covered by the placement fields beside it: a
+	// grid can state an upper-left corner in kilometres and still place its rows
+	// northward, which puts every sample on the wrong side of its own origin.
+	if easting := projection.FalseEasting(); math.Abs(easting) > originTolerance {
+		return fmt.Errorf("snapshot: the payload's grid is shifted %v km east of the projection's origin, which is not this domain", easting)
+	}
+	if northing := projection.FalseNorthing(); math.Abs(northing) > originTolerance {
+		return fmt.Errorf("snapshot: the payload's grid is shifted %v km north of the projection's origin, which is not this domain", northing)
+	}
+	// The grid's own numbers are kilometres, so a projection that emits metres would
+	// place every cell a thousand times too far from the origin while the sampler
+	// multiplied the two together (DESIGN.md 4.1).
+	if unit := projection.OutputUnit(); unit != "km" {
+		return fmt.Errorf("snapshot: the projection emits %s while the grid is stated in kilometres", unit)
+	}
+	// And the scale of it, which no angle carries: halve both axes and the shape, the
+	// angles and the units all still read correctly, while every cell lands at half
+	// the distance from the origin. Both spellings the provider has published state
+	// one Earth, and this is the check that says so rather than a tolerance on the
+	// string.
+	if radius := radiusInKilometres(projection); math.Abs(radius-domainSemiMajor) > radiusTolerance {
+		return fmt.Errorf("snapshot: the payload's projection is scaled by a %v km earth, not the %v km one this domain is measured on",
+			radius, domainSemiMajor)
+	}
+	if grid.XSize.Float() <= 0 || grid.YSize.Float() >= 0 {
+		return fmt.Errorf("snapshot: cells of %v by %v km do not run east and south as this domain's do",
+			grid.XSize.Float(), grid.YSize.Float())
+	}
+	return nil
+}
+
 func checkGridForRead(grid *Grid) (int, error) {
-	if grid.Rows <= 0 {
-		return 0, fmt.Errorf("snapshot: the payload declares %d rows", grid.Rows)
-	}
-	if grid.Columns <= 0 {
-		return 0, fmt.Errorf("snapshot: the payload declares %d columns", grid.Columns)
-	}
-	cells := grid.Rows * grid.Columns
-	if cells <= 0 || cells > MaxCellsPerStep {
-		return 0, fmt.Errorf("snapshot: %d cells in one step is past the %d a reader will lay out",
-			cells, MaxCellsPerStep)
+	cells, err := cellCount(grid)
+	if err != nil {
+		return 0, err
 	}
 	for _, field := range []struct {
 		name  string
@@ -352,6 +453,32 @@ func checkGridForRead(grid *Grid) (int, error) {
 	}
 	return cells, nil
 }
+
+// checkSources is the promise provenance has to keep before anything can be asked
+// of it: the payload names one forecast file, and one only. Two records claiming that
+// role are two claims about where the numbers came from, and a reader that has to
+// choose between them picks whichever its iteration lands on — a cache publishing
+// this payload would point its manifest at one file while the client installing it
+// checks it against the other (ADR 0005).
+func checkSources(provenance Provenance) error {
+	if len(provenance.Sources) == 0 {
+		return errors.New("snapshot: provenance names no source files")
+	}
+	found := 0
+	for _, one := range provenance.Sources {
+		if one.Role == RoleForecast {
+			found++
+		}
+	}
+	if found != 1 {
+		return fmt.Errorf("snapshot: provenance names %d files as the forecast it came from, and a snapshot is measured from one file", found)
+	}
+	return nil
+}
+
+// maxNoDataCodes is how many codes a step may reserve for "no measurement here": the
+// missing value and out of image.
+const maxNoDataCodes = 2
 
 func checkStepsForRead(steps []Step, reference time.Time) error {
 	if reference.Nanosecond() != 0 {
@@ -374,9 +501,16 @@ func checkStepsForRead(steps []Step, reference time.Time) error {
 		if math.IsNaN(step.Offset.Float()) || math.IsInf(step.Offset.Float(), 0) {
 			return fmt.Errorf("snapshot: step %d states an offset of %v", index, step.Offset.Float())
 		}
-		if len(step.NoData) == 0 {
-			return fmt.Errorf("snapshot: step %d states no code for no data", index)
+		// Two codes mean two things: this cell has no measurement, and the radar was
+		// not looking there. A third would be a third meaning that nothing here can
+		// read, and a reader that sampled only the first two would report the third
+		// as rainfall, which is the worse of the two ways to be wrong (issue #9:
+		// preserve missing values).
+		if len(step.NoData) == 0 || len(step.NoData) > maxNoDataCodes {
+			return fmt.Errorf("snapshot: step %d states %d codes for no data; a step names the missing value and out of image, two at most",
+				index, len(step.NoData))
 		}
+
 		previous = step.To
 	}
 	if len(steps) > 0 && (reference.Before(steps[0].From) || !reference.Before(steps[len(steps)-1].To)) {
@@ -390,15 +524,32 @@ func checkStepsForRead(steps []Step, reference time.Time) error {
 // stream can promise a gigabyte from a kilobyte of input, and the declared
 // length has already been checked against the grid, so this is the bound.
 func inflate(body []byte, declared int) ([]byte, error) {
-	reader := flate.NewReader(bytes.NewReader(body))
+	source := bytes.NewReader(body)
+	reader := flate.NewReader(source)
 	defer reader.Close()
+	// One byte past the declared length, so a stream that yields more than the
+	// header promised fails the length check below instead of being quietly
+	// trimmed to fit it.
 	read, err := io.ReadAll(io.LimitReader(reader, int64(declared)+1))
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+	if err != nil {
+		// An unexpected end of stream is refused rather than forgiven: DEFLATE's
+		// final block marker and checksum are the part that says the stream was
+		// complete, and a body that stopped early is a truncated forecast even
+		// when the bytes that arrived happen to fill the declared length
+		// (docs/protocol.md: integrity checks).
 		return nil, fmt.Errorf("snapshot: the body cannot be inflated: %w", err)
 	}
 	if len(read) != declared {
 		return nil, fmt.Errorf("snapshot: the body inflated to %d bytes, not the %d it declared",
 			len(read), declared)
+	}
+	// And the stream has to reach the end of the body, because that is what the
+	// framing says: flate reads through an io.ByteReader, which bytes.Reader is, so
+	// it takes no byte the stream itself does not ask for, and whatever is left was
+	// appended after a finished forecast. A digest matching the samples is no verdict
+	// on the framing — such a file's name would simply be a different one.
+	if left := source.Len(); left > 0 {
+		return nil, fmt.Errorf("snapshot: %d bytes follow the body's DEFLATE stream, which this format does not read", left)
 	}
 	return read, nil
 }

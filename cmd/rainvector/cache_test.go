@@ -102,9 +102,17 @@ func TestRefreshAsksWhetherItIsStillCurrent(t *testing.T) {
 	if !strings.HasPrefix(out, "current snapshot reference=2026-12-13T06:00:00Z") {
 		t.Errorf("an unchanged forecast was not reported as current:\n%s", out)
 	}
-	if lines(first.String())["reference"] != lines(out)["reference"] ||
-		lines(first.String())["source"] != lines(out)["source"] {
-		t.Errorf("revalidating changed the age or publication the answer states:\n%s\n%s", first.String(), out)
+	// Both answers must state these two facts and state them the same: two
+	// answers that both omit a line compare equal, which would prove nothing
+	// about the age while looking like a check.
+	for _, key := range []string{"reference", "source"} {
+		stated := answerValue(first.String(), key)
+		if stated == "" {
+			t.Fatalf("the first answer states no %s, so nothing was compared:\n%s", key, first.String())
+		}
+		if stated != answerValue(out, key) {
+			t.Errorf("revalidating changed the %s the answer states:\n%s\n%s", key, first.String(), out)
+		}
 	}
 	if after := cache.snapshotState(dir); after != before {
 		t.Errorf("a refresh that found nothing new changed what is installed:\n%s", after)
@@ -169,9 +177,57 @@ func TestAFailingCacheNeverReplacesAUsableSnapshot(t *testing.T) {
 			},
 			wants: "",
 		},
+		{
+			// The three promises that decide later answers rather than this one:
+			// what time the age is measured from, how large the file is, and which
+			// provider file the samples came from. A manifest lying about any of
+			// them installs a forecast whose every later statement is wrong.
+			name: "the manifest misdates the forecast it names",
+			spoils: func(c *fakeCache) {
+				c.etag = `"new"`
+				c.manifest.Snapshot.UpdatedFrom = c.manifest.Snapshot.UpdatedFrom.Add(time.Hour)
+			},
+			wants: "",
+		},
+		{
+			name: "the manifest miscounts the payload",
+			spoils: func(c *fakeCache) {
+				c.etag = `"new"`
+				c.manifest.Snapshot.Bytes++
+			},
+			wants: "",
+		},
+		{
+			name: "the manifest names a file the payload did not come from",
+			spoils: func(c *fakeCache) {
+				c.etag = `"new"`
+				c.manifest.Source.Revision = "RAD_NL25_RAC_FM_199901010000.h5"
+			},
+			wants: "",
+		},
+		{
+			name: "the manifest's digest for the source file is not the payload's",
+			spoils: func(c *fakeCache) {
+				c.etag = `"new"`
+				c.manifest.Source.ETag = strings.Repeat("0", 64)
+			},
+			wants: "",
+		},
+		{
+			name: "the manifest states no time for the source file it names",
+			spoils: func(c *fakeCache) {
+				c.etag = `"new"`
+				c.manifest.Source.LastModified = time.Time{}
+			},
+			wants: "",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+			// The February forecast goes in first, so the December one the cache
+			// goes on to offer is genuinely newer weather and the refresh below has
+			// a reason to fetch: a client that already holds these bytes is right to
+			// call them current without asking the shelf what is wrong with it.
+			cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202602150000.h5", "RAD_NL25_RAC_RT_202602150000.h5")
 			defer cache.close()
 			dir := t.TempDir()
 			var first bytes.Buffer
@@ -185,10 +241,8 @@ func TestAFailingCacheNeverReplacesAUsableSnapshot(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			test.spoils(cache)
-			// The next publication the cache offers must look newer, so a failure
-			// cannot be the boring result of an unchanged forecast.
 			cache.advance()
+			test.spoils(cache)
 
 			var stdout bytes.Buffer
 			err = run([]string{"refresh", "--cache", cache.address(), "--dir", dir}, &stdout)
@@ -291,15 +345,12 @@ func TestRefreshDoesNotMoveTheInstalledForecastBackwards(t *testing.T) {
 	}
 	before := cache.snapshotState(dir)
 
-	// A closed generation, published before the installed one: a cache replaying
-	// history. The client must refuse it from the manifest alone, without
-	// spending a payload on it — the forecast is over before the installed one
-	// began, so it is not newer however the cache dates it.
-	cache.manifest.UpdatedAt = cache.manifest.Snapshot.ValidFrom.Add(-time.Hour)
-	cache.manifest.Snapshot.PublishedAt = cache.manifest.UpdatedAt
-	cache.manifest.Snapshot.ValidFrom = cache.manifest.Snapshot.ValidFrom.Add(-24 * time.Hour)
-	cache.manifest.Snapshot.ValidTo = cache.manifest.Snapshot.ValidTo.Add(-24 * time.Hour)
-	cache.etag = `"older"`
+	// An older forecast, published later: a cache replaying history, or a mirror
+	// that has not caught up. The client must refuse it from the manifest alone,
+	// without spending a payload on it — it was measured ten months before the
+	// installed one, and a newer publication time says nothing about that
+	// (issue #1 story 51).
+	cache.offer(februaryPayload(t))
 
 	var again bytes.Buffer
 	if err := run([]string{"refresh", "--cache", cache.address(), "--dir", dir}, &again); err != nil {
@@ -307,7 +358,10 @@ func TestRefreshDoesNotMoveTheInstalledForecastBackwards(t *testing.T) {
 	}
 	out := again.String()
 	if !strings.HasPrefix(out, "keeping snapshot") {
-		t.Errorf("a forecast ending before the installed one was not refused:\n%s", out)
+		t.Errorf("a forecast measured before the installed one was not refused:\n%s", out)
+	}
+	if !strings.Contains(out, "measured at") {
+		t.Errorf("the answer does not say why the forecast was refused:\n%s", out)
 	}
 	if cache.snapshotState(dir) != before {
 		t.Errorf("the backwards publication was installed:\n%s", out)
@@ -367,9 +421,40 @@ func (c *fakeCache) close()          { c.server.Close() }
 // mistaken for the refresh deciding nothing had changed.
 func (c *fakeCache) advance() {
 	c.mu.Lock()
+	current := c.manifest.Source.Revision
+	c.mu.Unlock()
+	c.offer(otherPair(c.t, current))
+}
+
+// offer publishes another forecast: the payload and every fact the manifest states
+// about it come from these bytes, one minute later than the last publication.
+func (c *fakeCache) offer(payload []byte) {
+	c.mu.Lock()
+	published := c.manifest.Snapshot.PublishedAt
+	c.mu.Unlock()
+	c.offerAt(payload, published.Add(time.Minute))
+}
+
+// restated offers the very same bytes under a manifest the test has bent, which is what
+// a cache that misremembers its own forecast looks like from here: the payload is
+// honest, the document describing it is not.
+func (c *fakeCache) restated(payload []byte, bends func(*protocol.Manifest)) {
+	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.manifest.UpdatedAt = c.manifest.Snapshot.PublishedAt.Add(time.Minute)
-	c.manifest.Snapshot.PublishedAt = c.manifest.UpdatedAt
+	c.payload = payload
+	c.manifest = manifestFor(c.t, payload, time.Time{})
+	bends(c.manifest)
+	c.etag = fmt.Sprintf("%q", c.etag+"-restated")
+}
+
+// offerAt publishes a forecast dated whenever the test needs the publication to
+// have happened — including in the same second as the one it replaces, which is
+// what a clock that only ticks in whole seconds does to two real publications.
+func (c *fakeCache) offerAt(payload []byte, publishedAt time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.payload = payload
+	c.manifest = manifestFor(c.t, payload, publishedAt)
 	c.etag = fmt.Sprintf("%q", c.etag+"-next")
 }
 
@@ -381,16 +466,17 @@ func (c *fakeCache) snapshotState(dir string) string {
 	if err != nil {
 		return "no " + cacheStateName
 	}
-	state := cacheState{}
-	if err := json.Unmarshal(raw, &state); err != nil {
+	book := cacheBook{}
+	if err := json.Unmarshal(raw, &book); err != nil {
 		return "unreadable " + cacheStateName
 	}
+	state := book.answer()
 	digest, err := fileDigest(filepath.Join(dir, state.File))
 	if err != nil {
 		return fmt.Sprintf("%s records %s, which cannot be read: %v", cacheStateName, state.File, err)
 	}
-	return fmt.Sprintf("file=%s digest=%s etag=%s published=%s reference=%s revision=%s",
-		state.File, digest, state.ETag, formatTime(state.PublishedAt), formatTime(state.Reference), state.Revision)
+	return fmt.Sprintf("base=%s file=%s digest=%s etag=%s published=%s reference=%s revision=%s",
+		state.Base, state.File, digest, state.ETag, formatTime(state.PublishedAt), formatTime(state.Reference), state.Revision)
 }
 
 func (c *fakeCache) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -479,27 +565,49 @@ func (c *fakeCache) objectRequest(w http.ResponseWriter, r *http.Request) {
 func serveForecastPair(t *testing.T, forecastName, accumulationName string) *fakeCache {
 	t.Helper()
 	payload := payloadOfPair(t, forecastName, accumulationName)
-	opened, err := snapshot.Open(payload)
-	if err != nil {
-		t.Fatalf("the payload this test publishes does not open: %v", err)
-	}
-	digest := digestBytes(payload)
-	from, to := opened.Validity()
-	body := opened.Metadata().Body
 	cache := &fakeCache{
 		t:               t,
 		payload:         payload,
 		etag:            `"generation-1"`,
 		protocolVersion: protocol.Version,
 	}
-	cache.manifest = &protocol.Manifest{
+	// Published when the weather was measured, which is the day the fixture
+	// belongs to; the wall clock would state a manifest that expired years before
+	// it was written.
+	cache.manifest = manifestFor(t, payload, time.Time{})
+	cache.server = httptest.NewServer(cache)
+	t.Cleanup(cache.server.Close)
+	return cache
+}
+
+// manifestFor is what a publisher would say about these bytes: every promise the
+// manifest makes is read from the payload, the way internal/server/storage does
+// it, so a fake cannot accidentally disagree with the file it serves and have the
+// client's refusal blamed on the wrong thing.
+func manifestFor(t *testing.T, payload []byte, publishedAt time.Time) *protocol.Manifest {
+	t.Helper()
+	opened, err := snapshot.Open(payload)
+	if err != nil {
+		t.Fatalf("the payload this test publishes does not open: %v", err)
+	}
+	digest := digestBytes(payload)
+	from, to := opened.Validity()
+	if publishedAt.IsZero() {
+		publishedAt = from
+	}
+	body := opened.Metadata().Body
+	source := forecastRecord(opened)
+	return &protocol.Manifest{
 		ProtocolVersion: protocol.Version,
 		Snapshot: protocol.Publication{
 			BodyBytes: int64(body.Bytes), BodySHA256: body.SHA256, Bytes: int64(len(payload)),
-			Expires:     to.Add(15 * time.Minute),
+			// Fifteen minutes past publication, the way a store dates it: a
+			// manifest expires after the moment it was written, not after the
+			// weather it describes ran out.
+			Expires:     publishedAt.Add(15 * time.Minute),
 			Format:      protocol.Version,
 			Href:        objectPath(t, digest),
-			PublishedAt: to.Add(-2 * time.Hour),
+			PublishedAt: publishedAt,
 			Region:      "nl",
 			SHA256:      digest,
 			Steps:       len(opened.Metadata().Steps),
@@ -508,14 +616,47 @@ func serveForecastPair(t *testing.T, forecastName, accumulationName string) *fak
 			ValidTo:     to,
 		},
 		Source: protocol.Source{
-			LastModified: opened.ReferenceTime(),
-			Revision:     forecastName,
+			LastModified: source.LastModified,
+			Revision:     source.File,
+			ETag:         source.SHA256,
 		},
-		UpdatedAt: to.Add(-2 * time.Hour),
+		UpdatedAt: publishedAt,
 	}
-	cache.server = httptest.NewServer(cache)
-	t.Cleanup(cache.server.Close)
-	return cache
+}
+
+// decemberPayload and februaryPayload are the two attributed pairs, encoded once
+// per test run: offering a new publication has to mean offering different weather,
+// because the same digest is not newer in any sense the client is obliged to act
+// on (issue #1 story 52), and encoding a whole KNMI domain twice per case would be
+// the slowest part of the suite for no reason.
+var (
+	decemberPayloadOnce, februaryPayloadOnce   sync.Once
+	decemberPayloadBytes, februaryPayloadBytes []byte
+)
+
+func decemberPayload(t *testing.T) []byte {
+	t.Helper()
+	decemberPayloadOnce.Do(func() {
+		decemberPayloadBytes = payloadOfPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+	})
+	return decemberPayloadBytes
+}
+
+func februaryPayload(t *testing.T) []byte {
+	t.Helper()
+	februaryPayloadOnce.Do(func() {
+		februaryPayloadBytes = payloadOfPair(t, "RAD_NL25_RAC_FM_202602150000.h5", "RAD_NL25_RAC_RT_202602150000.h5")
+	})
+	return februaryPayloadBytes
+}
+
+// otherPair is the payload of the attributed pair a test did not just install.
+func otherPair(t *testing.T, forecastName string) []byte {
+	t.Helper()
+	if strings.Contains(forecastName, "202612130600") {
+		return februaryPayload(t)
+	}
+	return decemberPayload(t)
 }
 
 func objectPath(t *testing.T, digest string) string {
@@ -524,6 +665,16 @@ func objectPath(t *testing.T, digest string) string {
 		t.Fatalf("the payload digest %q is not an address: %v", digest, err)
 	}
 	return path
+}
+
+// payloadDigest is the digest of a file a test wants to compare with another file.
+func payloadDigest(t *testing.T, path string) string {
+	t.Helper()
+	digest, err := fileDigest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return digest
 }
 
 func digestBytes(payload []byte) string {
@@ -541,24 +692,59 @@ func writeTestJSON(w http.ResponseWriter, document any) {
 	_, _ = w.Write(raw)
 }
 
-// installedPayload names the one snapshot-shaped file a directory holds, which
-// is what a test hands to trip and compare.
-func installedPayload(t *testing.T, dir string) string {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var found []string
-	for _, entry := range entries {
-		if payloadFileNameMatches(entry.Name()) {
-			found = append(found, filepath.Join(dir, entry.Name()))
+// installedRecord is what a cache directory says stands installed: the record of
+// the cache it is pointed at, or the freshest one here when nothing was ever
+// installed from that address (cacheBook.answer).
+// forecastRecord is the forecast file the payload credits its samples to.
+func forecastRecord(opened *snapshot.Snapshot) snapshot.Source {
+	for _, one := range opened.Metadata().Provenance.Sources {
+		if one.Role == "forecast" {
+			return one
 		}
 	}
-	if len(found) != 1 {
-		t.Fatalf("%s holds %d installed snapshots, want one: %v", dir, len(found), found)
+	return snapshot.Source{}
+}
+
+func installedRecord(t *testing.T, dir string) cacheState {
+	t.Helper()
+	book, note := readCacheBook(dir)
+	if note != "" {
+		t.Fatalf("%s: %s", cacheStateName, note)
 	}
-	return found[0]
+	state := book.answer()
+	if state.File == "" {
+		t.Fatalf("%s records no installed snapshot in %s", cacheStateName, dir)
+	}
+	return state
+}
+
+// installedPayload names the snapshot a directory stands installed, which is what
+// a test hands to trip and compare.
+func installedPayload(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, installedRecord(t, dir).File)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the installed snapshot cannot be read: %v", err)
+	}
+	return path
+}
+
+// answerValue is what an answer states for one fact — the text after key= up to
+// the next space — or the empty string when the answer says nothing about it.
+// Pulling the value out, rather than comparing whole lines, is what lets the age
+// grow between two runs while the reference time and the source file must not
+// move; and a missing line reads as missing, not as an agreement.
+func answerValue(answer, key string) string {
+	for _, line := range strings.Split(strings.TrimSpace(answer), "\n") {
+		if start := strings.Index(line, key+"="); start >= 0 {
+			value := line[start+len(key)+1:]
+			if end := strings.IndexAny(value, " "); end >= 0 {
+				value = value[:end]
+			}
+			return value
+		}
+	}
+	return ""
 }
 
 func lines(answer string) map[string]string {
@@ -569,4 +755,122 @@ func lines(answer string) map[string]string {
 		}
 	}
 	return seen
+}
+
+// TestACorrectionPublishedInTheSameSecondIsInstalled: a provider that repairs a
+// file and publishes the correction can land in the same second as the mistake it
+// replaces. Publication time is a fact about the cache's clock, so the bytes decide:
+// different content with the same reference time is newer weather, and a client that
+// called it "current" would leave a broken forecast installed
+// (issue #1 story 52; cmd/rainvector: the digest is asked first).
+func TestACorrectionPublishedInTheSameSecondIsInstalled(t *testing.T) {
+	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+	defer cache.close()
+	dir := t.TempDir()
+	var first bytes.Buffer
+	if err := run([]string{"refresh", "--cache", cache.address(), "--dir", dir}, &first); err != nil {
+		t.Fatalf("the refresh that installs the first snapshot: %v\n%s", err, first.String())
+	}
+	// The digest, not the path: a refresh that installs a correction retires the
+	// file it replaced, which is the point of the last assertion below.
+	kept := payloadDigest(t, installedPayload(t, dir))
+	keptPath := filepath.Base(installedPayload(t, dir))
+	reference := installedRecord(t, dir).Reference.UTC().Format(time.RFC3339)
+
+	cache.offerAt(correctedPayload(t), cache.manifest.Snapshot.PublishedAt)
+
+	var again bytes.Buffer
+	if err := run([]string{"refresh", "--cache", cache.address(), "--dir", dir}, &again); err != nil {
+		t.Fatalf("a correction published in the same second ended the run: %v\n%s", err, again.String())
+	}
+	out := again.String()
+	if !strings.HasPrefix(out, "refreshed snapshot") {
+		t.Errorf("a correction with the same reference time was not installed:\n%s", out)
+	}
+	if got := installedRecord(t, dir).Reference.UTC().Format(time.RFC3339); got != reference {
+		t.Errorf("the correction changed the reference time from %s to %s", reference, got)
+	}
+	if now := installedPayload(t, dir); payloadDigest(t, now) == kept || filepath.Base(now) == keptPath {
+		t.Errorf("the answer claimed a refresh and the file is the bytes it replaced:\n%s", out)
+	}
+}
+
+// TestEachCacheKeepsItsOwnRecordOfWhatItInstalled is story 40's other half: the
+// directory holds a snapshot an operator chose, and a second cache is another
+// operator's opinion about it. Neither the first cache's validator may be spent on
+// the second (who would answer 404 for a file it never published), nor may the
+// detour cost the first cache the answer it could have given with a 304.
+func TestEachCacheKeepsItsOwnRecordOfWhatItInstalled(t *testing.T) {
+	own := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+	defer own.close()
+	neighbour := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+	defer neighbour.close()
+	dir := t.TempDir()
+
+	var first bytes.Buffer
+	if err := run([]string{"refresh", "--cache", own.address(), "--dir", dir}, &first); err != nil {
+		t.Fatalf("the refresh that installs the snapshot: %v\n%s", err, first.String())
+	}
+	kept := installedPayload(t, dir)
+
+	var detour bytes.Buffer
+	if err := run([]string{"refresh", "--cache", neighbour.address(), "--dir", dir}, &detour); err != nil {
+		t.Fatalf("a look at a second cache ended the run: %v\n%s", err, detour.String())
+	}
+	for _, line := range neighbour.requests.all() {
+		if line.etag != "" {
+			t.Errorf("the second cache was offered a validator for a forecast it never published: %s", line.etag)
+		}
+	}
+	if payloadDigest(t, installedPayload(t, dir)) != payloadDigest(t, kept) {
+		t.Errorf("looking at a second cache replaced the installed payload")
+	}
+
+	own.requests.reset()
+	var back bytes.Buffer
+	if err := run([]string{"refresh", "--cache", own.address(), "--dir", dir}, &back); err != nil {
+		t.Fatalf("returning to the first cache ended the run: %v\n%s", err, back.String())
+	}
+	made := own.requests.all()
+	if len(made) == 0 {
+		t.Fatal("the first cache was asked nothing at all")
+	}
+	if made[0].etag == "" {
+		t.Errorf("the detour spent the validator the first cache had issued; the answer came back with:\n%s", back.String())
+	}
+}
+
+// remeasuredPayload is the December forecast with one step's samples replaced: the
+// same reference time, region and grid, different bytes, so a different digest. It
+// stands for the generation a provider publishes when it notices a file it has to
+// replace, and two calls with different steps are two corrections of one forecast.
+func remeasuredPayload(t *testing.T, step int, code uint16) []byte {
+	t.Helper()
+	normalized := normalizedOfPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+	if step < 0 || step >= len(normalized.Steps) {
+		t.Fatalf("the December pair has %d steps, not %d", len(normalized.Steps), step+1)
+	}
+	codes := make([]uint16, normalized.Grid.Rows*normalized.Grid.Columns)
+	for index := range codes {
+		codes[index] = code
+	}
+	normalized.Steps[step].Values = func() ([]uint16, error) { return codes, nil }
+	payload, err := snapshot.Encode(normalized)
+	if err != nil {
+		t.Fatalf("the re-measured payload does not encode: %v", err)
+	}
+	return payload
+}
+
+// correctedPayload and its sibling are two different corrections of the same
+// December forecast: the last step here, and a middle step there, of the 25 the pair
+// carries.
+func correctedPayload(t *testing.T) []byte {
+	t.Helper()
+	return remeasuredPayload(t, 24, 7)
+}
+
+func otherCorrectedPayload(t *testing.T) []byte {
+	t.Helper()
+	return remeasuredPayload(t, 12, 9)
 }

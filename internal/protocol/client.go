@@ -120,6 +120,14 @@ func (c *Client) Forecast(ctx context.Context, provider, region, etag string) (*
 	if err := manifest.Check(provider, region); err != nil {
 		return nil, "", err
 	}
+	// The object the manifest names is resolved now, not at the moment somebody asks
+	// for its bytes. A reference to another host, or above this cache's own directory,
+	// is refused whoever it arrives in — including in a manifest whose payload this
+	// machine already holds, where no download would otherwise happen to notice
+	// (ADR 0004: references stay on the configured cache).
+	if _, err := Resolve(c.Base, manifest.Snapshot.Href); err != nil {
+		return nil, "", err
+	}
 	return manifest, fresh, nil
 }
 
@@ -202,6 +210,15 @@ func (c *Client) getDocument(ctx context.Context, address *url.URL, etag string,
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotModified {
+		if etag == "" {
+			// Nothing was asked about, so there is nothing this answer could
+			// mean. Treated as "still current", a first refresh — or one
+			// recovering from a file that went unreadable — would report a
+			// snapshot this machine does not have, which is the one answer a
+			// cache must not be able to force.
+			return "", fmt.Errorf("protocol: %s answered that nothing had changed although nothing was offered to check: %w",
+				address, ErrIncompatible)
+		}
 		return etag, ErrNotModified
 	}
 	if err := status(response, address); err != nil {

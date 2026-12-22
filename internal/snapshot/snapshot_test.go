@@ -33,6 +33,9 @@ import (
 const (
 	wetForecast     = "RAD_NL25_RAC_FM_202612130600.h5"
 	wetAccumulation = "RAD_NL25_RAC_RT_202612130600.h5"
+
+	winterForecast     = "RAD_NL25_RAC_FM_202602150000.h5"
+	winterAccumulation = "RAD_NL25_RAC_RT_202602150000.h5"
 )
 
 func TestSnapshotSaysWhatTheProviderPairSays(t *testing.T) {
@@ -58,8 +61,12 @@ func TestSnapshotSaysWhatTheProviderPairSays(t *testing.T) {
 		t.Errorf("validity = %s..%s, want %s..%s", from.UTC(), to.UTC(),
 			product.ReferenceTime.UTC(), raw.Steps[len(raw.Steps)-1].To.UTC())
 	}
-	if from, to := snap.Measured(); !from.Equal(raw.Steps[0].From) || !to.Equal(raw.Steps[0].To) {
-		t.Errorf("measured span = %s..%s, want %s..%s", from.UTC(), to.UTC(),
+	// The first step's own span is what a nowcast's "measured" window is, and it
+	// is read from the payload's header rather than from an accessor: the answer
+	// reports it beside the predicted span, so the boundary that survives the
+	// round trip is the one that matters (GLOSSARY "Coverage").
+	if first := snap.Metadata().Steps[0]; !first.From.Equal(raw.Steps[0].From) || !first.To.Equal(raw.Steps[0].To) {
+		t.Errorf("first step = %s..%s, want %s..%s", first.From.UTC(), first.To.UTC(),
 			raw.Steps[0].From.UTC(), raw.Steps[0].To.UTC())
 	}
 
@@ -219,6 +226,17 @@ func TestOpenRefusesWhatItCannotBound(t *testing.T) {
 			mutate: func(header *Metadata) { header.Grid.CRS = "+proj=tmerc +lat_0=52 +lon_0=5 +units=km" },
 			wants:  "stere",
 		},
+		{
+			// Two dimensions that each fit an int, whose product does not. A
+			// reader that multiplied first would see a small cell count here and
+			// size its allocation, its body length and its row stride from
+			// arithmetic that wrapped on the way (docs/protocol.md: limits).
+			name: "dimensions whose product does not fit an int",
+			mutate: func(header *Metadata) {
+				header.Grid.Rows, header.Grid.Columns = 1<<40, 1<<24
+			},
+			wants: "cells",
+		},
 	} {
 		mutated := mutate(t, payload, test.mutate)
 		if _, err := Open(mutated); err == nil {
@@ -226,6 +244,42 @@ func TestOpenRefusesWhatItCannotBound(t *testing.T) {
 		} else if !strings.Contains(err.Error(), test.wants) {
 			t.Errorf("%s: the failure names the wrong problem: %v", test.name, err)
 		}
+	}
+}
+
+// TestOpenRefusesAHeaderThatSaysMoreThanTheFormat: a key this version never
+// defined means the payload was written by something reading a different
+// contract, and the format string alone cannot catch that — a key can be added
+// inside one version. Sampling numbers whose meaning a reader has not read is a
+// guess presented as weather.
+func TestOpenRefusesAHeaderThatSaysMoreThanTheFormat(t *testing.T) {
+	payload := mustPairPayload(t, wetForecast, wetAccumulation)
+	header, body := splitPayload(t, payload)
+
+	padded := append([]byte(nil), header[:len(header)-1]...)
+	padded = append(padded, []byte(`,"experiment":"a key no version of this format defined"}`)...)
+	if _, err := Open(joinPayload(padded, body)); err == nil {
+		t.Error("a payload naming a field this format never defined was opened without a complaint")
+	} else if !strings.Contains(err.Error(), "metadata") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+}
+
+// TestOpenRefusesABodyThatStoppedShort is the truncated-download case, which is
+// the one a reader must not shrug at: DEFLATE can yield the declared length of
+// samples and still have been cut off before its final block, and a forecast
+// whose tail went missing looks exactly like a quiet horizon otherwise
+// (docs/protocol.md: integrity checks).
+func TestOpenRefusesABodyThatStoppedShort(t *testing.T) {
+	payload := mustPairPayload(t, wetForecast, wetAccumulation)
+	header, body := splitPayload(t, payload)
+	if len(body) < 64 {
+		t.Skipf("this payload's body is %d bytes, too small to truncate meaningfully", len(body))
+	}
+	if _, err := Open(joinPayload(header, body[:len(body)*3/4])); err == nil {
+		t.Error("a body that stopped before the end of its stream was accepted")
+	} else if !strings.Contains(err.Error(), "inflat") {
+		t.Errorf("the failure names the wrong problem: %v", err)
 	}
 }
 
@@ -636,4 +690,427 @@ func mustHeader(t *testing.T, payload []byte) Metadata {
 		t.Fatal(err)
 	}
 	return header
+}
+
+// TestOpenRefusesAGridThatIsNotThisDomain is the reason a payload's projection is not
+// merely parsed: every one of these stays self-consistent with the offsets and cell
+// sizes beside it, and describes a piece of the world that is not the Netherlands.
+// The samples decode, the rates are plausible, and the rain is somewhere else.
+func TestOpenRefusesAGridThatIsNotThisDomain(t *testing.T) {
+	payload := mustPairPayload(t, wetForecast, wetAccumulation)
+	for _, test := range []struct {
+		name  string
+		field string
+		value any
+		wants string
+	}{
+		{name: "a meridian turned away from Greenwich", field: "crs",
+			value: "+proj=stere +lat_0=90 +lon_0=10 +lat_ts=60 +a=6378137 +b=6356752 +x_0=0 +y_0=0 +units=km",
+			wants: "meridian"},
+		{name: "another standard parallel", field: "crs",
+			value: "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=50 +a=6378137 +b=6356752 +x_0=0 +y_0=0 +units=km",
+			wants: "true scale"},
+		{name: "an ellipsoid that is not WGS84", field: "crs",
+			value: "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6377397.155 +b=6356078.96281816 +x_0=0 +y_0=0 +units=km",
+			wants: "eccentricity"},
+		{name: "rows that run north instead of south", field: "ySize",
+			value: "1.00000000000000000e+00", wants: "south"},
+		{name: "cells measured in metres", field: "dimensionUnits", value: "M,M", wants: "dimensionUnits"},
+		{name: "a projection that emits metres beside a kilometre grid", field: "crs",
+			value: "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378137 +b=6356752 +x_0=0 +y_0=0 +units=m",
+			wants: "emits m"},
+		{name: "an Earth at half the scale, which no angle or shape can tell", field: "crs",
+			value: "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=3189.0685 +b=3178.376 +x_0=0 +y_0=0 +units=km",
+			wants: "scaled"},
+		{name: "a grid shifted off the projection's origin", field: "crs",
+			value: "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378137 +b=6356752 +x_0=100 +y_0=0 +units=km",
+			wants: "shifted"},
+		{name: "a grid placed by its cell centres", field: "pixelRegistration", value: "CC", wants: "pixelRegistration"},
+	} {
+		revised := withGridField(t, payload, test.field, test.value)
+		if _, err := Open(revised); err == nil {
+			t.Errorf("%s: a payload describing another piece of the world was opened without a complaint", test.name)
+			continue
+		} else if !strings.Contains(err.Error(), test.wants) {
+			t.Errorf("%s: the failure names the wrong problem: %v", test.name, err)
+		}
+	}
+}
+
+// TestOpenRefusesBytesAfterTheBodysStream is the second half of the framing: the
+// metadata ends at its object and the body ends at its stream, so no bytes exist whose
+// meaning the format does not state. A DEFLATE reader stops at its final block on its
+// own, which is what lets a reader notice what was appended after it.
+func TestOpenRefusesBytesAfterTheBodysStream(t *testing.T) {
+	payload := mustPairPayload(t, wetForecast, wetAccumulation)
+	header, body := splitPayload(t, payload)
+
+	tailed := joinPayload(header, append(append([]byte(nil), body...), 0x00))
+	if _, err := Open(tailed); err == nil {
+		t.Error("bytes appended after the body's DEFLATE stream were read as though they belonged to it")
+	} else if !strings.Contains(err.Error(), "follow the body") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+}
+
+// TestOpenRefusesAMetadataRegionWithTwoValues: the framed region holds one JSON
+// object, and a second value inside it is not something a reader can decide the
+// meaning of.
+func TestOpenRefusesAMetadataRegionWithTwoValues(t *testing.T) {
+	payload := mustPairPayload(t, wetForecast, wetAccumulation)
+	header, body := splitPayload(t, payload)
+
+	doubled := append(append([]byte(nil), header...), []byte(`{"format":"rainvector-snapshot-v1"}`)...)
+	if _, err := Open(joinPayload(doubled, body)); err == nil {
+		t.Error("a metadata region holding two values was opened without a complaint")
+	} else if !strings.Contains(err.Error(), "followed by") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+
+	// A stray closing delimiter is the other way the region can fail to end where
+	// the object does, and `Decoder.More` alone does not see it.
+	stray := append(append([]byte(nil), header...), '}')
+	if _, err := Open(joinPayload(stray, body)); err == nil {
+		t.Error("a metadata region with a stray closing brace was opened without a complaint")
+	} else if !strings.Contains(err.Error(), "followed by") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+}
+
+// withGridField states one payload's grid field differently, leaving the samples and
+// their digest alone: the way a payload from a program that misunderstood the domain
+// looks to a reader.
+func withGridField(t *testing.T, payload []byte, field string, value any) []byte {
+	t.Helper()
+	header, body := splitPayload(t, payload)
+	var metadata map[string]any
+	if err := json.Unmarshal(header, &metadata); err != nil {
+		t.Fatalf("the committed payload's metadata does not read: %v", err)
+	}
+	grid, ok := metadata["grid"].(map[string]any)
+	if !ok {
+		t.Fatal("the committed payload's metadata has no grid to change")
+	}
+	grid[field] = value
+	revised, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return joinPayload(revised, body)
+}
+
+// TestThePinnedDomainIsTheOneTheProviderPublishes keeps the numbers a client and a
+// publisher both refuse anything else by honest. They are not folklore about the KNMI
+// product: they are measured from the provider's published pairs, and if the product
+// moves, this test fails before a client ever rejects a real forecast.
+func TestThePinnedDomainIsTheOneTheProviderPublishes(t *testing.T) {
+	for _, pair := range [][2]string{{wetForecast, wetAccumulation}, {winterForecast, winterAccumulation}} {
+		opened, err := Open(mustPairPayload(t, pair[0], pair[1]))
+		if err != nil {
+			t.Fatalf("%s: %v", pair[0], err)
+		}
+		if err := KNMIRadarDomain.Check(opened); err != nil {
+			t.Errorf("%s: the domain this repository pins refuses a forecast the provider actually publishes, so every client would too: %v",
+				pair[0], err)
+		}
+	}
+}
+
+// TestCheckRefusesACroppedForecastOfTheRightRegion is the promise a label cannot keep:
+// the forecast below names the Netherlands, sits on its projection and its reference
+// time, and covers twenty cells of it for ten minutes.
+func TestCheckRefusesACroppedForecastOfTheRightRegion(t *testing.T) {
+	forecast := tinyForecast()
+	forecast.Grid.Rows, forecast.Grid.Columns = 4, 5
+	cells := forecast.Grid.Rows * forecast.Grid.Columns
+	forecast.Covers = func(row, column int) bool { return true }
+	for index := range forecast.Steps {
+		step := index
+		forecast.Steps[index].Values = func() ([]uint16, error) {
+			codes := make([]uint16, cells)
+			for cell := range codes {
+				codes[cell] = uint16((step + cell) % 40)
+			}
+			return codes, nil
+		}
+	}
+	payload, err := Encode(forecast)
+	if err != nil {
+		t.Fatalf("the cropped forecast does not even encode: %v", err)
+	}
+	opened, err := Open(payload)
+	if err != nil {
+		t.Fatalf("the cropped forecast is not a readable payload: %v", err)
+	}
+	if err := KNMIRadarDomain.Check(opened); err == nil {
+		t.Error("a forecast covering a corner of the domain was accepted as the whole of it")
+	} else if !strings.Contains(err.Error(), "4 by 5") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+}
+
+// TestCheckRefusesAForecastWhoseTimeIsOneLongStep: a horizon is two endpoints, and
+// twenty-five intervals of five minutes and one interval of two hours agree about both
+// of them. What a trip integrates is the sequence, and what a nowcast starts from is the
+// measurement in the first of them (DESIGN.md 4.1, DESIGN.md 6.3).
+func TestCheckRefusesAForecastWhoseTimeIsOneLongStep(t *testing.T) {
+	reference := time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)
+	merged := []Step{{From: reference.Add(-5 * time.Minute), To: reference.Add(115 * time.Minute)}}
+	if err := KNMIRadarDomain.checkTimes(merged, reference); err == nil {
+		t.Error("one step of two hours was accepted as twenty-five intervals of five minutes")
+	} else if !strings.Contains(err.Error(), "step 1 covers 2h0m0s") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+
+	predictedOnly := []Step{{From: reference, To: reference.Add(5 * time.Minute)}}
+	if err := KNMIRadarDomain.checkTimes(predictedOnly, reference); err == nil {
+		t.Error("a forecast that never states what it measured was accepted")
+	} else if !strings.Contains(err.Error(), "first interval ends") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+
+	var measured []Step
+	for index := range 25 {
+		measured = append(measured, Step{
+			From: reference.Add(time.Duration(index-1) * 5 * time.Minute),
+			To:   reference.Add(time.Duration(index) * 5 * time.Minute),
+		})
+	}
+	if err := KNMIRadarDomain.checkTimes(measured, reference); err != nil {
+		t.Errorf("the sequence the provider publishes was refused: %v", err)
+	}
+}
+
+// TestCheckRefusesAnotherProductsGrid is the identity half of the promise, and the one
+// a store cannot catch by itself: the manifest is filed under the region the payload
+// names, so a payload with this grid and somebody else's dataset version is published,
+// advertised and then refused by every client that reads it. The publisher has to refuse
+// it before the pointer moves.
+func TestCheckRefusesAnotherProductsGrid(t *testing.T) {
+	forecast := tinyForecast()
+	forecast.Region.DatasetVersion = "9.9"
+	payload, err := Encode(forecast)
+	if err != nil {
+		t.Fatalf("the other product's forecast does not encode: %v", err)
+	}
+	opened, err := Open(payload)
+	if err != nil {
+		t.Fatalf("the other product's forecast is not a readable payload: %v", err)
+	}
+	if err := KNMIRadarDomain.Check(opened); err == nil {
+		t.Error("a payload from another revision of the product was accepted as this one")
+	} else if !strings.Contains(err.Error(), "9.9") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+}
+
+// TestCheckRefusesAForecastThatRunsTooFar: a forecast with a twenty-sixth step is not a
+// longer look at the same sky. The intervals beyond two hours were not measured by the
+// product this domain describes, and a payload that states them under this region's
+// name is describing something else.
+func TestCheckRefusesAForecastThatRunsTooFar(t *testing.T) {
+	reference := time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)
+	var longer []Step
+	for index := range 26 {
+		longer = append(longer, Step{
+			From: reference.Add(time.Duration(index-1) * 5 * time.Minute),
+			To:   reference.Add(time.Duration(index) * 5 * time.Minute),
+		})
+	}
+	if err := KNMIRadarDomain.checkTimes(longer, reference); err == nil {
+		t.Error("an extra interval was accepted as the product's two hours")
+	} else if !strings.Contains(err.Error(), "26 steps") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+}
+
+// TestSourcesNameOneForecast: provenance that names two files as the forecast leaves
+// every reader to choose which claim to check the snapshot against, and the reader that
+// publishes a manifest and the reader that installs one would not be forced to choose
+// the same one.
+func TestSourcesNameOneForecast(t *testing.T) {
+	two := Provenance{Sources: []Source{
+		{Role: RoleForecast, File: "RAD_NL25_RAC_FM_202612130600.h5"},
+		{Role: RoleForecast, File: "RAD_NL25_RAC_FM_202612130555.h5"},
+	}}
+	if err := checkSources(two); err == nil {
+		t.Error("provenance naming two forecast files was accepted")
+	} else if !strings.Contains(err.Error(), "2 files") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+	if err := checkSources(Provenance{}); err == nil {
+		t.Error("provenance naming no files at all was accepted")
+	}
+	if err := checkSources(Provenance{Sources: []Source{
+		{Role: RoleForecast, File: "RAD_NL25_RAC_FM_202612130600.h5"},
+		{Role: RoleDomainMask, File: "RAD_NL25_RAC_RT_202612130600.h5"},
+	}}); err != nil {
+		t.Errorf("the pair this format is made from was refused: %v", err)
+	}
+
+	forecast := tinyForecast()
+	duplicate := forecast.Provenance.Sources[0]
+	duplicate.File = "RAD_NL25_RAC_FM_202612130555.h5"
+	forecast.Provenance.Sources = append(forecast.Provenance.Sources, duplicate)
+	if _, err := Encode(forecast); err == nil {
+		t.Error("a snapshot could be written with two forecast files in its provenance")
+	}
+}
+
+// TestOpenRefusesProvenanceThatCannotBeChecked is the promise that makes the rest of
+// provenance worth reading: the files a snapshot came from have to be identified by
+// their content and their publication moment, or nobody can ask afterwards whether
+// those files are still the ones the provider lists. The edits below keep the payload's
+// length and framing exactly as they were and change only what the metadata says, so
+// what is being tested is a reader meeting a payload, not this test's own writer.
+func TestOpenRefusesProvenanceThatCannotBeChecked(t *testing.T) {
+	payload, err := Encode(tinyForecast())
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("a", 64)
+	if !bytes.Contains(payload, []byte(digest)) {
+		t.Fatal("the fixture payload does not state a source digest to overwrite")
+	}
+	blind := bytes.Replace(payload, []byte(digest), []byte(strings.Repeat(" ", 64)), 1)
+	if len(blind) != len(payload) {
+		t.Fatal("the edited payload changed length, so it is no longer the same payload read twice")
+	}
+	if _, err := Open(blind); err == nil {
+		t.Error("a payload that names its source file but cannot say which version of it was read was accepted")
+	} else if !strings.Contains(err.Error(), "SHA-256") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+
+	stamped := `2026-12-13T06:01:00Z`
+	if !bytes.Contains(payload, []byte(stamped)) {
+		t.Fatal("the fixture payload does not state a publication moment to overwrite")
+	}
+	undated := bytes.Replace(payload, []byte(stamped), []byte("0001-01-01T00:00:00Z"), 1)
+	if _, err := Open(undated); err == nil {
+		t.Error("a payload whose source files are dated at the year one was accepted")
+	} else if !strings.Contains(err.Error(), "publication time") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+}
+
+// TestCheckNamesTheFilesItsProvenanceClaims: the roles say which file did what, the
+// dataset names say which product they came from, and the two timestamps say the record
+// was copied from a listing entry rather than composed. A payload can carry a record
+// whose role says one thing and whose dataset says another, or whose dates describe a
+// pairing no provider produced, and neither the publisher nor the client would notice
+// unless the domain says what its own records look like.
+func TestCheckNamesTheFilesItsProvenanceClaims(t *testing.T) {
+	reference := time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)
+	published := func(minutes int) time.Time {
+		return reference.Add(time.Duration(minutes) * time.Minute)
+	}
+	forecastRecord := Source{
+		Role: RoleForecast, Dataset: "radar_forecast", DatasetVersion: "2.0",
+		File:    "RAD_NL25_RAC_FM_202612130600.h5",
+		Created: published(2), LastModified: published(2),
+	}
+	maskRecord := Source{
+		Role: RoleDomainMask, Dataset: "nl_rdr_data_rtcor_5m", DatasetVersion: "1.0",
+		File:    "RAD_NL25_RAC_RT_202612130600.h5",
+		Created: published(1), LastModified: published(1),
+	}
+	pair := func(forecast, mask Source) Provenance {
+		return Provenance{Sources: []Source{forecast, mask}}
+	}
+	if err := KNMIRadarDomain.checkRecords(pair(forecastRecord, maskRecord), reference); err != nil {
+		t.Errorf("the pair this product is made from was refused: %v", err)
+	}
+
+	bare := forecastRecord
+	bare.Dataset = ""
+	if err := KNMIRadarDomain.checkRecords(pair(bare, maskRecord), reference); err == nil {
+		t.Error("a forecast record that names no dataset was accepted")
+	} else if !strings.Contains(err.Error(), "no dataset") {
+		t.Errorf("the failure hides the absent field: %v", err)
+	}
+
+	other := forecastRecord
+	other.DatasetVersion = "1.0"
+	if err := KNMIRadarDomain.checkRecords(pair(other, maskRecord), reference); err == nil {
+		t.Error("a forecast record from another revision of the product was accepted under this region's name")
+	} else if !strings.Contains(err.Error(), "1.0") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+
+	// A record marked as the mask that is actually a copy of the forecast record: the
+	// role says one thing and the dataset another, and the dataset is the address.
+	borrowed := forecastRecord
+	borrowed.Role = RoleDomainMask
+	borrowed.File = maskRecord.File
+	if err := KNMIRadarDomain.checkRecords(pair(forecastRecord, borrowed), reference); err == nil {
+		t.Error("a domain-mask record naming the forecast's dataset was accepted")
+	} else if !strings.Contains(err.Error(), "nl_rdr_data_rtcor_5m") {
+		t.Errorf("the failure does not name the dataset a mask has to come from: %v", err)
+	}
+
+	if err := KNMIRadarDomain.checkRecords(Provenance{Sources: []Source{forecastRecord}}, reference); err == nil {
+		t.Error("a forecast with no accumulation in its provenance was accepted as this product")
+	} else if !strings.Contains(err.Error(), "0 accumulations") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+
+	// The dates: one listing entry each, the accumulation after the minutes it
+	// measured, and before the forecast written from it.
+	touched := maskRecord
+	touched.LastModified = touched.Created.Add(3 * time.Hour)
+	if err := KNMIRadarDomain.checkRecords(pair(forecastRecord, touched), reference); err == nil {
+		t.Error("an accumulation whose listing entry says it was rewritten after publication was accepted as original")
+	} else if !strings.Contains(err.Error(), "overwritten") {
+		t.Errorf("the failure does not name the event it is refusing: %v", err)
+	}
+
+	tooEarly := maskRecord
+	tooEarly.Created, tooEarly.LastModified = reference.Add(-time.Hour), reference.Add(-time.Hour)
+	if err := KNMIRadarDomain.checkRecords(pair(forecastRecord, tooEarly), reference); err == nil {
+		t.Error("an accumulation published before the minutes it measured had ended was accepted")
+	} else if !strings.Contains(err.Error(), "cannot be the accumulation") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+
+	afterItsForecast := maskRecord
+	afterItsForecast.Created = forecastRecord.Created.Add(time.Minute)
+	afterItsForecast.LastModified = afterItsForecast.Created
+	if err := KNMIRadarDomain.checkRecords(pair(forecastRecord, afterItsForecast), reference); err == nil {
+		t.Error("an accumulation published after the forecast that was compared to it was accepted")
+	} else if !strings.Contains(err.Error(), "no earlier than the forecast") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+}
+
+// TestEncodeRefusesCodesNothingCanRead is the same bound as the reader's, on the way
+// out: a writer that produced a third no-data code would hand the next program a payload
+// it had to refuse, and the two implementations would disagree about what the same
+// weather encodes to.
+func TestEncodeRefusesCodesNothingCanRead(t *testing.T) {
+	forecast := tinyForecast()
+	forecast.Steps[0].NoData = append(forecast.Steps[0].NoData, 65530)
+	if _, err := Encode(forecast); err == nil {
+		t.Error("a step reserving three codes for no data encoded, and Open would refuse the payload")
+	} else if !strings.Contains(err.Error(), "3 codes") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+}
+
+// TestCheckStepsRefusesCodesNothingCanRead: a step may reserve the missing value and
+// out of image. A third code would be a third meaning, and a reader that sampled only
+// the first two would report it as rainfall.
+func TestCheckStepsRefusesCodesNothingCanRead(t *testing.T) {
+	reference := time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)
+	three := []Step{{
+		From:   reference.Add(-5 * time.Minute),
+		To:     reference,
+		Scale:  0.12,
+		NoData: []uint16{65532, 65533, 65534},
+	}}
+	if err := checkStepsForRead(three, reference); err == nil {
+		t.Error("a step reserving three codes for no data was accepted, and the third would be read as rain")
+	} else if !strings.Contains(err.Error(), "3 codes") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
 }

@@ -153,11 +153,13 @@ func (h *Handler) manifest(response http.ResponseWriter, request *http.Request, 
 // header that says it will never change (docs/protocol.md's publication order).
 func (h *Handler) object(response http.ResponseWriter, request *http.Request, rest string) {
 	digest, ok := strings.CutSuffix(rest, protocol.ObjectExt)
-	if !ok {
+	if !ok || !protocol.IsDigest(digest) {
+		// A malformed address is a request for something this protocol cannot
+		// name, which is the same answer as a name nothing was published under.
+		// It is refused before any validator is stated, because answering 304 to
+		// a client that guessed a digest would tell it it already holds a file
+		// that no cache would ever serve.
 		http.NotFound(response, request)
-		return
-	}
-	if h.document(response, request, digest) {
 		return
 	}
 	file, size, err := h.Store.Object(digest)
@@ -170,6 +172,9 @@ func (h *Handler) object(response http.ResponseWriter, request *http.Request, re
 		return
 	}
 	defer file.Close()
+	if h.document(response, request, digest) {
+		return
+	}
 	response.Header().Set("Content-Type", "application/octet-stream")
 	response.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	response.Header().Set("Cache-Control", "public, max-age=31536000, immutable")

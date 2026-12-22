@@ -124,6 +124,10 @@ func TestPublishRefusesInputsThatCannotBeHonest(t *testing.T) {
 		t.Fatal(err)
 	}
 	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	croppedFile := filepath.Join(t.TempDir(), "cropped.bin.zz")
+	if err := os.WriteFile(croppedFile, cropOfPair(t, outagePair()), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, test := range []struct {
 		name  string
@@ -155,6 +159,11 @@ func TestPublishRefusesInputsThatCannotBeHonest(t *testing.T) {
 			name:  "a publication time in the future",
 			args:  []string{"publish", "--root", root, "--payload", payloadFile, "--published-at", future},
 			wants: "future",
+		},
+		{
+			name:  "a payload that covers a corner of the country",
+			args:  []string{"publish", "--root", root, "--payload", croppedFile},
+			wants: "765 by 700",
 		},
 		{
 			name:  "a publication time that is not a time",
@@ -393,7 +402,10 @@ func revisionsFile(t *testing.T) string {
 	return fixture(t, "domain-mask-revisions.json")
 }
 
-func encodePair(t *testing.T, pair [2]string) []byte {
+// normalizePair reads a committed pair the way the command does, and hands back the
+// forecast it describes before any bytes are written, so a test can say what is wrong
+// with a forecast rather than hand-writing bytes that are wrong.
+func normalizePair(t *testing.T, pair [2]string) *snapshot.Forecast {
 	t.Helper()
 	product, err := knmi.Open(fixture(t, pair[0]))
 	if err != nil {
@@ -420,9 +432,36 @@ func encodePair(t *testing.T, pair [2]string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload, err := snapshot.Encode(encoded)
+	return encoded
+}
+
+func encodePair(t *testing.T, pair [2]string) []byte {
+	t.Helper()
+	payload, err := snapshot.Encode(normalizePair(t, pair))
 	if err != nil {
 		t.Fatal(err)
+	}
+	return payload
+}
+
+// cropOfPair is a forecast of the right region at the right reference time that covers
+// twenty cells of the country. It is what a payload built by somebody who read the
+// region label as the whole promise looks like, and it is a valid payload: a reader, a
+// manifest and a label all agree about it, which is why the extent is checked too.
+func cropOfPair(t *testing.T, pair [2]string) []byte {
+	t.Helper()
+	forecast := normalizePair(t, pair)
+	const rows, columns = 20, 40
+	forecast.Grid.Rows, forecast.Grid.Columns = rows, columns
+	forecast.Covers = func(row, column int) bool { return true }
+	for index := range forecast.Steps {
+		forecast.Steps[index].Values = func() ([]uint16, error) {
+			return make([]uint16, rows*columns), nil
+		}
+	}
+	payload, err := snapshot.Encode(forecast)
+	if err != nil {
+		t.Fatalf("the cropped forecast does not even encode: %v", err)
 	}
 	return payload
 }
@@ -439,4 +478,180 @@ func openStore(t *testing.T, root string) *storage.Store {
 		t.Fatalf("the store this command just wrote could not be opened: %v", err)
 	}
 	return store
+}
+
+// TestAPublicationRefusedForItsDomainLeavesThePublishedForecast: a payload that is not
+// the whole domain is refused, and refused *before* anything is pointed at it. A command
+// that moved the pointer and then complained would have made the cache the worse for the
+// operator's mistake, and every client would find out before the operator did
+// (issue #9: a failed publication leaves the preceding readable forecast intact).
+func TestAPublicationRefusedForItsDomainLeavesThePublishedForecast(t *testing.T) {
+	root := t.TempDir()
+	good := encodePair(t, outagePair())
+	if err := run([]string{"publish", "--root", root, "--payload", writePayload(t, good)}, new(bytes.Buffer)); err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, beforeETag, err := store.Manifest("knmi", "nl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := snapshot.PayloadDigest(good); before.Snapshot.SHA256 != want {
+		t.Fatalf("the store advertises %s, want %s", before.Snapshot.SHA256, want)
+	}
+
+	var refused bytes.Buffer
+	err = run([]string{"publish", "--root", root, "--payload", writePayload(t, cropOfPair(t, outagePair()))}, &refused)
+	if err == nil {
+		t.Fatal("publishing a corner of the country as the whole of it was accepted")
+	}
+	after, afterETag, err := store.Manifest("knmi", "nl")
+	if err != nil {
+		t.Errorf("the refused publication left the cache unable to say what it holds: %v", err)
+	}
+	if after.Snapshot.SHA256 != before.Snapshot.SHA256 || afterETag != beforeETag {
+		t.Errorf("the refusal moved the pointer anyway:\n%s\n%s", before.Snapshot.SHA256, after.Snapshot.SHA256)
+	}
+	object, size, err := store.Object(before.Snapshot.SHA256)
+	if err != nil {
+		t.Errorf("and the forecast that is advertised is no longer there to fetch: %v", err)
+	} else {
+		defer object.Close()
+		if size <= 0 {
+			t.Errorf("the advertised object is %d bytes", size)
+		}
+	}
+}
+
+// writePayload puts a payload where a command can be pointed at it.
+func writePayload(t *testing.T, payload []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "snapshot.bin.zz")
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestAPublicationWhoseProvenanceCannotBeCheckedLeavesTheForecastInPlace: a payload
+// picked up from somewhere else can state a source file and no way to check it — no
+// digest, no publication moment — and the client that later installs it has to refuse
+// it, because provenance that identifies a file by name alone cannot be checked against
+// the provider's listing by anybody. The publisher therefore refuses it too, and refuses
+// it before anything is pointed at it, rather than leaving the cache advertising a
+// forecast only its error messages can describe.
+func TestAPublicationWhoseProvenanceCannotBeCheckedLeavesTheForecastInPlace(t *testing.T) {
+	root := t.TempDir()
+	good := encodePair(t, outagePair())
+	if err := run([]string{"publish", "--root", root, "--payload", writePayload(t, good)}, new(bytes.Buffer)); err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, beforeETag, err := store.Manifest("knmi", "nl")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blind := bytes.Replace(good, []byte(forecastDigestOf(t, outagePair())), []byte(strings.Repeat(" ", 64)), 1)
+	if bytes.Equal(blind, good) {
+		t.Fatal("the payload states no source digest to blank out, so this proves nothing")
+	}
+	var refused bytes.Buffer
+	if err := run([]string{"publish", "--root", root, "--payload", writePayload(t, blind)}, &refused); err == nil {
+		t.Fatal("a payload that cannot say which version of its source file it was made from was published")
+	} else if !strings.Contains(err.Error()+refused.String(), "SHA-256") {
+		t.Errorf("the refusal says something else: %v (%s)", err, refused.String())
+	}
+	after, afterETag, err := store.Manifest("knmi", "nl")
+	if err != nil {
+		t.Errorf("the refused payload left the cache unable to say what it holds: %v", err)
+	}
+	if after.Snapshot.SHA256 != before.Snapshot.SHA256 || afterETag != beforeETag {
+		t.Errorf("the refusal moved the pointer anyway:\n%s\n%s", before.Snapshot.SHA256, after.Snapshot.SHA256)
+	}
+}
+
+// forecastDigestOf is the digest the payload credits its forecast file with, which is
+// what a blank-out has to find.
+func forecastDigestOf(t *testing.T, pair [2]string) string {
+	t.Helper()
+	raw, err := os.ReadFile(fixture(t, pair[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(raw)
+	return hex.EncodeToString(digest[:])
+}
+
+// TestAPublicationWhoseAccumulationWasRewrittenAfterPublicationLeavesTheForecastInPlace:
+// the two timestamps of a source record come from one entry in the provider's listing,
+// and that entry is how a reader can tell afterwards that the file was never touched
+// after it appeared. A payload stating a modification later than its own publication is
+// describing an overwriting it asks this machine to take on trust, and the program that
+// reads the provider's files refuses that pairing — so the arrangement is not one a
+// provider ever produced, and it is not something a pointer should move for
+// (ADR 0008).
+func TestAPublicationWhoseAccumulationWasRewrittenAfterPublicationLeavesTheForecastInPlace(t *testing.T) {
+	root := t.TempDir()
+	good := encodePair(t, outagePair())
+	if err := run([]string{"publish", "--root", root, "--payload", writePayload(t, good)}, new(bytes.Buffer)); err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, beforeETag, err := store.Manifest("knmi", "nl")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The accumulation's own last-modified instant, found by starting from the one
+	// record that can only be the mask and walking back to the timestamp beside it.
+	const stamp = `"lastModified":"`
+	const length = len("2026-01-02T03:04:05Z")
+	where := func() int {
+		role := bytes.Index(good, []byte(`"role":"domain-mask"`))
+		if role < 0 {
+			return -1
+		}
+		at := bytes.LastIndex(good[:role], []byte(stamp))
+		if at < 0 || at+len(stamp)+length != role-2 {
+			return -1
+		}
+		return at + len(stamp)
+	}()
+	if where < 0 {
+		t.Fatal("the payload does not state a last-modified instant beside its domain-mask record, so this proves nothing")
+	}
+	stated, err := time.Parse(time.RFC3339, string(good[where:where+length]))
+	if err != nil {
+		t.Fatalf("the payload's own record does not state an instant: %q", good[where:where+length])
+	}
+	later := stated.Add(3 * time.Hour).UTC().Format(time.RFC3339)
+	if len(later) != length {
+		t.Fatalf("rewriting the timestamp would change the payload's length, which is a different test: %q", later)
+	}
+	rewritten := append(append([]byte{}, good[:where]...), []byte(later)...)
+	rewritten = append(rewritten, good[where+length:]...)
+
+	var refused bytes.Buffer
+	if err := run([]string{"publish", "--root", root, "--payload", writePayload(t, rewritten)}, &refused); err == nil {
+		t.Fatal("a payload whose accumulation was rewritten after it appeared was published")
+	} else if !strings.Contains(err.Error()+refused.String(), "overwritten") {
+		t.Errorf("the refusal says something else: %v (%s)", err, refused.String())
+	}
+	after, afterETag, err := store.Manifest("knmi", "nl")
+	if err != nil {
+		t.Errorf("the refused payload left the cache unable to say what it holds: %v", err)
+	}
+	if after.Snapshot.SHA256 != before.Snapshot.SHA256 || afterETag != beforeETag {
+		t.Errorf("the refusal moved the pointer anyway:\n%s\n%s", before.Snapshot.SHA256, after.Snapshot.SHA256)
+	}
 }

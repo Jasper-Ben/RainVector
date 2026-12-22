@@ -213,15 +213,28 @@ func (f *File) Projection() (*geo.PolarStereographic, error) {
 }
 
 func (g Geometry) projection() (*geo.PolarStereographic, error) {
-	const legacy = "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378.14 +b=6356.75 +x_0=0 y_0=0"
-	proj4 := g.Proj4
-	if proj4 == legacy && g.DimUnits == "KM,KM" {
-		// The archived descriptor expresses its ellipsoid axes in kilometres.
-		// PROJ expects metre axes regardless of the projected coordinate unit.
-		proj4 = "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378140 +b=6356750 +x_0=0 +y_0=0 +units=km"
-	}
-	return geo.PolarStereographicFromProj4(proj4)
+	return geo.PolarStereographicFromProj4(g.ProjectionString())
 }
+
+// ProjectionString is the grid's CRS as an ordinary PROJ library would read it.
+// One published revision of the product states its ellipsoid axes in kilometres
+// and never says so, which PROJ reads as a six-kilometre planet; the fix is to
+// say what the descriptor already means, in the units PROJ assumes. This is the
+// same statement, not a different projection — and a payload that left it in the
+// archived spelling would be readable only by readers that know the quirk, while
+// the format tells independent readers to hand the string to PROJ
+// (docs/protocol.md: grid metadata).
+func (g Geometry) ProjectionString() string {
+	if g.Proj4 == legacyProjection && g.DimUnits == "KM,KM" {
+		return canonicalProjection
+	}
+	return g.Proj4
+}
+
+const (
+	legacyProjection    = "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378.14 +b=6356.75 +x_0=0 y_0=0"
+	canonicalProjection = "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378140 +b=6356750 +x_0=0 +y_0=0 +units=km"
+)
 
 // StepInterval says which half-open interval a labelled step covers.
 //

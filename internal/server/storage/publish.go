@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
@@ -73,6 +74,19 @@ func (s *Store) Publish(ctx context.Context, publication Publication) (*protocol
 	at = publicationTime(at)
 	digest := snapshot.PayloadDigest(publication.Payload)
 
+	// From here the store's pointers are being decided, so they are decided with the
+	// lock held. What is settled below — that this payload is not older than what the
+	// region points at — is a claim about a file another publisher can be renaming at
+	// the same moment, and a check that does not span the rename is a check the older
+	// forecast can win (ADR 0005's single-writer ordering). The lock is the store's,
+	// not the region's: objects are shared by region, and reclamation has to be able
+	// to ask the same question nobody else is answering while it asks it.
+	unlock, err := s.lock(publicationLockName)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	// An object already on the shelf is left exactly as it is: its name is its
 	// content, so these bytes are that object, and an older manifest naming it
 	// must keep working (DESIGN.md 5.2: retain prior objects).
@@ -87,7 +101,9 @@ func (s *Store) Publish(ctx context.Context, publication Publication) (*protocol
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, err
 	}
+	wrote := false
 	if _, err := os.Stat(object); errors.Is(err, os.ErrNotExist) {
+		wrote = true
 		if err := writeAtomic(object, publication.Payload, objectPermissions); err != nil {
 			return nil, err
 		}
@@ -105,8 +121,28 @@ func (s *Store) Publish(ctx context.Context, publication Publication) (*protocol
 		return nil, err
 	}
 	if hadCurrent && current.Snapshot.SHA256 == digest {
-		return nil, fmt.Errorf("storage: %s is already the published forecast of %s/%s: %w",
-			shortDigest(digest), region.Provider, region.ID, ErrNothingNew)
+		if !wrote {
+			return nil, fmt.Errorf("storage: %s is already the published forecast of %s/%s: %w",
+				shortDigest(digest), region.Provider, region.ID, ErrNothingNew)
+		}
+		// The pointer already named these bytes, and the shelf had lost them. The
+		// object is now where the pointer says it is, which is the whole of the
+		// repair this run was for: report what is served rather than that there
+		// was nothing to do, because there was, and an operator who just healed a
+		// hole should not be told the cache was fine all along
+		// (docs/protocol.md: publication order).
+		return &current, nil
+	}
+	if hadCurrent && metadata.ReferenceTime.Before(current.Snapshot.UpdatedFrom) {
+		// A late arrival: the provider republished, or a publisher retried an old
+		// file after a restart, and the payload describes weather measured
+		// earlier than the forecast already being served. Pointing at it would
+		// make every client's forecast older, which no client can detect from the
+		// document alone (issue #1 story 51; ADR 0002). A correction of the same
+		// reference time stays publishable, which is what story 52 asks for.
+		return nil, fmt.Errorf("storage: %s/%s already serves a forecast measured at %s; publishing %s would move the reference time backwards",
+			region.Provider, region.ID, current.Snapshot.UpdatedFrom.Format(time.RFC3339),
+			metadata.ReferenceTime.Format(time.RFC3339))
 	}
 	replaces := publication.Replaces
 	if replaces.IsZero() && hadCurrent {
@@ -148,6 +184,23 @@ func (s *Store) Publish(ctx context.Context, publication Publication) (*protocol
 		return nil, fmt.Errorf("storage: the publication is not publishable: %w", err)
 	}
 
+	// The moment this publication moves the pointer is the moment the other object
+	// stops being reachable from a current manifest, and ADR 0005 counts the grace
+	// period from there rather than from whenever the bytes were first written: a
+	// forecast that stayed current for a month and is replaced today is a forecast
+	// somebody may have fetched minutes ago. The clock here is the store's own, not
+	// the publication time below — an operator may restate a manifest with an older
+	// publication time, which says something about when the forecast was assembled and
+	// must not be read as saying that its predecessor was replaced three days ago.
+	// Writing the moment down before the rename means reclamation never has to guess,
+	// and a rename that then fails leaves only a record about an object that is still
+	// referenced, which prune checks for before it removes anything.
+	if hadCurrent && current.Snapshot.SHA256 != digest {
+		if err := s.noteSuperseded(current.Snapshot.SHA256, publicationTime(s.now())); err != nil {
+			return nil, err
+		}
+	}
+
 	// Last, and by rename: a reader sees either the forecast it knew or this
 	// one, never a half-written promise.
 	pointer := s.manifestPath(region.Provider, region.ID)
@@ -166,6 +219,39 @@ func (s *Store) Publish(ctx context.Context, publication Publication) (*protocol
 // with a problem. Nothing changes on disk in that case, including the validator
 // clients hold.
 var ErrNothingNew = errors.New("storage: that payload is already published")
+
+// lockRegion takes the publication lock for one region. It is a file, and the
+// lock is the one the kernel keeps for a process: publishers are separate runs of
+// a scheduler rather than threads, and a publisher that dies halfway cannot wedge
+// the cache behind it (ADR 0005). Blocking rather than trying and failing: two
+// publishers of one region are a normal thing to happen, and one of them waiting
+// a second is what ordering costs.
+// publicationLockName is the lock every publication and every reclamation takes:
+// one writer over the store's pointers and objects at a time.
+const publicationLockName = "publish"
+
+// lock takes an advisory lock under one name, which is how publication and
+// reclamation agree on one writer at a time without a server to coordinate them:
+// the store is a directory, and a directory already knows how to serialise two
+// processes that agree to ask first.
+func (s *Store) lock(name string) (func(), error) {
+	directory := filepath.Join(s.root, stateDir, locksDir)
+	if err := os.MkdirAll(directory, directoryPermissions); err != nil {
+		return nil, err
+	}
+	lock, err := os.OpenFile(filepath.Join(directory, name+".lock"), os.O_CREATE|os.O_RDWR, documentPermissions)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return func() {
+		syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		lock.Close()
+	}, nil
+}
 
 // currentManifest reads a region's pointer without the checks a request needs,
 // for publication, which wants to know what it is superseding and whether the
@@ -210,10 +296,14 @@ func sameBytes(path, digest string) error {
 // manifest repeats what the payload already states rather than taking the
 // publisher's word for it, so a cache cannot advertise a source it did not use
 // (DESIGN.md 5.2, ADR 0001).
+// The payload names one forecast file and Open has already refused any other count,
+// so the first match is the only match: the manifest and the client that later reads
+// this payload are looking at the same record rather than at whichever one their
+// iteration happened to reach (ADR 0005).
 func sourceOf(metadata snapshot.Metadata) protocol.Source {
 	source := protocol.Source{}
 	for _, one := range metadata.Provenance.Sources {
-		if one.Role != "forecast" {
+		if one.Role != snapshot.RoleForecast {
 			continue
 		}
 		// The provider's record of the file: its name, the moment it was last

@@ -32,11 +32,14 @@ api/v1/objects/{sha256}.bin.zz
 the whole object file. All three are relative references under one base URL the
 operator configures, which must be HTTPS except on loopback
 ([ADR 0003](../adr/0003-distribute-forecasts-over-https.md)). A client resolves
-them itself and refuses a reference that names another scheme or host, carries
-credentials, a query or a fragment, contains a `..` segment, or lands outside
-the `api/v1/` directory of the configured base. Every address in this protocol
-is derived from that base, so a manifest is never arbitrary remote input
-([DESIGN.md 5.2](../DESIGN.md)).
+them itself and refuses a reference that names a scheme or a host at all — even
+one matching the configured base — as well as one that carries credentials, a
+query or a fragment, contains a `..` segment, or lands outside the `api/v1/`
+directory of the configured base. Only relative references are honoured, which is
+what lets a cache be mounted, moved or proxied without republishing the
+documents it serves ([ADR 0004](../adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)).
+Every address in this protocol is derived from that base, so a manifest is never
+arbitrary remote input ([DESIGN.md 5.2](../DESIGN.md)).
 
 ## Catalog
 
@@ -199,6 +202,13 @@ CRS string with PROJ; nothing in RainVector reimplements a transformation, and
 a client that gets a CRS it cannot load must say so rather than sample anyway
 ([ADR 0003](../adr/0003-distribute-forecasts-over-https.md)).
 
+A writer states that string in the form PROJ reads, which is not always the form the
+provider published it in: one product revision writes its ellipsoid axes in kilometres
+and never says so, and PROJ reads such a string as a planet six kilometres across. The
+archived spelling is therefore written out with metre axes and `+units=km`, which is the
+same projection stated so that a reader with no knowledge of the archive can place the
+grid — the alternative is a format only readers who have been told the quirk can read.
+
 `provenance` carries what a client needs to attribute the data it displays and to
 check that it is comparing like with like, and nothing else:
 
@@ -241,6 +251,27 @@ fetch it from the provider's published location by file name and
 `created`, not from any URL embedded here
 ([fixture provenance](testdata/knmi/PROVENANCE.md)).
 
+A reader enforces five things about those records, on reading rather than only on
+writing, because a cache can be handed a payload nobody in this repository encoded:
+exactly one file may be named as the forecast the samples came from — two such records
+leave each reader to pick which claim to check, and the program publishing a manifest
+would not be forced to pick the same one as the program installing it; every record has
+to state a digest of its file and the provider's publication moment for it, since a
+record that identifies a file by name alone can never be checked afterwards; a record's
+`dataset` and `datasetVersion` have to be the ones its role describes, since a role is a
+label somebody typed and the pair is the address of the thing, and a record under a
+`knmi/nl` snapshot whose forecast dataset is blank or belongs to another revision credits
+these samples to a source nobody can go and look at; the two timestamps of a record have
+to be the same instant, since they are copied from one listing entry and an entry that
+says a file was modified after it appeared is reporting an overwriting — which is the
+event the digests beside them exist to notice, not something a payload can ask to be
+taken on trust; and a `knmi/nl` snapshot names the accumulation its domain mask came
+from as well, published no earlier than the minutes it measured ended and before the
+forecast that was compared to it, because a mask that cannot be traced to five minutes of
+measurements cannot be audited
+([ADR 0005](../adr/0005-publish-immutable-forecast-snapshots.md),
+[ADR 0008](../adr/0008-derive-the-domain-mask-from-the-pair.md)).
+
 ### Steps and units
 
 A step's samples are the mean rate over `[from, to)`, in `variable.unit`:
@@ -256,7 +287,9 @@ step and an accumulated step live in one snapshot.
 
 `noData` lists the codes that mean "nothing is known here" — the provider's
 missing and out-of-image codes. They are not interpolated and not zeroed: a
-sample is available or it is unknown.
+sample is available or it is unknown. Two codes is the most a step may list,
+because two is what the two meanings are, and a reader that sampled only the first
+two would report a third as rainfall.
 
 A step carries whole seconds only, and `from` and `to` must be one interval
 apart: a reader that cannot state the interval exactly must say so rather than
@@ -309,6 +342,24 @@ must hash to `body.sha256`. A file that exceeds a limit is rejected whole, not
 truncated to fit; the client then keeps what it already had. These bounds are
 what make a hostile cache unable to exhaust a device's memory.
 
+Two of the bounds are framing, and a reader has to look for them rather than be
+told: the metadata region holds one JSON object and ends there, and the DEFLATE
+stream ends at the last byte of the file — bytes past either are bytes whose
+meaning nothing states, and a payload that carries them is refused whole.
+
+The grid also has to describe this domain rather than merely parse. The projection
+must be the north polar stereographic on the WGS84 ellipsoid with a true scale at
+60°N from the Greenwich meridian, which are the parameters
+[DESIGN.md](../DESIGN.md) verifies against PROJ, and the cells must run east and
+south from the stated upper-left corner: a positive size in x and a negative one in
+y. Every one of those parameters can differ while the offsets, the cell sizes and
+the samples beside them stay perfectly self-consistent, and the result is plausible
+rain in the wrong part of the world — which is why a reader refuses it rather than
+sampling it. A client pins more, because it knows what it asked for: the extent the
+product publishes, and the whole forecast horizon, neither of which a manifest that
+agrees with its own payload can be asked about
+([issue #9](https://github.com/Jasper-Ben/RainVector/issues/9)).
+
 ## HTTP rules
 
 | Resource | `Content-Type` | `Cache-Control` | Validator |
@@ -326,12 +377,23 @@ Anything else a client may send has one answer each: a method other than `GET` o
 `HEAD` is `405` with `Allow: GET, HEAD` (writing is not part of this protocol, at
 any path); a URL carrying a query is `400`, because nothing here is a parameter
 and a cache that answered one would be guessing what a stranger meant; a path
-outside `api/v1/`, a path with a `.` or `..` segment left in it after cleaning, or
-a region nothing was published for is `404`. A cache that cannot read its own
-store answers `503` rather than `404`, because a failing disk and an empty region
-must not look alike to the machine deciding whether to throw away a usable
-snapshot. An empty cache serves a catalog with an empty `forecasts` list, which
-is a true statement rather than an absence.
+outside `api/v1/`, a path with a `.` or `..` segment left in it after cleaning, a
+malformed object address (which is not a name this protocol can hold), or a region
+nothing was published for is `404`. A cache that cannot read its own store answers
+`503` rather than `404`, because a failing disk and an empty region must not look
+alike to the machine deciding whether to throw away a usable snapshot — and a
+manifest whose object is no longer in the store is exactly that case, so it is
+reported as corruption rather than listed or answered with a document that sends
+the client to a `404` of its own. A conditional request is answered `304` only
+after the bytes it asks about have been found: a `304` is a promise about bytes
+this cache has, and one granted for a file that is gone would leave a device
+holding a forecast nobody can name, and no reason to ask again. The promise is an
+answer to a question, and the client half follows from that: a refresh that sent no
+validator — a first refresh, or one recovering a file that went unreadable — reads a
+`304` as a cache that has broken the rules, not as permission to report a forecast it
+does not hold. An empty cache
+serves a catalog with an empty `forecasts` list, which is a true statement rather
+than an absence.
 
 A manifest and the catalog are revalidated on every refresh, so a client's notion
 of "current" costs one conditional `GET`, and an unchanged forecast returns `304`
@@ -350,10 +412,53 @@ why the order is this way round. An object is never rewritten: the content diges
 is its address, so two different files cannot occupy one name, and a client that
 has already fetched an object will never be told its cached copy is wrong.
 
-Objects are retained while reachable from the latest manifest and for a
-documented grace period after that; the store may then delete unreachable
-objects. A client never needs to know which, because it only ever follows the
-manifest.
+Before any of that, the publisher reads the payload and asks what it covers: the
+region it comes from, the extent of its grid and how far its last step reaches. A
+manifest promises coverage as much as it promises bytes, and a payload can name a
+region it only partly describes — so a check that runs only when a client installs
+something would leave a cache advertising weather that every client is obliged to
+refuse, and the operator learning about it from a stranger's error message
+([DESIGN.md](../DESIGN.md): 4.1 and 4.2).
+
+A publication whose reference time is older than the region's current one is
+refused. Such a payload is not a correction of what is served but the previous
+forecast arriving late — a publisher restarted onto an old file, or a provider
+that republished below the one already taken — and pointing at it would make every
+client's forecast older, which no client can detect from the document, because the
+publication time there is newer and the validator has changed
+([ADR 0002](../adr/0002-report-the-forecasts-age.md)). A payload with the *same*
+reference time stays publishable: that is the same forecast re-measured or
+repaired, and superseding it is what a correction means
+([issue #1](https://github.com/Jasper-Ben/RainVector/issues/1)).
+
+[ADR 0005](../adr/0005-publish-immutable-forecast-snapshots.md) bounds retention in
+both directions: a superseded payload stays available at least through the grace
+period that covers cached manifests and in-flight retries, and nothing is kept longer
+than that period asks. The period is measured from the replacement, not from when the
+bytes were written — a forecast that stayed the latest for a month is still a forecast
+somebody fetched minutes ago when it is finally replaced — so the store writes down
+the moment each publication moved a pointer off an object, and reclamation measures
+from that note. The length of the period the store takes from the promise it already
+issues: the span between a manifest's publication and its `expires`, which is exactly
+how long a client may still be acting on a document it was handed, and how long a fetch
+of the object that document names may run. An object that no manifest names and whose
+replacement is older than that span is unreachable by construction, and
+`rainvector-cache prune` removes precisely those.
+
+Nothing a manifest names is ever removed, and nothing is removed early: a client that
+was handed a manifest is entitled to the bytes it names until that manifest expires.
+That question is asked of the manifests rather than of the note, so bytes that were
+replaced and then published again — the same forecast offered as a correction — are
+simply back in service. Prune takes the lock publishers take, so no object can be
+listed as unreachable and then reclaimed out from under a publication reusing it. Two
+things fall out of measuring this way and are worth knowing before a disk fills up: an
+object that no manifest ever named, which is what a publication interrupted between
+writing the bytes and moving the pointer leaves behind, is not reclaimed, because
+nothing recorded it as replaced and an unexplained hole is worth noticing; and a store
+with no manifest has no span to measure against and prunes nothing at all.
+Reclamation is an operator's command rather than a background job, and where the
+objects live in a bucket the same bound is a lifecycle rule
+([DESIGN.md](../DESIGN.md): retention).
 
 ## Independent implementation
 
@@ -381,3 +486,12 @@ python3 tools/rainvector_protocol/encode.py \
   --accumulation testdata/knmi/RAD_NL25_RAC_RT_202602150000.h5 \
   --out /tmp/python.bin.zz --compare /tmp/go.bin.zz
 ```
+
+The pairing rule that comparison rests on is stated in this document and enforced by
+both readers: the accumulation has to sit on the forecast's grid in every field that
+says where a cell is, its period has to be the forecast's own interval, and it has to
+end at the reference time. The script takes the same `--revisions` listing an
+ingestion passes to `rainvector-cache publish`, and refuses a file that is not in it:
+a timestamp this machine inferred from a file would be a provenance lie that nobody
+downstream could tell from the truth, and a payload that cannot state what the
+provider said about its files is not a publishable payload (ADR 0005).

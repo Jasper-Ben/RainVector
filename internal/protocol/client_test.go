@@ -63,8 +63,6 @@ func TestReferencesStayOnTheConfiguredCache(t *testing.T) {
 	}{
 		{name: "relative under a bare host", base: bare, gives: CatalogPath(), want: "https://cache.example/api/v1/catalog.json"},
 		{name: "relative under a path prefix", base: prefixed, gives: CatalogPath(), want: "https://cache.example/storage/api/v1/catalog.json"},
-		{name: "absolute on the same origin", base: bare, gives: "https://cache.example/api/v1/objects/" + digestA + ".bin.zz",
-			want: "https://cache.example/api/v1/objects/" + digestA + ".bin.zz"},
 		{name: "leading slash", base: bare, gives: "/" + CatalogPath(), want: "https://cache.example/api/v1/catalog.json"},
 	} {
 		got, err := Resolve(test.base, test.gives)
@@ -79,6 +77,9 @@ func TestReferencesStayOnTheConfiguredCache(t *testing.T) {
 
 	for _, refused := range []string{
 		"",
+		// Relative only (ADR 0004): even a same-origin absolute URL can pin a
+		// path from outside the prefix the cache was configured under.
+		"https://cache.example/api/v1/objects/" + digestA + ".bin.zz",
 		"https://elsewhere.example/api/v1/catalog.json",
 		"http://cache.example/api/v1/catalog.json",
 		"ftp://cache.example/api/v1/catalog.json",
@@ -474,4 +475,81 @@ func writeJSON(t *testing.T, w http.ResponseWriter, document any) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(raw)
+}
+
+// TestAManifestWithoutItsBodyDigestIsRefused: the body digest is the promise a
+// client checks its samples against, and the body length is what the inflated
+// stream has to be. A manifest that omits either is not a weaker promise but a
+// document whose promises cannot be checked, which is the same thing to refuse.
+func TestAManifestWithoutItsBodyDigestIsRefused(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		spoil func(*Publication)
+		wants string
+	}{
+		{name: "no body digest", spoil: func(one *Publication) { one.BodySHA256 = "" }, wants: "no body digest"},
+		{name: "no body length", spoil: func(one *Publication) { one.BodyBytes = 0 }, wants: "body bytes"},
+	} {
+		manifest := goodManifest()
+		test.spoil(&manifest.Snapshot)
+		err := manifest.Check("knmi", "nl")
+		if err == nil {
+			t.Errorf("%s: accepted a manifest whose promises cannot be checked", test.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), test.wants) {
+			t.Errorf("%s: the failure names the wrong problem: %v", test.name, err)
+		}
+	}
+}
+
+// TestAnAnswerOfNothingThatNothingWasAskedAbout: a 304 answers a question, and a first
+// refresh — or one recovering a file that went unreadable — asks none. Taken as "still
+// current" it would leave a machine reporting a forecast it has never held, which is the
+// one answer a cache must not be able to force out of a client. The second half is the
+// bite: the very same status, asked about, means what it is supposed to mean.
+func TestAnAnswerOfNothingThatNothingWasAskedAbout(t *testing.T) {
+	server, _ := testCache(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"one"`)
+		w.WriteHeader(http.StatusNotModified)
+	})
+	client := mustClient(t, server)
+
+	if _, _, err := client.Forecast(context.Background(), "knmi", "nl", ""); err == nil {
+		t.Error("an unconditional request was answered as though something had been compared")
+	} else if !strings.Contains(err.Error(), "nothing had changed") {
+		t.Errorf("the refusal says something else: %v", err)
+	}
+	if _, _, err := client.Forecast(context.Background(), "knmi", "nl", `"one"`); !errors.Is(err, ErrNotModified) {
+		t.Errorf("the same answer to a request that named a validator: error = %v, want ErrNotModified", err)
+	}
+}
+
+// TestAManifestThatPointsSomewhereElse: a reference is relative to this cache or it is
+// not a reference, and the rule has to be applied when the manifest is read rather than
+// when somebody asks for its bytes. Otherwise a manifest whose payload this machine
+// already holds — where no download is ever attempted — can register a validator for an
+// object address that a fresh install would refuse out of hand (ADR 0004).
+func TestAManifestThatPointsSomewhereElse(t *testing.T) {
+	for _, reference := range []string{
+		"https://elsewhere.example/api/v1/objects/" + digestA + ".bin.zz",
+		"//elsewhere.example/api/v1/objects/" + digestA + ".bin.zz",
+		"../../objects/" + digestA + ".bin.zz",
+		"api/v1/objects/" + digestA + ".bin.zz?token=1",
+	} {
+		server, _ := testCache(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/forecasts/knmi/nl/latest.json" {
+				t.Errorf("the client asked for %s, which is not somewhere this cache pointed it", r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			manifest := goodManifest()
+			manifest.Snapshot.Href = reference
+			writeJSON(t, w, manifest)
+		})
+		client := mustClient(t, server)
+		if _, _, err := client.Forecast(context.Background(), "knmi", "nl", ""); err == nil {
+			t.Errorf("a manifest naming the object as %q was accepted", reference)
+		}
+	}
 }

@@ -92,6 +92,7 @@ const (
 	objectsDir     = "objects"
 	stateDir       = "state"
 	latestDir      = "latest"
+	locksDir       = "locks"
 	documentSuffix = ".json"
 
 	directoryPermissions = 0o755
@@ -172,10 +173,66 @@ func Open(root string, options *Options) (*Store, error) {
 			return nil, err
 		}
 	}
-	if _, _, err := store.Catalog(); err != nil && !errors.Is(err, ErrNothingPublished) {
+	// What is checked at startup is the pointers, not the shelf: a store whose
+	// object went missing must still open, because refusing to start would make
+	// the only two ways of healing it — republishing the forecast, and serving the
+	// 503 that tells clients to keep what they hold — impossible. A hole is
+	// reported where a client asks (Manifest, Catalog), not by holding the door
+	// shut (docs/protocol.md: status codes).
+	if _, err := store.pointers(); err != nil {
 		return nil, err
 	}
 	return store, nil
+}
+
+// pointer is one region's current answer as the store's own directory names it.
+type pointer struct {
+	provider string
+	region   string
+	manifest protocol.Manifest
+}
+
+// pointers walks state/latest and decodes every pointer it finds. This is what
+// startup checks and what the catalog is built from: a pointer that cannot be
+// decoded, or names a region this protocol cannot address, is a corrupt store,
+// whatever else is on the shelf.
+func (s *Store) pointers() ([]pointer, error) {
+	providers, err := os.ReadDir(filepath.Join(s.root, stateDir, latestDir))
+	if err != nil {
+		return nil, err
+	}
+	var found []pointer
+	for _, providerDir := range providers {
+		// A stray file is not a pointer and cannot lie about what is served; a
+		// stray directory could only be a provider name, and a store whose names
+		// are not names this protocol can address is corrupt.
+		if !providerDir.IsDir() {
+			continue
+		}
+		provider := providerDir.Name()
+		if _, err := protocol.ManifestPath(provider, "x"); err != nil {
+			return nil, fmt.Errorf("storage: %s: %w", filepath.Join(stateDir, latestDir, provider), ErrCorrupt)
+		}
+		regions, err := os.ReadDir(filepath.Join(s.root, stateDir, latestDir, provider))
+		if err != nil {
+			return nil, err
+		}
+		for _, regionFile := range regions {
+			if regionFile.IsDir() || !strings.HasSuffix(regionFile.Name(), documentSuffix) {
+				continue // as above: not shaped like a pointer, so not one
+			}
+			region := strings.TrimSuffix(regionFile.Name(), documentSuffix)
+			if _, err := protocol.ManifestPath(provider, region); err != nil {
+				return nil, fmt.Errorf("storage: %s: %w", filepath.Join(stateDir, latestDir, provider, regionFile.Name()), ErrCorrupt)
+			}
+			manifest, err := s.manifestFile(provider, region)
+			if err != nil {
+				return nil, err
+			}
+			found = append(found, pointer{provider: provider, region: region, manifest: manifest})
+		}
+	}
+	return found, nil
 }
 
 // BaseURL normalizes the address a deployment publishes under. HTTPS is
@@ -240,6 +297,15 @@ func (s *Store) Manifest(provider, region string) (protocol.Manifest, string, er
 	if err != nil {
 		return protocol.Manifest{}, "", err
 	}
+	// Answering with a pointer whose payload is not on the shelf would send a
+	// client to a 404 of its own, where it cannot tell a hole in this cache from
+	// a region with no forecast. Saying so here is what turns that into a 503,
+	// which every client already reads as "keep what you have"
+	// (docs/protocol.md: publication order).
+	if _, err := os.Stat(s.objectPath(manifest.Snapshot.SHA256)); err != nil {
+		return protocol.Manifest{}, "", fmt.Errorf("storage: the manifest of %s/%s names %s, which is not on the shelf: %w",
+			provider, region, manifest.Snapshot.SHA256, ErrCorrupt)
+	}
 	return manifest, validator(provider, region, manifest.Snapshot.PublishedAt, manifest.Snapshot.SHA256), nil
 }
 
@@ -248,7 +314,7 @@ func (s *Store) Manifest(provider, region string) (protocol.Manifest, string, er
 // the document cannot name a forecast that is not on the shelf and no
 // configuration can add one (DESIGN.md 5.2).
 func (s *Store) Catalog() (protocol.Catalog, string, error) {
-	providers, err := os.ReadDir(filepath.Join(s.root, stateDir, latestDir))
+	pointed, err := s.pointers()
 	if errors.Is(err, fs.ErrNotExist) {
 		return protocol.Catalog{}, "", ErrNothingPublished
 	}
@@ -259,48 +325,31 @@ func (s *Store) Catalog() (protocol.Catalog, string, error) {
 		entries []protocol.CatalogEntry
 		newest  time.Time
 	)
-	for _, providerDir := range providers {
-		// A stray file is not a pointer and cannot lie about what is served; a
-		// stray directory could only be a provider name, and a store whose
-		// names are not names this protocol can address is corrupt.
-		if !providerDir.IsDir() {
-			continue
-		}
-		provider := providerDir.Name()
-		if _, err := protocol.ManifestPath(provider, "x"); err != nil {
-			return protocol.Catalog{}, "", fmt.Errorf("storage: %s: %w", filepath.Join(stateDir, latestDir, provider), ErrCorrupt)
-		}
-		regions, err := os.ReadDir(filepath.Join(s.root, stateDir, latestDir, provider))
+	for _, one := range pointed {
+		provider, region, manifest := one.provider, one.region, one.manifest
+		href, err := protocol.ManifestPath(provider, region)
 		if err != nil {
 			return protocol.Catalog{}, "", err
 		}
-		for _, regionFile := range regions {
-			if regionFile.IsDir() || !strings.HasSuffix(regionFile.Name(), documentSuffix) {
-				continue // as above: not shaped like a pointer, so not one
-			}
-			region := strings.TrimSuffix(regionFile.Name(), documentSuffix)
-			if _, err := protocol.ManifestPath(provider, region); err != nil {
-				return protocol.Catalog{}, "", fmt.Errorf("storage: %s: %w", filepath.Join(stateDir, latestDir, provider, regionFile.Name()), ErrCorrupt)
-			}
-			manifest, err := s.manifestFile(provider, region)
-			if err != nil {
-				return protocol.Catalog{}, "", err
-			}
-			href, err := protocol.ManifestPath(provider, region)
-			if err != nil {
-				return protocol.Catalog{}, "", err
-			}
-			entries = append(entries, protocol.CatalogEntry{
-				ETag:              validator(provider, region, manifest.Snapshot.PublishedAt, manifest.Snapshot.SHA256),
-				Href:              href,
-				LatestPublication: manifest.Snapshot.PublishedAt,
-				Region:            region,
-				Provider:          provider,
-				SchemaVersion:     1,
-			})
-			if manifest.Snapshot.PublishedAt.After(newest) {
-				newest = manifest.Snapshot.PublishedAt
-			}
+		// A pointer naming an object the shelf no longer holds is corrupt, not a
+		// region worth listing: a catalog entry that 404s when asked is worse than
+		// no entry, because a client would conclude the region has no forecast and
+		// stop asking a cache that has one to give
+		// (docs/protocol.md: publication order).
+		if _, err := os.Stat(s.objectPath(manifest.Snapshot.SHA256)); err != nil {
+			return protocol.Catalog{}, "", fmt.Errorf("storage: %s names %s, which is not on the shelf: %w",
+				href, manifest.Snapshot.SHA256, ErrCorrupt)
+		}
+		entries = append(entries, protocol.CatalogEntry{
+			ETag:              validator(provider, region, manifest.Snapshot.PublishedAt, manifest.Snapshot.SHA256),
+			Href:              href,
+			LatestPublication: manifest.Snapshot.PublishedAt,
+			Region:            region,
+			Provider:          provider,
+			SchemaVersion:     1,
+		})
+		if manifest.Snapshot.PublishedAt.After(newest) {
+			newest = manifest.Snapshot.PublishedAt
 		}
 	}
 	if len(entries) == 0 {

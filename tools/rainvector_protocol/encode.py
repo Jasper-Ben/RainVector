@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Write a RainVector forecast snapshot payload, without any Go code.
 
 This is the independent implementation of the payload format: it reads the
@@ -34,6 +35,7 @@ import datetime as dt
 import hashlib
 import json
 import math
+import os
 import struct
 import sys
 import zlib
@@ -75,6 +77,11 @@ FIXED_GRID = {
     "yOffset": number(3650.0),
     "ySize": number(-1.0),
 }
+
+
+def instant(stated: str) -> dt.datetime:
+    """One of this format's own timestamps, back to an instant to compare against."""
+    return dt.datetime.strptime(text(stated), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
 
 
 def utc(moment: dt.datetime) -> str:
@@ -190,24 +197,124 @@ def synthetic() -> dict:
     }
 
 
-def from_knmi(forecast_path: str, accumulation_path: str) -> dict:
+def same_grid(forecast: dict, observation: dict) -> None:
+    """Refuse two grids that do not put the same cell at the same place.
+
+    The mask is read by position: a cell of the accumulation stands in for the
+    cell of the forecast at the same row and column. That is only true when the
+    two grids are the same grid, so every field that says where a cell is has to
+    agree, and agree exactly: the two products are published on one grid, so any
+    difference at all is two different grids, however small. This is the rule the
+    Go reader applies to the same pair (internal/provider/knmi: sameMaskGrid), and
+    an independent implementation that let a drifted grid through would be a
+    pairing rule with two answers (ADR 0008).
+    """
+    for field in ("rows", "columns", "pixelRegistration", "displayOrigin", "parPixel",
+                  "dimensionUnits", "crs", "xOffset", "yOffset", "xSize", "ySize"):
+        if forecast[field] != observation[field]:
+            raise SystemExit(
+                f"the accumulation states {field} {observation[field]!r}, the forecast states {forecast[field]!r}: "
+                "a domain mask read by position is only this forecast's mask on this grid")
+
+
+def canonical_crs(grid: dict) -> str:
+    """The grid's CRS as an ordinary PROJ library would read it.
+
+    One published revision of the product states its ellipsoid axes in kilometres and
+    never says so, which PROJ reads as a planet six kilometres across; the Go decoder
+    has learned that quirk, and this script has to reach the same answer. What a payload
+    states must be something a reader can hand to PROJ, because that is what
+    docs/protocol.md tells an independent reader to do — so the archived spelling is
+    written out in the units PROJ assumes, which is the same projection, not a new one.
+    """
+    if grid["crs"] == LEGACY_PROJECTION and grid["dimensionUnits"] == "KM,KM":
+        return CANONICAL_PROJECTION
+    return grid["crs"]
+
+
+def from_knmi(forecast_path: str, accumulation_path: str, listing: str) -> dict:
     """A real pair, read with h5py alone: the same rule Go applies, implemented here."""
+    revisions = read_revisions(listing)
+    forecast_record = listing_record(revisions, listing, forecast_path)
+    observation_record = listing_record(revisions, listing, accumulation_path)
     forecast = read_product(forecast_path)
     observation = read_product(accumulation_path)
-    if forecast["grid"]["rows"] != observation["grid"]["rows"] or \
-            forecast["grid"]["columns"] != observation["grid"]["columns"]:
-        raise SystemExit("the accumulation is on a different grid than the forecast")
+    forecast["grid"]["crs"] = canonical_crs(forecast["grid"])
+    observation["grid"]["crs"] = canonical_crs(observation["grid"])
+    same_grid(forecast["grid"], observation["grid"])
     if len(observation["steps"]) != 1:
         raise SystemExit("the accumulation is not the single five-minute period ending at the forecast")
+    # The mask is only the forecast's own mask if it is the mask of the same five
+    # minutes: an accumulation from another time says where the composite was
+    # looking then, which would exclude cells the forecast does describe, or
+    # claim cells it does not (ADR 0008's exact-time pairing).
+    if observation["steps"][0]["to"] != forecast["reference"]:
+        raise SystemExit(
+            f"the accumulation covers until {observation['steps'][0]['to']}, while the forecast was measured at "
+            f"{forecast['reference']}: pairing needs the accumulation of the period ending at the reference time")
+    if observation["interval"] != forecast["interval"]:
+        raise SystemExit(
+            f"the accumulation states {observation['interval']} to a period while the forecast steps "
+            f"{forecast['interval']}: pairing needs the composite of the same periods the forecast is built from, and "
+            "one that covers a longer stretch says where the radar was looking over a stretch of time rather than for "
+            "the minutes the forecast starts from (ADR 0008)")
 
-    measured = observation["steps"][0]["codes"]
+    # The provider's listing says when each file was made, and the order of those two
+    # moments is part of the pairing. An accumulation created after the forecast file
+    # was assembled cannot be the stretch of sky that forecast started from; one
+    # created before the forecast's own reference time describes weather that had not
+    # happened yet when the file was written, which means the name is not the file
+    # (ADR 0008, and what Go's pairing demands).
+    forecast_created = moment(forecast_record.get("created"), os.path.basename(forecast_path), "creation")
+    observation_created = moment(observation_record.get("created"), os.path.basename(accumulation_path), "creation")
+    if observation_created >= forecast_created:
+        raise SystemExit(
+            f"{os.path.basename(accumulation_path)} was created at {utc(observation_created)}, not before the "
+            f"forecast's {utc(forecast_created)}: the mask would describe the radar after the composite was made")
+    if observation_created < instant(forecast["reference"]):
+        raise SystemExit(
+            f"{os.path.basename(accumulation_path)} was created at {utc(observation_created)}, before the weather "
+            f"it is paired with was measured at {forecast['reference']}: nobody writes an accumulation of minutes "
+            "that have not happened, so this is a stale or misnamed file (ADR 0008, and what Go's pairing demands)")
+
+    analysis = forecast["steps"][0]
+    measured_step = observation["steps"][0]
+    # Before the mask is trusted for anything: the two products have to be measuring
+    # precipitation the same way, or the accumulation is a picture of something else
+    # that happens to carry the right filename (ADR 0008, and what Go's pairing
+    # demands before it will hand over a mask).
+    if (measured_step["scale"], measured_step["offset"]) != (analysis["scale"], analysis["offset"]):
+        raise SystemExit(
+            f"{os.path.basename(accumulation_path)} calibrates with {measured_step['scale']} plus "
+            f"{measured_step['offset']} times the code while the forecast calibrates with {analysis['scale']} plus "
+            f"{analysis['offset']} times the code: these are not two views of one measurement")
+
+    measured = measured_step["codes"]
     # The mask: a cell the accumulation put out of image is one the composite
     # never measured, whatever the forecast stores there (ADR 0008).
     # A cell is excluded when the accumulation holds either of its two
     # "nothing measured here" codes: out of image, or the product's missing
     # value. Both mean the composite never saw the cell.
     excluded = {observation["outOfImage"], observation["missing"]}
-    forecast["covered"] = [[0 if value in excluded else 1 for value in row] for row in measured]
+    # And where the accumulation says it did look, its own measurement has to be the
+    # measurement the forecast starts from. Names, times and listing records can all
+    # agree about a pair and still be about two different files; the cells cannot.
+    covered = []
+    for row, (measured_row, analysis_row) in enumerate(zip(measured, analysis["codes"])):
+        line = []
+        for column, (value, initial) in enumerate(zip(measured_row, analysis_row)):
+            if value in excluded:
+                line.append(0)
+                continue
+            if value != initial or value in {analysis["outOfImage"], analysis["missing"]}:
+                raise SystemExit(
+                    f"{os.path.basename(accumulation_path)} and {os.path.basename(forecast_path)} disagree at row "
+                    f"{row} column {column}: the forecast's first raster says {initial}, the accumulation says "
+                    f"{value}, so whatever the two filenames and the listing records claim, this is not the "
+                    "accumulation the forecast was built from (ADR 0008)")
+            line.append(1)
+        covered.append(line)
+    forecast["covered"] = covered
     forecast["region"] = {
         "dataset": "radar_forecast",
         "datasetVersion": "2.0",
@@ -224,13 +331,16 @@ def from_knmi(forecast_path: str, accumulation_path: str) -> dict:
         "platformUrl": PLATFORM_URL,
         "provider": "KNMI",
         "sources": [
-            source("forecast", "radar_forecast", "2.0", forecast_path),
-            source("domain-mask", "nl_rdr_data_rtcor_5m", "1.0", accumulation_path),
+            source("forecast", "radar_forecast", "2.0", forecast_path, forecast_record),
+            source("domain-mask", "nl_rdr_data_rtcor_5m", "1.0", accumulation_path, observation_record),
         ],
         "transformations": [
             "accumulation depths divided by the forecast interval to interval-average rates",
             "cells the domain mask excludes marked unknown",
-            "the domain mask taken from the five-minute accumulation ending at the reference time",
+            # Word for word what the Go encoder states, because the list is payload
+            # content: two implementations that describe the same work in different
+            # words produce different digests for the same weather.
+            "the domain mask taken from the accumulation ending at the reference time",
         ],
     }
     return forecast
@@ -270,7 +380,6 @@ def read_product(path: str) -> dict:
             scale, offset = affine(text(calibration["calibration_formulas"]))
             missing = int(calibration["calibration_missing_data"][0])
             out_of_image = int(calibration["calibration_out_of_image"][0])
-            missing = int(calibration["calibration_missing_data"][0])
             if grid["displayOrigin"] is None:
                 grid["displayOrigin"] = text(parameter.attrs["DISPLAY_ORIGIN"])
             steps.append({
@@ -314,6 +423,9 @@ def read_product(path: str) -> dict:
 
     return {
         "reference": utc(reference),
+        # The accumulation period the product states for itself, which is what a
+        # pairing question is asked of: nothing here assumes five minutes.
+        "interval": interval,
         "steps": steps,
         "grid": grid,
         "outOfImage": out_of_image,
@@ -325,28 +437,83 @@ IMAGE_NAME = __import__("re").compile(r"image\d+$")
 PRECIP_PARAMETERS = ("PRECIP_[MM]", "ACCUMULATION_[MM]")
 
 
-def source(role: str, dataset: str, version: str, path: str) -> dict:
-    import os  # noqa: PLC0415
+def read_revisions(path: str) -> dict:
+    """The provider's own listing of its files, which is what provenance restates.
 
+    A payload is supposed to say what the provider said about the files its samples
+    came from (ADR 0005), and this script is not the provider. Anything it could
+    invent here — above all a timestamp — would be a provenance lie that nobody
+    downstream could tell from the truth, so a file missing from the listing stops
+    the run instead of falling back to this machine's clock.
+    """
+    try:
+        with open(path) as handle:
+            listing = json.load(handle)
+    except (OSError, ValueError) as failure:
+        raise SystemExit(f"the provider's revision listing {path} cannot be read: {failure}")
+    if not isinstance(listing, dict):
+        raise SystemExit(f"the provider's revision listing {path} is not a mapping of file names")
+    return listing
+
+
+def listing_record(revisions: dict, listing: str, path: str) -> dict:
+    """What the provider's own listing says about one file, or nothing."""
+    name = os.path.basename(path)
+    record = revisions.get(name)
+    if not isinstance(record, dict):
+        raise SystemExit(
+            f"{name} is not in the provider's revision listing {listing}, so its provenance cannot be stated; "
+            "a timestamp this machine inferred from the file would be a provenance lie (ADR 0005)")
+    return record
+
+
+def source(role: str, dataset: str, version: str, path: str, record: dict) -> dict:
+    name = os.path.basename(path)
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
-    # The format names whole seconds, and a file's mtime does not.
-    # What a published payload must state here is the provider's own listing,
-    # which this script has no business inventing; the file's mtime stands in so
-    # the header is complete, and only the body matters for --compare.
-    stamp = utc(dt.datetime.fromtimestamp(int(os.path.getmtime(path)), dt.timezone.utc))
+    size = os.path.getsize(path)
+    if "size" not in record:
+        raise SystemExit(
+            f"the provider's listing gives no size for {name}, so nothing here ties these bytes to the file the "
+            "provider named (ADR 0005)")
+    if int(record["size"]) != size:
+        raise SystemExit(
+            f"{name} is {size} bytes here and {record['size']} in the provider's listing: this is not the file "
+            "the listing describes, and its provenance would be about a different file")
+    created = moment(record.get("created"), name, "creation")
+    modified = moment(record.get("lastModified"), name, "last modification")
+    if created == EPOCH:
+        raise SystemExit(f"the provider's listing dates {name}'s creation as nobody knows when")
+    if created != modified:
+        raise SystemExit(
+            f"{name} was written again at {utc(modified)} after being created at {utc(created)}: the provider "
+            "publishes each file once, so a file with a later stamp is not the file the forecast was measured "
+            "from, whatever its name still says (ADR 0008)")
     return {
-        "bytes": os.path.getsize(path),
-        "created": stamp,
+        "bytes": size,
+        "created": utc(created),
         "dataset": dataset,
         "datasetVersion": version,
-        "file": os.path.basename(path),
-        "lastModified": stamp,
+        "file": name,
+        "lastModified": utc(modified),
         "role": role,
         "sha256": digest.hexdigest(),
     }
+
+
+def moment(stated: str, name: str, what: str) -> dt.datetime:
+    """A provider's timestamp as an instant, in the whole seconds this format states."""
+    try:
+        stamp = dt.datetime.fromisoformat(text(stated))
+    except ValueError:
+        raise SystemExit(f"the provider's listing dates {name} with {stated!r}, which is not an ISO 8601 instant")
+    if stamp.utcoffset() is None:
+        raise SystemExit(f"the provider's listing dates {name}'s {what} without a zone, which this format cannot place")
+    if stamp.microsecond:
+        raise SystemExit(f"the provider's listing dates {name}'s {what} at {stated!r}, finer than this format states")
+    return stamp
 
 
 def parse_time(value) -> dt.datetime:
@@ -479,6 +646,17 @@ def expected(forecast: dict, metadata: dict) -> dict:
     }
 
 
+# The two spellings of the verified projection: how one product revision states it, and
+# what it means in the units PROJ assumes.
+LEGACY_PROJECTION = "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378.14 +b=6356.75 +x_0=0 y_0=0"
+CANONICAL_PROJECTION = "+proj=stere +lat_0=90 +lon_0=0 +lat_ts=60 +a=6378140 +b=6356750 +x_0=0 +y_0=0 +units=km"
+
+# The instant a listing would use for "the provider does not say when".
+EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
+REPOSITORY = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", required=True, help="payload to write")
@@ -487,12 +665,14 @@ def main() -> int:
     parser.add_argument("--accumulation", help="its exact-time accumulation, the domain mask")
     parser.add_argument("--compare", metavar="PAYLOAD",
                         help="after writing, check the body against another payload of the same forecast")
+    parser.add_argument("--revisions", default=os.path.join(REPOSITORY, "testdata", "knmi", "domain-mask-revisions.json"),
+                        help="the provider's revision listing, whose records the payload restates")
     arguments = parser.parse_args()
 
     if bool(arguments.forecast) != bool(arguments.accumulation):
         parser.error("--forecast and --accumulation belong together")
     forecast = (synthetic() if not arguments.forecast
-                else from_knmi(arguments.forecast, arguments.accumulation))
+                else from_knmi(arguments.forecast, arguments.accumulation, arguments.revisions))
     payload, metadata, body = encode(forecast)
     with open(arguments.out, "wb") as handle:
         handle.write(payload)

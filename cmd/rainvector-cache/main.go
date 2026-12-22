@@ -49,6 +49,10 @@ type publishCmd struct {
 	Replaces    string `default:"" help:"The publication time this one supersedes. Defaults to whatever the store points at now."`
 }
 
+// Run publishes one snapshot and prints the two addresses clients will be
+// pointed at. Nothing here starts a service or reads a key: an operator who
+// wants a scheduled publication runs this command from one, so the process that
+// holds provider credentials never answers a stranger's request (ADR 0003).
 func (cmd *publishCmd) Run(host runContext) error {
 	payload, err := cmd.payload()
 	if err != nil {
@@ -64,6 +68,22 @@ func (cmd *publishCmd) Run(host runContext) error {
 	replaces, err := parseTime(cmd.Replaces, "replaces")
 	if err != nil {
 		return err
+	}
+	// Read the payload, and settle what it is, before the store is opened or a
+	// pointer is anywhere near a rename: a cache advertises a snapshot by pointing at
+	// it, so a snapshot this command is about to point clients at has to be one a
+	// client will accept. Publishing a forecast that covers a corner of the domain, or
+	// an hour of the horizon, would leave the latest manifest offering weather that
+	// every client is obliged to refuse — and a command that published it and then
+	// complained would have left the failure on the operator's disk rather than in its
+	// exit status (DESIGN.md 4.1; issue #9's failed publication leaves the previous
+	// forecast intact).
+	opened, err := snapshot.Open(payload)
+	if err != nil {
+		return err
+	}
+	if err := snapshot.KNMIRadarDomain.Check(opened); err != nil {
+		return fmt.Errorf("refusing to publish this payload: %w", err)
 	}
 	store, err := storage.Open(cmd.Root, nil)
 	if err != nil {
@@ -82,10 +102,6 @@ func (cmd *publishCmd) Run(host runContext) error {
 	// when the store's layout does. The region comes from the payload, as every
 	// other fact about it does: this command never lets an operator name a
 	// region the bytes do not describe.
-	opened, err := snapshot.Open(payload)
-	if err != nil {
-		return err
-	}
 	region := opened.Region()
 	reference, err := protocol.ManifestPath(region.Provider, region.ID)
 	if err != nil {
@@ -152,6 +168,10 @@ type serveCmd struct {
 	Prefix  string `default:"" help:"Full path prefix to answer under, including the protocol's own api/v1 segment. Defaults to api/v1, or to the mount path in --base-url with api/v1 inside it."`
 }
 
+// Run serves a store until the process is asked to stop. It reads no key and
+// contacts no provider: everything it can answer was published before it
+// started, which is what lets a cache run on a host with no route to the
+// provider at all (ADR 0003).
 func (cmd *serveCmd) Run(host runContext) error {
 	prefix, err := cmd.prefix()
 	if err != nil {
@@ -160,11 +180,20 @@ func (cmd *serveCmd) Run(host runContext) error {
 	if err := cmd.checkTransport(); err != nil {
 		return err
 	}
-	base, err := storage.BaseURL(cmd.BaseURL)
-	if err != nil {
-		return err
+	// No --base-url is a cache that has not been told where it is reachable,
+	// which is the normal state for a private HTTP upstream behind a proxy that
+	// terminates TLS (ADR 0004) and for every test here. It is allowed: the
+	// documents then state relative addresses only, which is all a client needs
+	// and nothing a deployment address can contradict.
+	options := &storage.Options{}
+	if cmd.BaseURL != "" {
+		base, err := storage.BaseURL(cmd.BaseURL)
+		if err != nil {
+			return err
+		}
+		options.BaseURL = base
 	}
-	store, err := storage.Open(cmd.Root, &storage.Options{BaseURL: base})
+	store, err := storage.Open(cmd.Root, options)
 	if err != nil {
 		return err
 	}
@@ -280,6 +309,31 @@ func parseTime(value, flag string) (time.Time, error) {
 	return at.UTC(), nil
 }
 
+// pruneCmd reclaims the objects no forecast on offer needs any more. It is a command
+// rather than a background job because an operator should decide when a cache is
+// allowed to forget: a deployment runs it on a schedule, the way it would configure a
+// bucket's lifecycle rule, and a cache that deletes on its own initiative is a cache
+// nobody can reason about during an outage (ADR 0005; DESIGN.md: retention).
+type pruneCmd struct {
+	Root string `required:"" type:"path" help:"Store directory to reclaim objects from."`
+}
+
+func (cmd *pruneCmd) Run(host runContext) error {
+	store, err := storage.Open(cmd.Root, nil)
+	if err != nil {
+		return err
+	}
+	removed, err := store.Prune()
+	if err != nil {
+		return err
+	}
+	for _, one := range removed {
+		fmt.Fprintf(host.stdout, "removed=%s\n", one)
+	}
+	fmt.Fprintf(host.stdout, "pruned=%d\n", len(removed))
+	return nil
+}
+
 // runContext carries the host's stdout to commands: Kong binds it by its
 // concrete type, keeping main() honest about where output goes.
 type runContext struct{ stdout io.Writer }
@@ -288,6 +342,7 @@ func run(args []string, stdout io.Writer) error {
 	var cli struct {
 		Publish publishCmd `cmd:"" help:"Publish one forecast snapshot into a cache store."`
 		Serve   serveCmd   `cmd:"" help:"Serve a cache store's catalog, manifests and payloads."`
+		Prune   pruneCmd   `cmd:"" help:"Reclaim stored objects no manifest names any more."`
 	}
 	parser, err := kong.New(&cli,
 		kong.Name("rainvector-cache"),

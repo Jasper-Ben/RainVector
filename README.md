@@ -54,7 +54,7 @@ go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
   --snapshot ~/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz
 ```
 
-A refresh that finds nothing new revalidates what is installed with one conditional request and leaves the reported age alone; a cache that is unreachable, incompatible, oversized or corrupt never replaces a usable local copy. Which source a refresh used is fixed by which flags you give it — `--cache` and a KNMI key are mutually exclusive, and a failure never switches sources on its own.
+A refresh that finds nothing new revalidates what is installed with one conditional request and leaves the reported age alone; a cache that is unreachable, incompatible, oversized or corrupt never replaces a usable local copy. A refresh also never installs a forecast measured *earlier* than the one already installed, whoever published it: a late arrival or a stale mirror cannot make your forecast older, and the answer says `keeping` with the reason instead. Pointing `--cache` at a different operator leaves that other operator's payload files in the directory untouched, and sends them no validator they did not issue. Which source a refresh used is fixed by which flags you give it — `--cache` and a KNMI key are mutually exclusive, and a failure never switches sources on its own.
 
 A cache is a directory and a process, and both halves are this repository ([`docs/protocol.md`](docs/protocol.md) is the contract between them). Publishing reads a forecast pair the way `trip` does and writes one immutable payload plus the pointer that names it:
 
@@ -68,9 +68,13 @@ go run ./cmd/rainvector-cache publish --root /var/lib/rainvector-cache --payload
 
 go run ./cmd/rainvector-cache serve --root /var/lib/rainvector-cache --listen 127.0.0.1:8080
 go run ./cmd/rainvector refresh --cache http://127.0.0.1:8080
+
+# and reclaim disk on a schedule: objects no manifest names, once the grace period that
+# kept them reachable after they were replaced has run out (docs/protocol.md: retention)
+go run ./cmd/rainvector-cache prune --root /var/lib/rainvector-cache
 ```
 
-Serving beyond loopback requires `--base-url https://cache.example`, which is also the address the cache's own documents name; a plain HTTP cache answers only loopback requests. The store never deletes an object, because the protocol's retention rule is easier to keep by never taking the licence to break it.
+Serving beyond loopback requires `--base-url https://cache.example`, which is also the address the cache's own documents name; a plain HTTP cache answers only loopback requests. The store deletes nothing on its own initiative: an object leaves the shelf only when `prune` runs and the store's own expiry promises say nobody can still ask for it.
 
 It recommends a departure only when the forecast covers that candidate's whole trip, ranking the fully covered ones by rain depth, then wet duration, then earliest departure. Candidates with gaps stay listed as partial and are never ranked as dry, and if none is fully covered the answer says so instead of naming a winner. The answer also reports the snapshot's age, the span it predicts and the span it measured, so you can see which candidates ran past the end of the forecast and which rested on rain that had already fallen. `--stale-after` (15 minutes by default, provisional) marks an old snapshot; a stale one that still covers every candidate can still carry a recommendation. A window needing more than 1000 candidates is refused with the spacing to ask for instead of being shortened.
 

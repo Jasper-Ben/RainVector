@@ -200,9 +200,18 @@ func (m *Manifest) Check(provider, region string) error {
 		return fmt.Errorf("protocol: the snapshot hashes to %s but points at %q: %w",
 			m.Snapshot.SHA256, m.Snapshot.Href, ErrIncompatible)
 	}
-	if m.Snapshot.BodySHA256 != "" && !isDigest(m.Snapshot.BodySHA256) {
+	// The body digest is what a client checks the samples against rather than the
+	// file's, and the length the inflated stream must have: a manifest without one
+	// is a document whose promises cannot be checked, not a weaker promise.
+	if m.Snapshot.BodySHA256 == "" {
+		return fmt.Errorf("protocol: the manifest states no body digest: %w", ErrIncompatible)
+	}
+	if !isDigest(m.Snapshot.BodySHA256) {
 		return fmt.Errorf("protocol: the body digest %q is not a content digest: %w",
 			m.Snapshot.BodySHA256, ErrIncompatible)
+	}
+	if m.Snapshot.BodyBytes <= 0 {
+		return fmt.Errorf("protocol: the snapshot declares %d body bytes: %w", m.Snapshot.BodyBytes, ErrIncompatible)
 	}
 	if m.Snapshot.Steps <= 0 || m.Snapshot.Steps > snapshot.MaxSteps {
 		return fmt.Errorf("protocol: the snapshot declares %d steps: %w", m.Snapshot.Steps, ErrIncompatible)
@@ -244,11 +253,15 @@ func Resolve(base *url.URL, reference string) (*url.URL, error) {
 		return nil, fmt.Errorf("protocol: %q carries credentials", reference)
 	}
 	if candidate.Scheme != "" || candidate.Host != "" {
-		if candidate.Scheme != base.Scheme || candidate.Host != base.Host {
-			return nil, fmt.Errorf("protocol: %q points at %s//%s, not the configured %s//%s",
-				reference, candidate.Scheme, candidate.Host, base.Scheme, base.Host)
-		}
-	} else {
+		// Relative only, whatever the host it names: ADR 0004 makes references
+		// relative so a deployment can be mounted, moved or proxied without
+		// asking every document it serves to be rewritten, and a reference that
+		// spells out an origin also spells out a host this operator may no
+		// longer control. Even a same-origin absolute URL is refused, because the
+		// moment one is accepted a cache can pin a path that walks out from
+		// under the prefix its own base was configured with.
+		return nil, fmt.Errorf("protocol: %q names an origin; this protocol addresses a cache by relative reference, under %s",
+			reference, base.String())
 	}
 	if candidate.RawQuery != "" || candidate.Fragment != "" {
 		return nil, fmt.Errorf("protocol: %q carries a query or fragment, and a forecast address never needs one", reference)

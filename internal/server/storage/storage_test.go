@@ -574,3 +574,178 @@ func tinyForecast() *snapshot.Forecast {
 		},
 	}
 }
+
+// TestPublishingAnOlderForecastIsRefused is the publisher's half of the rule
+// that a machine's forecast never gets older by accident (issue #1 story 51).
+// The client-side guard cannot catch every case: a client that was offline while
+// a stale publication went up has nothing installed to compare against, so the
+// reference time has to be refused where it is created.
+func TestPublishingAnOlderForecastIsRefused(t *testing.T) {
+	store := openTestStore(t)
+	// The reference time tinyForecast states, and the publication times below.
+	at := time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC)
+	if _, err := publish(t, store, tinyPayload(t, nil), at, time.Time{}); err != nil {
+		t.Fatalf("first publication: %v", err)
+	}
+	manifest, _, err := store.Manifest("knmi", "nl")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	older := tinyPayload(t, func(forecast *snapshot.Forecast) {
+		forecast.ReferenceTime = forecast.ReferenceTime.Add(-time.Hour)
+		for index := range forecast.Steps {
+			forecast.Steps[index].From = forecast.Steps[index].From.Add(-time.Hour)
+			forecast.Steps[index].To = forecast.Steps[index].To.Add(-time.Hour)
+		}
+	})
+	_, err = publish(t, store, older, at.Add(time.Hour), time.Time{})
+	if err == nil {
+		t.Fatal("a forecast measured an hour earlier than the published one was accepted")
+	}
+	if !strings.Contains(err.Error(), "backwards") {
+		t.Errorf("the failure names the wrong problem: %v", err)
+	}
+	after, _, err := store.Manifest("knmi", "nl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Snapshot.SHA256 != manifest.Snapshot.SHA256 {
+		t.Error("the rejected publication moved the pointer anyway")
+	}
+
+	// The same reference time stays publishable: that is a corrected file for a
+	// forecast already named, which story 52 asks the cache to accept.
+	correction := tinyPayload(t, func(forecast *snapshot.Forecast) {
+		code := uint16(9)
+		forecast.Steps[1].Values = func() ([]uint16, error) {
+			return []uint16{code, code, code, code, code, code}, nil
+		}
+	})
+	if _, err := publish(t, store, correction, at.Add(2*time.Hour), time.Time{}); err != nil {
+		t.Errorf("a correction of the same reference time was refused: %v", err)
+	}
+}
+
+// TestAPointerWhoseObjectIsGoneIsCorrupt: a manifest that 404s on the payload it
+// names sends a client to dig up the difference itself, where it cannot tell a
+// hole in this cache from a region with no forecast. The cache says so instead,
+// which every client already reads as "keep what you have" (docs/protocol.md).
+func TestAPointerWhoseObjectIsGoneIsCorrupt(t *testing.T) {
+	root := t.TempDir()
+	store, err := Open(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC)
+	published, err := publish(t, store, tinyPayload(t, nil), at, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "objects", published.Snapshot.SHA256+protocol.ObjectExt)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := store.Manifest("knmi", "nl"); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("answering with a manifest whose payload is gone: %v, want ErrCorrupt", err)
+	}
+	if _, _, err := store.Catalog(); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("listing a region whose payload is gone: %v, want ErrCorrupt", err)
+	}
+}
+
+// TestAStoreWithAHoleStillOpens is what makes a missing object recoverable: a
+// store that refused to open would refuse both the republish that heals it and
+// the 503 that tells clients to keep what they hold. The hole is reported where a
+// client asks, not at the door (docs/protocol.md: status codes).
+func TestAStoreWithAHoleStillOpens(t *testing.T) {
+	root := t.TempDir()
+	store, err := Open(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := publish(t, store, tinyPayload(t, nil), time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := filepath.Join(root, "objects", published.Snapshot.SHA256+protocol.ObjectExt)
+	if err := os.Remove(object); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(root, nil)
+	if err != nil {
+		t.Fatalf("a store with a hole refused to open, which would make it unrecoverable: %v", err)
+	}
+	if _, _, err := reopened.Manifest("knmi", "nl"); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("the hole was not reported where a client asks: %v", err)
+	}
+
+	// And the same payload can be published again, which is how an operator heals
+	// it: the store must not treat its own pointer as a reason to refuse.
+	if _, err := publish(t, reopened, tinyPayload(t, nil), time.Date(2026, 12, 13, 7, 5, 0, 0, time.UTC), time.Time{}); err != nil {
+		t.Errorf("republishing the missing object was refused: %v", err)
+	}
+	if _, _, err := reopened.Manifest("knmi", "nl"); err != nil {
+		t.Errorf("the store is still short of the forecast it points at: %v", err)
+	}
+}
+
+// TestConcurrentPublishersCannotMoveTheReferenceBackwards is the lock's purpose:
+// two publishers that both read one pointer can both decide they are newer, and the
+// one holding older weather must not be the one that renames last. The invariant is
+// checked after every round rather than assumed from the order the goroutines ran,
+// so the test says nothing about scheduling and everything about ordering
+// (ADR 0005; issue #1 story 51).
+func TestConcurrentPublishersCannotMoveTheReferenceBackwards(t *testing.T) {
+	store := openTestStore(t)
+	at := time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC)
+	newer := tinyPayload(t, nil)
+	older := tinyPayload(t, func(forecast *snapshot.Forecast) {
+		forecast.ReferenceTime = forecast.ReferenceTime.Add(-time.Hour)
+		for index := range forecast.Steps {
+			forecast.Steps[index].From = forecast.Steps[index].From.Add(-time.Hour)
+			forecast.Steps[index].To = forecast.Steps[index].To.Add(-time.Hour)
+		}
+	})
+	if _, err := publish(t, store, newer, time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	for round := 0; round < 8; round++ {
+		manifest, _, err := store.Manifest("knmi", "nl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := manifest.Snapshot.UpdatedFrom
+
+		var writers sync.WaitGroup
+		writers.Add(2)
+		go func() {
+			defer writers.Done()
+			// The older payload is refused, or finds itself already there; either
+			// answer is the store declining to make the forecast older.
+			if _, err := publish(t, store, older, at.Add(time.Duration(round)*time.Minute), time.Time{}); err != nil &&
+				!errors.Is(err, ErrNothingNew) && !strings.Contains(err.Error(), "backwards") {
+				t.Errorf("round %d: publishing the older forecast: %v", round, err)
+			}
+		}()
+		go func() {
+			defer writers.Done()
+			if _, err := publish(t, store, newer, at.Add(time.Duration(round)*time.Minute), time.Time{}); err != nil &&
+				!errors.Is(err, ErrNothingNew) {
+				t.Errorf("round %d: publishing the newer forecast: %v", round, err)
+			}
+		}()
+		writers.Wait()
+
+		after, _, err := store.Manifest("knmi", "nl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Snapshot.UpdatedFrom.Before(before) {
+			t.Fatalf("round %d: concurrent publication moved the reference time from %s to %s",
+				round, before.UTC().Format(time.RFC3339), after.Snapshot.UpdatedFrom.UTC().Format(time.RFC3339))
+		}
+	}
+}

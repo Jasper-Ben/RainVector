@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/Jasper-Ben/RainVector/internal/geo"
 )
 
 // TestOpenKeepsTheBytesItWasGiven: a snapshot is a fixed set of bytes, not a
@@ -132,4 +134,34 @@ func sum(raw []byte) []byte {
 
 func sumEqual(a, b []byte) bool {
 	return string(sum(a)) == string(sum(b))
+}
+
+// TestProjectionStringIsWhatPROJReads: the archived descriptor states its ellipsoid
+// axes in kilometres and never says so, which an ordinary PROJ reads as a planet six
+// kilometres across. The statement is normalized into the units PROJ assumes — the same
+// projection, spelled so that a reader which knows nothing about the archive can use it
+// — and a descriptor that already says what it means is left exactly as it is.
+func TestProjectionStringIsWhatPROJReads(t *testing.T) {
+	archived := Geometry{
+		Proj4:    legacyProjection,
+		DimUnits: "KM,KM",
+	}
+	got := archived.ProjectionString()
+	if got == legacyProjection {
+		t.Fatal("the archived descriptor was handed on unchanged, so every PROJ reader would place the grid on a six-kilometre planet")
+	}
+	if !strings.Contains(got, "+a=6378140") || !strings.Contains(got, "+units=km") {
+		t.Errorf("the normalized descriptor reads %q", got)
+	}
+	if _, err := geo.PolarStereographicFromProj4(got); err != nil {
+		t.Errorf("the normalized descriptor is not a projection this repository can build: %v", err)
+	}
+	if _, err := archived.projection(); err != nil {
+		t.Errorf("the archived grid no longer builds a projection: %v", err)
+	}
+
+	written := Geometry{Proj4: canonicalProjection, DimUnits: "KM,KM"}
+	if again := written.ProjectionString(); again != canonicalProjection {
+		t.Errorf("a descriptor that already says what it means was rewritten as %q", again)
+	}
 }

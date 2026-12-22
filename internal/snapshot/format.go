@@ -100,6 +100,15 @@ type Grid struct {
 	YSize          Decimal `json:"ySize"`
 }
 
+// The two roles a payload's provenance may give a file: the forecast whose rasters
+// became these samples, and the accumulation whose out-of-image cells became the
+// mask. Exactly one file may claim the first role (see checkSources), because it is
+// the file a later reader is asked to check the snapshot against.
+const (
+	RoleForecast   = "forecast"
+	RoleDomainMask = "domain-mask"
+)
+
 // Step is one forecast interval of the payload and the arithmetic that turns
 // its codes into a rate in mm/h: value = code·scale + offset.
 //

@@ -34,9 +34,11 @@ func GreatCircleMetres(lat1, lon1, lat2, lon2 float64) float64 {
 type PolarStereographic struct {
 	ecc          float64 // first eccentricity of the ellipsoid
 	lon0         float64 // reference longitude, radians
+	latTS        float64 // the parallel where the scale is true, radians
 	x0, y0       float64 // false easting and northing, metres
 	k            float64 // rho = k * t(phi), metres
 	unitsPerUnit float64 // metres per CRS unit (1000 for a +units=km CRS)
+	semiMajor    float64 // the +a as written, whatever unit that was
 }
 
 // PolarStereographicFromProj4 parses a PROJ.4 string such as the one stored in
@@ -107,11 +109,33 @@ func PolarStereographicFromProj4(proj4 string) (*PolarStereographic, error) {
 	return &PolarStereographic{
 		ecc:          ecc,
 		lon0:         lon0,
+		latTS:        latTS,
+		semiMajor:    a,
 		x0:           x0,
 		y0:           y0,
 		k:            rhoTS / ts,
 		unitsPerUnit: perMetre,
 	}, nil
+}
+
+// SemiMajor reports the semimajor axis this projection's coordinates are scaled by,
+// in the unit those coordinates come out in. It is the projection's scale: the
+// eccentricity says only what shape the earth has, and halving both axes leaves the
+// shape untouched while halving every distance.
+func (p *PolarStereographic) SemiMajor() float64 { return p.semiMajor / p.unitsPerUnit }
+
+// OutputUnit names the linear unit this projection's own coordinates come out in,
+// which is not always the unit its string declares. A PROJ string states its axes in
+// metres unless `+units` rescales them, and everything the projection emits is
+// derived from the semimajor axis — so a file that states `+a=6378.14` with no
+// `+units` at all, which is one way KNMI's grid metadata has been published, emits
+// kilometres, while `+a=6378137 +units=m` emits metres. What is being asked here is
+// the unit of the numbers, not the intent behind the string.
+func (p *PolarStereographic) OutputUnit() string {
+	if p.semiMajor/p.unitsPerUnit < 100_000 {
+		return "km"
+	}
+	return "m"
 }
 
 // Units names the linear unit of the CRS this projection was built for.
@@ -121,6 +145,27 @@ func (p *PolarStereographic) Units() string {
 	}
 	return "km"
 }
+
+// StandardParallel reports the latitude in degrees whose scale is true, the
+// +lat_ts this projection was built with.
+func (p *PolarStereographic) StandardParallel() float64 { return p.latTS * 180 / math.Pi }
+
+// CentralMeridian reports the longitude in degrees this projection's north lies
+// along, the +lon_0 it was built with.
+func (p *PolarStereographic) CentralMeridian() float64 { return p.lon0 * 180 / math.Pi }
+
+// FalseEasting and FalseNorthing report the +x_0 and +y_0 the projection was built
+// with, in CRS units: where the projection's own origin sits in the coordinates it
+// emits. They matter for the same reason the ellipsoid does — the numbers beside them
+// stay self-consistent while everything they place moves elsewhere.
+func (p *PolarStereographic) FalseEasting() float64  { return p.x0 / p.unitsPerUnit }
+func (p *PolarStereographic) FalseNorthing() float64 { return p.y0 / p.unitsPerUnit }
+
+// Eccentricity reports the first eccentricity of the ellipsoid the projection was
+// built on. It is how an ellipsoid is recognised after a file has written its axes
+// in metres, or in kilometres, or rounded to two decimals, which is what the
+// published files do.
+func (p *PolarStereographic) Eccentricity() float64 { return p.ecc }
 
 // Forward returns the easting and northing, in CRS units, of a WGS84 position
 // given in degrees.
@@ -260,6 +305,13 @@ func parseNumber(key, raw string) (float64, error) {
 	value, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
 		return 0, fmt.Errorf("geo: +%s=%q is not a number", key, raw)
+	}
+	// A number that is not finite is not a place. `NaN` parses, and every test that a
+	// coordinate, an axis or an origin is this domain's is a subtraction and a
+	// comparison — and NaN compares false against everything, so it slips past them
+	// all and the projection goes on to answer NaN for every address on earth.
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("geo: +%s=%q is not a finite number", key, raw)
 	}
 	return value, nil
 }
