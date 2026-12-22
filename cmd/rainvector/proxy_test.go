@@ -4,10 +4,8 @@ package main
 
 import (
 	"bytes"
-	"crypto/tls"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -342,13 +340,10 @@ func servePrivateCache(t *testing.T, root, mount, user string, one publication) 
 		t.Fatalf("the deployment's upstream is not answering in the clear on a private address: %s", cache.address())
 	}
 	door := frontDoor(t, user, frontPassword, mount, cache.address())
-	server := httptest.NewUnstartedServer(door.around)
 	// The certificate is the package authority's, valid for this machine's address:
 	// a private cache with no publicly known name, which is what a home deployment
 	// is, and the reason the client is told to trust that authority by name.
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{theAuthority.certificate}}
-	server.StartTLS()
-	t.Cleanup(server.Close)
+	server := serveTrusted(t, door.around)
 
 	address, err := protocol.Address(server.URL + mount + "/")
 	if err != nil {

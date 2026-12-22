@@ -222,7 +222,9 @@ func startPublished(t *testing.T, root string, inTheClear bool, publications ...
 	var server *httptest.Server
 	if inTheClear {
 		server = httptest.NewServer(watched.around(handler))
+		t.Cleanup(server.Close)
 	} else {
+		// serveTrusted registers its own cleanup.
 		server = serveTrusted(t, watched.around(handler))
 	}
 	cache := &servedCache{t: t, root: root, store: store, server: server, log: watched}

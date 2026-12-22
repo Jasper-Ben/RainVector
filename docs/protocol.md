@@ -98,10 +98,12 @@ A proxy forwards what it is given, so an ingress has to be told to drop the head
 way the nginx block above does with `proxy_set_header`. ingress-nginx has no first-class
 annotation for it: the way is
 `nginx.ingress.kubernetes.io/configuration-snippet: 'proxy_set_header Authorization
-"";'`, which the controller ignores unless its ConfigMap sets
-`allow-snippet-annotations: "true"`, and which the project itself rates a Critical-risk
-annotation, because it injects raw nginx configuration into the location. Ask for it
-only where that is an accepted risk — a proxy in front that is configured to strip the
+"";'`, which needs two ConfigMap settings before it does anything: the controller
+ignores snippets unless `allow-snippet-annotations: "true"`, and it rates this one
+Critical risk, above the High ceiling it enforces by default, so
+`annotations-risk-level` has to be raised as well
+([the controller's own note on both](https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/configmap/#annotations-risk-level)).
+Ask for it only where that is an accepted risk — a proxy in front that is configured to strip the
 header needs no snippet at all. Nothing the client does depends on any of this: its
 credential is offered to the address it was configured with and to nothing else,
 whatever the proxy then does with it. But ADR 0004 says authentication ends at the

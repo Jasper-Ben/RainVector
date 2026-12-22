@@ -234,6 +234,29 @@ func (m *Manifest) Check(provider, region string) error {
 	return nil
 }
 
+// showReference is what a refused reference may be said out loud. The text a cache put
+// in a document is not a secret of ours, but the reason for refusing one is often that
+// it carries a password or a token, and an error travels to stderr, where anyone who can
+// read the screen can read it (DESIGN.md 8). So the path and the host survive — they are
+// what an operator needs to spot a cache mounted under the wrong name — and the
+// credentials and the query do not.
+func showReference(reference string) string {
+	candidate, err := url.Parse(reference)
+	if err != nil {
+		return "a reference that cannot be parsed"
+	}
+	shown := candidate.EscapedPath()
+	if candidate.User != nil {
+		shown = "<credentials>@" + candidate.Host + shown
+	} else if candidate.Host != "" {
+		shown = candidate.Host + shown
+	}
+	if shown == "" {
+		return "an empty path"
+	}
+	return shown
+}
+
 // Resolve turns a reference a cache handed over into a URL on this cache and
 // nothing else: no other scheme, no other host, no path outside the base, no
 // query. A cache holds no data and has no reason to point anywhere else, so a
@@ -244,13 +267,14 @@ func Resolve(base *url.URL, reference string) (*url.URL, error) {
 	}
 	candidate, err := url.Parse(reference)
 	if err != nil {
-		return nil, fmt.Errorf("protocol: %q is not a reference: %w", reference, err)
+		return nil, fmt.Errorf("protocol: a reference that cannot even be parsed was offered under %s", base)
 	}
 	if candidate.Opaque != "" || strings.HasPrefix(reference, "//") {
-		return nil, fmt.Errorf("protocol: %q is not an addressable reference", reference)
+		return nil, fmt.Errorf("protocol: %s is not an addressable reference", showReference(reference))
 	}
 	if candidate.User != nil {
-		return nil, fmt.Errorf("protocol: %q carries credentials", reference)
+		return nil, fmt.Errorf("protocol: %s carries credentials, which are configured beside an address, never inside it",
+			showReference(reference))
 	}
 	if candidate.Scheme != "" || candidate.Host != "" {
 		// Relative only, whatever the host it names: ADR 0004 makes references
@@ -260,17 +284,18 @@ func Resolve(base *url.URL, reference string) (*url.URL, error) {
 		// longer control. Even a same-origin absolute URL is refused, because the
 		// moment one is accepted a cache can pin a path that walks out from
 		// under the prefix its own base was configured with.
-		return nil, fmt.Errorf("protocol: %q names an origin; this protocol addresses a cache by relative reference, under %s",
-			reference, base.String())
+		return nil, fmt.Errorf("protocol: %s names an origin; this protocol addresses a cache by relative reference, under %s",
+			showReference(reference), base.String())
 	}
 	if candidate.RawQuery != "" || candidate.Fragment != "" {
-		return nil, fmt.Errorf("protocol: %q carries a query or fragment, and a forecast address never needs one", reference)
+		return nil, fmt.Errorf("protocol: %s carries a query or fragment, and a forecast address never needs one",
+			showReference(reference))
 	}
 	// A derived address never needs to climb out of the directory it was given,
 	// and cleaning a path that does would hide where it ended up.
 	for _, segment := range strings.Split(candidate.Path, "/") {
 		if segment == ".." {
-			return nil, fmt.Errorf("protocol: %q reaches outside the cache's own directory", reference)
+			return nil, fmt.Errorf("protocol: %s reaches outside the cache's own directory", showReference(reference))
 		}
 	}
 	// Resolution happens on the escaped spellings, and the answer keeps both: a base
@@ -280,7 +305,7 @@ func Resolve(base *url.URL, reference string) (*url.URL, error) {
 	escaped := join(base.EscapedPath(), candidate.EscapedPath())
 	plain, err := url.PathUnescape(escaped)
 	if err != nil {
-		return nil, fmt.Errorf("protocol: %q resolves to a path that cannot be spelled: %v", reference, err)
+		return nil, fmt.Errorf("protocol: %s resolves to a path that cannot be spelled: %v", showReference(reference), err)
 	}
 	// A copy rather than the caller's base: this is a new address, and the base the
 	// operator configured stays as it was spelled.

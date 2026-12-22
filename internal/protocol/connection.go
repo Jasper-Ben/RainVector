@@ -98,17 +98,14 @@ func (c *Client) Test(ctx context.Context, want snapshot.Region) (*Report, error
 		return nil, fmt.Errorf("protocol: %s lists %s/%s at a reference this client cannot use (%v): %w",
 			c.Base, want.Provider, want.ID, err, ErrIncompatible)
 	}
-	// The identifier rule in CheckVersions is what keeps this from ever failing:
-	// names that cannot be addressed were refused with the rest of the document.
-	reference, err := ManifestPath(want.Provider, want.ID)
+	// This is the address a refresh would derive, so asking for it is asking the same
+	// question the refresh will ask. The names were validated with the rest of the
+	// document, and the base was validated when the client was made, so there is
+	// nothing left here that can fail; the error is the invariant's receipt.
+	wanted, err := c.ManifestAddress(want.Provider, want.ID)
 	if err != nil {
-		return nil, fmt.Errorf("protocol: %s lists %s/%s, which this protocol cannot address (%v): %w",
-			c.Base, want.Provider, want.ID, err, ErrIncompatible)
-	}
-	wanted, err := c.Resolve(reference)
-	if err != nil {
-		return nil, fmt.Errorf("protocol: %s is not an address this client can protect (%v): %w",
-			c.Base, err, ErrIncompatible)
+		return nil, fmt.Errorf("protocol: %s lists %s/%s, where this client cannot address a manifest at all (%v): %w",
+			c.Base, want.Provider, want.ID, bare(err), ErrIncompatible)
 	}
 	if listed.String() != wanted.String() {
 		return nil, fmt.Errorf("protocol: %s lists %s/%s at %s, where its manifest for that pair is at %s: %w",

@@ -12,6 +12,10 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
+// aSecret stands in for anything a hostile catalog could put in a reference that this
+// program must not repeat: a password, a token, the query of a signed URL.
+const aSecret = "sunny-afternoon-not-for-stderr"
+
 // A connection test is one question — "would a refresh work here?" — answered
 // before a traveler commits to a cache (DESIGN.md 4.3.1, issue #1 story 35). It
 // asks for the catalog and nothing else: the catalog is what a cache derives from
@@ -160,6 +164,20 @@ func TestAConnectionTestSaysWhetherTheRegionWantedIsServed(t *testing.T) {
 			},
 			wants: "reference",
 		},
+		{
+			// A refused reference is a reference that may be carrying somebody's
+			// password, and what is said about it ends up on stderr, where whoever can
+			// read the screen can read it too (DESIGN.md 8). So the answer names the
+			// host and the path, which is what tells an operator a mount is crossed,
+			// and leaves the credential out.
+			name: "a listing that carries a password",
+			catalog: func() *Catalog {
+				catalog := goodCatalog()
+				catalog.Forecasts[0].Href = "https://traveller:" + aSecret + "@someone.elses.cache/api/v1/forecasts/knmi/nl/latest.json"
+				return catalog
+			},
+			wants: "credentials",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server, _ := testCache(t, func(w http.ResponseWriter, r *http.Request) {
@@ -181,6 +199,9 @@ func TestAConnectionTestSaysWhetherTheRegionWantedIsServed(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), test.wants) {
 				t.Errorf("the failure does not name %q: %v", test.wants, err)
+			}
+			if strings.Contains(err.Error(), aSecret) {
+				t.Errorf("the refusal repeated a password out of the catalog: %v", err)
 			}
 		})
 	}

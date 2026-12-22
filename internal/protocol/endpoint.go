@@ -128,12 +128,13 @@ func bare(err error) error {
 // is. Credentials never arrive inside the address, which Address refuses
 // outright; they are supplied beside it, from protected configuration.
 //
-// They are never offered over plaintext at all, which is what NewClient refuses: a
-// deployment with a front door has an HTTPS address by ADR 0004, and the plaintext
-// that Address does allow is this machine's own number, where there is no front
-// door to answer. Sniffing even that wire takes privileges — CAP_NET_RAW in a
-// container sharing a host network, for one — which reading the 0600 file this came
-// from does not.
+// Nor is there a plaintext wire to offer them on, because Address admits no such
+// address: every cache is reached over TLS, this machine's own port included, since
+// the one plaintext hop in a deployment is between a proxy and the cache behind it
+// (ADR 0004) and this program is never on it. So the wire a credential travels is a
+// wire with a certificate on it, and sniffing it takes the privileges that implies —
+// CAP_NET_RAW in a container sharing a host network, for one — which reading the 0600
+// file this came from does not.
 type Credential struct {
 	User     string
 	Password string
