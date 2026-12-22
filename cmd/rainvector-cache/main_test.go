@@ -4,11 +4,20 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -247,6 +256,49 @@ func TestServeRefusesToAnswerTheInternetInPlaintext(t *testing.T) {
 	}
 }
 
+// serveOverTLS answers a cache handler over the TLS every cache address must carry
+// (docs/protocol.md: Addresses). The certificate is made for this machine's own address
+// under an authority that exists for this test alone, and the operating system is told
+// about it the ordinary way — a file named by SSL_CERT_FILE, which Go reads once per
+// process and keeps. That is why this lives here rather than in a helper: this is the
+// one test in this package that speaks TLS, so it is also the one that decides what the
+// process will trust, and it says so where the choice is visible.
+func serveOverTLS(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("no key for the test authority: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(20261222),
+		Subject:               pkix.Name{CommonName: "RainVector test cache"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("the test certificate could not be made: %v", err)
+	}
+	file := filepath.Join(t.TempDir(), "cache-authority.pem")
+	if err := os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", file)
+
+	server := httptest.NewUnstartedServer(handler)
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}}}
+	server.StartTLS()
+	return server
+}
+
 // TestServedCacheAnswersAClientEndToEnd is issue #9's publication requirement in
 // one test: publish the region's whole horizon into a store, serve it, and let a
 // client walk the catalog to a payload it can evaluate. Every promise the
@@ -258,9 +310,7 @@ func TestServedCacheAnswersAClientEndToEnd(t *testing.T) {
 	if err := run(publishArgs(t, root, outagePair()), &stdout); err != nil {
 		t.Fatalf("publish: %v\n%s", err, stdout.String())
 	}
-	handler := distribution.New(openStore(t, root))
-	handler.Logf = func(format string, args ...any) { t.Logf("cache: "+format, args...) }
-	server := httptest.NewServer(handler)
+	server := serveOverTLS(t, distribution.New(openStore(t, root)))
 	defer server.Close()
 
 	client, err := protocol.NewClient(server.URL, protocol.Credential{})

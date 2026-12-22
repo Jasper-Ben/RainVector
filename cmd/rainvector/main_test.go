@@ -4,8 +4,20 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"fmt"
 	"go/parser"
 	"go/token"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,6 +27,111 @@ import (
 )
 
 const testdata = "../../testdata/knmi/"
+
+// The certificate every cache in this package answers with, and the file that tells
+// the operating system to vouch for it. A cache is reached over TLS and nowhere else,
+// so a test cache has to be verifiable by the ordinary verifier rather than by
+// anything this program arranges — and Go reads the trust store once per process,
+// which is why it is settled here, before any test has made a request, rather than
+// inside a test that happens to run first.
+//
+// A child process re-executing this binary inherits the authority through testCAEnv.
+// The one run that has to meet a certificate nothing vouches for says so with
+// untrustedEnv, which is honoured right here, where the trust store is decided, rather
+// than by a test that would find the roots already loaded.
+const (
+	testCAEnv    = "RAINVECTOR_TEST_CA"
+	untrustedEnv = "RAINVECTOR_TEST_UNTRUSTED"
+)
+
+// theAuthority is filled in by TestMain in the process that starts the tests; a child
+// needs no key, only the file its parent pointed at.
+var theAuthority *certificateAuthority
+
+func TestMain(m *testing.M) {
+	if file := os.Getenv(testCAEnv); file != "" {
+		switch os.Getenv(untrustedEnv) {
+		case "":
+			os.Setenv("SSL_CERT_FILE", file)
+		default:
+			os.Unsetenv("SSL_CERT_FILE")
+		}
+		os.Exit(m.Run())
+	}
+	authority, err := newCertificateAuthority()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "no test certificate authority:", err)
+		os.Exit(1)
+	}
+	theAuthority = authority
+	os.Setenv(testCAEnv, authority.file)
+	os.Setenv("SSL_CERT_FILE", authority.file)
+	code := m.Run()
+	os.RemoveAll(authority.directory)
+	os.Exit(code)
+}
+
+// certificateAuthority is the one throwaway authority this package's caches answer
+// with: a self-signed certificate that is its own trust anchor, valid for this
+// machine's own address, and the PEM file the operating system is told to trust in the
+// ordinary way — one file, read by the standard verifier, with no code of ours
+// involved. Verification against a name rather than a number is the other end of this
+// same code path: "the certificate is for somewhere else" in
+// internal/protocol/failure_test.go is the standard verifier refusing a name that does
+// not match.
+type certificateAuthority struct {
+	certificate tls.Certificate
+	file        string
+	directory   string
+}
+
+func newCertificateAuthority() (*certificateAuthority, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(20261222),
+		Subject:               pkix.Name{CommonName: "RainVector test cache"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		return nil, err
+	}
+	directory, err := os.MkdirTemp("", "rainvector-test-authority")
+	if err != nil {
+		return nil, err
+	}
+	file := filepath.Join(directory, "cache-authority.pem")
+	if err := os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		return nil, err
+	}
+	return &certificateAuthority{
+		certificate: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
+		file:        file,
+		directory:   directory,
+	}, nil
+}
+
+// serveTrusted is a cache server the operating system's own verifier will vouch for.
+// The address it hands out is HTTPS on this machine, which is the only shape a cache
+// address may have (docs/protocol.md: Addresses), so every test that points a command
+// at a cache points it at one of these.
+func serveTrusted(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(handler)
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{theAuthority.certificate}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return server
+}
 
 func TestTripEndToEnd(t *testing.T) {
 	gpx := writeStraightGPX(t)

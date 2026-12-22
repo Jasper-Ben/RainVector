@@ -417,6 +417,12 @@ func (l *requestLog) reset() {
 func (c *fakeCache) address() string { return c.server.URL }
 func (c *fakeCache) close()          { c.server.Close() }
 
+// plaintext is this server's address as an operator mistypes it: the same port on this
+// machine, spelled without the TLS that every cache address must carry.
+func (c *fakeCache) plaintext() string {
+	return "http://" + strings.TrimPrefix(c.server.URL, "https://")
+}
+
 // advance makes the next publication look newer, so a test's refusal cannot be
 // mistaken for the refresh deciding nothing had changed.
 func (c *fakeCache) advance() {
@@ -575,8 +581,7 @@ func serveForecastPair(t *testing.T, forecastName, accumulationName string) *fak
 	// belongs to; the wall clock would state a manifest that expired years before
 	// it was written.
 	cache.manifest = manifestFor(t, payload, time.Time{})
-	cache.server = httptest.NewServer(cache)
-	t.Cleanup(cache.server.Close)
+	cache.server = serveTrusted(t, cache)
 	return cache
 }
 

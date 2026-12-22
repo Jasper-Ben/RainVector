@@ -124,7 +124,7 @@ func nothingListening(t *testing.T) *Client {
 	if err != nil {
 		t.Fatalf("this machine cannot hold a port open in order to close it: %v", err)
 	}
-	raw := "http://" + listener.Addr().String()
+	raw := "https://" + listener.Addr().String()
 	listener.Close()
 	client, err := NewClient(raw, Credential{})
 	if err != nil {

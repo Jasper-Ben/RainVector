@@ -5,7 +5,6 @@ package protocol
 import (
 	"errors"
 	"fmt"
-	"net/netip"
 	"net/url"
 	"path"
 	"strings"
@@ -24,10 +23,13 @@ import (
 // root says the directory on the other side of the proxy was not the one meant,
 // and no path cleaning here can guess which one was.
 //
-// HTTPS is required, with one exception: an address spelled as this machine's own
-// number, where the tests' cache and the private proxy upstream both live.
-// Plaintext to a name is not that exception, since a name is whatever /etc/hosts
-// says it is tonight.
+// HTTPS is required, everywhere and without exception. The one place this protocol
+// speaks plaintext is between a proxy and the cache behind it (ADR 0004), and this
+// client is never on that hop: it is on the far side of the front door, which is the
+// half that has a certificate to verify and a credential to keep. A local port is
+// therefore refused too, rather than accepted as "probably the upstream": the
+// traveler cannot tell from here which cache is behind it, and neither can the
+// credential.
 //
 // A query or fragment separator is refused wherever it appears, including as an
 // empty one: `?` alone is still a question, and the escape-free separator is the
@@ -44,8 +46,8 @@ func Address(raw string) (*url.URL, error) {
 		// the middle of a typo.
 		return nil, fmt.Errorf("the cache address given is not a URL: %v", bare(err))
 	}
-	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopback(parsed.Hostname())) {
-		return nil, fmt.Errorf("the cache address %s is not HTTPS, and only a cache at this machine's own address may answer in plaintext",
+	if parsed.Scheme != "https" {
+		return nil, fmt.Errorf("the cache address %s is not HTTPS: a cache is reached over TLS, whatever answers in plaintext on the machine that runs its proxy",
 			parsed.Scheme+"://"+parsed.Host)
 	}
 	if parsed.User != nil {
@@ -113,11 +115,6 @@ func bare(err error) error {
 		return wrapper.Unwrap()
 	}
 	return err
-}
-
-func isLoopback(host string) bool {
-	address, err := netip.ParseAddr(host)
-	return err == nil && address.IsLoopback()
 }
 
 // Credential is the user and password a private cache's front door asks for, and

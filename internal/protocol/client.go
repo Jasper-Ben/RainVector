@@ -74,14 +74,6 @@ func NewClient(base string, auth Credential) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if auth.offered() && parsed.Scheme != "https" {
-		// A credential is only worth giving to a cache you can reach over TLS. The
-		// plaintext an address may name is this machine's own number, where a refresh
-		// is tried against a local process rather than through a front door; a
-		// deployment with a front door has an HTTPS address by ADR 0004, so nothing a
-		// working configuration would want is refused here.
-		return nil, fmt.Errorf("the cache at %s answers in plaintext, where a credential would be sent in the clear: give a private cache an HTTPS address, or no credential", quotable(parsed))
-	}
 	transport := &http.Client{Timeout: requestTimeout}
 	// A redirect would take the request off the configured cache, and nothing
 	// in this protocol needs one: every address is derived or content-named. It

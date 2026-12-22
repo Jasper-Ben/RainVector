@@ -94,7 +94,7 @@ prefix, or behind a credential is configured entirely by that URL and that file
 `user:password` line readable by nobody but its owner, and the pair is offered to the
 address it was named beside — never to KNMI, never to a second `--cache`. TLS is
 validated as TLS always is, so a home cache with its own certificate authority needs
-that authority in the machine's trust store ([ADR 0004](docs/adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)); plain HTTP is accepted only for a loopback address, where something else has already taken the TLS, and an address that answers in plaintext is named as such on the way out, because a local port and a deployment's private upstream look the same from here. When it does not work, the answer names which thing failed — nothing answering, a name that does not resolve, a certificate this machine will not vouch for, a handshake the far end refused (a front door that wants a client certificate of its own), credentials refused, a protocol this build does not speak — and, as with `refresh`, neither a failed test nor a failed refresh touches the installed snapshot or the memory of which cache was chosen, and nothing is asked of an endpoint nobody named.
+that authority in the machine's trust store ([ADR 0004](docs/adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)). Every cache address is HTTPS, including one on this machine's own address: the only plaintext in this deployment is the hop from a proxy to the cache behind it, and a client on that hop has already walked past the front door it was configured to reach — so a `http://` address is refused before a request is made, rather than trusted to be the upstream. When it does not work, the answer names which thing failed — nothing answering, a name that does not resolve, a certificate this machine will not vouch for, a handshake the far end refused (a front door that wants a client certificate of its own), credentials refused, a protocol this build does not speak — and, as with `refresh`, neither a failed test nor a failed refresh touches the installed snapshot or the memory of which cache was chosen, and nothing is asked of an endpoint nobody named.
 
 A cache is a directory and a process, and both halves are this repository ([`docs/protocol.md`](docs/protocol.md) is the contract between them). Publishing reads a forecast pair the way `trip` does and writes one immutable payload plus the pointer that names it:
 
@@ -107,14 +107,16 @@ go run ./cmd/rainvector-cache publish --root /var/lib/rainvector-cache \
 go run ./cmd/rainvector-cache publish --root /var/lib/rainvector-cache --payload snapshot.bin.zz
 
 go run ./cmd/rainvector-cache serve --root /var/lib/rainvector-cache --listen 127.0.0.1:8080
-go run ./cmd/rainvector refresh --cache http://127.0.0.1:8080
+# the TLS is whoever stands in front of that listener, so that is the address to give
+# the CLI:
+go run ./cmd/rainvector refresh --cache https://cache.example/rainvector/
 
 # and reclaim disk on a schedule: objects no manifest names, once the grace period that
 # kept them reachable after they were replaced has run out (docs/protocol.md: retention)
 go run ./cmd/rainvector-cache prune --root /var/lib/rainvector-cache
 ```
 
-Serving beyond loopback requires `--base-url https://cache.example`, which is also the address the cache's own documents name; a plain HTTP cache answers only loopback requests. The store deletes nothing on its own initiative: an object leaves the shelf only when `prune` runs and the store's own expiry promises say nobody can still ask for it.
+Serving beyond loopback requires `--base-url https://cache.example`, which is also the address the cache's own documents name; a plain HTTP cache answers only loopback requests, because that plaintext is the hop between it and its proxy, and an address given to the CLI is HTTPS wherever it points. The store deletes nothing on its own initiative: an object leaves the shelf only when `prune` runs and the store's own expiry promises say nobody can still ask for it.
 
 It recommends a departure only when the forecast covers that candidate's whole trip, ranking the fully covered ones by rain depth, then wet duration, then earliest departure. Candidates with gaps stay listed as partial and are never ranked as dry, and if none is fully covered the answer says so instead of naming a winner. The answer also reports the snapshot's age, the span it predicts and the span it measured, so you can see which candidates ran past the end of the forecast and which rested on rain that had already fallen. `--stale-after` (15 minutes by default, provisional) marks an old snapshot; a stale one that still covers every candidate can still carry a recommendation. A window needing more than 1000 candidates is refused with the spacing to ask for instead of being shortened.
 

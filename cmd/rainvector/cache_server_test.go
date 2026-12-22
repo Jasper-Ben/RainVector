@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"net"
 	"net/http"
@@ -193,18 +192,6 @@ type publication struct {
 
 func servePublished(t *testing.T, root string, publications ...publication) *servedCache {
 	t.Helper()
-	return startPublished(t, root, false, publications...)
-}
-
-// servePublishedOverTLS serves the same three paths over HTTPS, which is the only
-// transport this protocol is spoken in (DESIGN.md 5.2).
-func servePublishedOverTLS(t *testing.T, root string, publications ...publication) *servedCache {
-	t.Helper()
-	return startPublished(t, root, true, publications...)
-}
-
-func startPublished(t *testing.T, root string, secure bool, publications ...publication) *servedCache {
-	t.Helper()
 	store, err := storage.Open(root, nil)
 	if err != nil {
 		t.Fatalf("opening a cache store: %v", err)
@@ -215,13 +202,9 @@ func startPublished(t *testing.T, root string, secure bool, publications ...publ
 		t.Helper()
 		t.Logf("cache: "+format, args...)
 	}
-	var server *httptest.Server
-	if secure {
-		server = httptest.NewTLSServer(watched.around(handler))
-	} else {
-		server = httptest.NewServer(watched.around(handler))
-	}
-	t.Cleanup(server.Close)
+	// HTTPS, with the certificate the operating system is told to vouch for: the
+	// only transport this protocol is spoken in (DESIGN.md 5.2).
+	server := serveTrusted(t, watched.around(handler))
 	cache := &servedCache{t: t, root: root, store: store, server: server, log: watched}
 	for _, one := range publications {
 		if err := cache.publish(t, one); err != nil {
@@ -443,14 +426,15 @@ func TestADirectoryBelongsToTheCacheItWasInstalledFrom(t *testing.T) {
 	}
 }
 
-// TestARefreshOverHTTPSHasNothingItCannotDoOnPlainHTTP is criterion 1 of issue #9
-// taken literally: the forecast arrives over HTTPS, verified against a certificate
-// the operating system vouches for — here a file named by SSL_CERT_FILE, which Go's
-// verifier reads — and it answers a trip afterwards. Everything else in this file
-// runs over loopback HTTP because a test server is easier to watch that way, not
-// because the client would rather: internal/protocol refuses an address that is not
-// HTTPS, and this is the path where that refusal costs something.
-func TestARefreshOverHTTPSHasNothingItCannotDoOnPlainHTTP(t *testing.T) {
+// TestARefreshOverHTTPSAnswersWithoutAskingAnything is criterion 1 of issue #9 taken
+// literally: the forecast arrives over HTTPS, verified against a certificate the
+// operating system vouches for — the file named by SSL_CERT_FILE, which Go's verifier
+// reads and TestMain settled for the whole process — and the trip afterwards is
+// answered from the files. Every cache here answers over that TLS, because a cache
+// address is HTTPS wherever it points (docs/protocol.md: Addresses): what this test
+// adds to the rest is the counting, which is what turns "evaluation needs no network"
+// into something that was seen rather than something that was not seen.
+func TestARefreshOverHTTPSAnswersWithoutAskingAnything(t *testing.T) {
 	// The second half of this test runs again in a process with no network at all,
 	// because "evaluation with the network disabled" is a statement about a process
 	// rather than about a port being closed. This is that second run; the first line
@@ -460,16 +444,9 @@ func TestARefreshOverHTTPSHasNothingItCannotDoOnPlainHTTP(t *testing.T) {
 		return
 	}
 	payload := payloadOfPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
-	cache := servePublishedOverTLS(t, t.TempDir(), publication{
+	cache := servePublished(t, t.TempDir(), publication{
 		payload: payload, at: time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC),
 	})
-	trust := filepath.Join(t.TempDir(), "trust.pem")
-	certificate := &pem.Block{Type: "CERTIFICATE", Bytes: cache.server.Certificate().Raw}
-	if err := os.WriteFile(trust, pem.EncodeToMemory(certificate), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SSL_CERT_FILE", trust)
-
 	// Every request this process makes is counted from here on. That is how
 	// "evaluation with the network disabled" becomes an assertion instead of an
 	// absence: the online half of this test has to be *seen* asking for weather, and

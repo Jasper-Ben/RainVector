@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
-	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"os"
@@ -55,7 +54,7 @@ func TestACacheTestSaysWhatTheCacheCanServe(t *testing.T) {
 // spend bandwidth on a question about reachability.
 func TestACacheTestAsksTheCacheOneQuestion(t *testing.T) {
 	var asked []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := serveTrusted(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked = append(asked, r.Method+" "+r.URL.Path)
 		for _, header := range []string{"If-None-Match", "Cookie", "Referer", "X-Api-Key", "Authorization"} {
 			if value := r.Header.Get(header); value != "" {
@@ -116,8 +115,24 @@ func TestACacheTestNeedsNoProviderKeyAndIgnoresOne(t *testing.T) {
 // TestACacheBehindARealHTTPProxyAnswersToATraveler.
 func TestACacheTestAnswersTheFrontDoorItWasConfiguredWith(t *testing.T) {
 	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
-	front := httptest.NewServer(frontDoor(t, "traveler", "sunny afternoon", "", cache.address()).around)
-	t.Cleanup(front.Close)
+	door := frontDoor(t, "traveler", "sunny afternoon", "", cache.address())
+	front := serveTrusted(t, door.around)
+
+	// The pair in the file is offered to this address and to no other, over TLS, and
+	// the door lets the request through with the credential removed from it.
+	var accepted bytes.Buffer
+	if err := run([]string{"cache", "test", "--cache", front.URL,
+		"--auth-file", writeCredentialFile(t, "traveler", "sunny afternoon")}, &accepted); err != nil {
+		t.Fatalf("testing a cache behind its front door: %v\n%s", err, accepted.String())
+	}
+	if !strings.Contains(accepted.String(), "reachable") {
+		t.Errorf("the answer is not that the cache is reachable:\n%s", accepted.String())
+	}
+	for _, seen := range door.all() {
+		if seen.credential != "traveler" {
+			t.Errorf("%s arrived at the front door as %q, not as the configured user", seen.path, seen.credential)
+		}
+	}
 
 	// Without the file, the same cache answers the way a front door does, and the
 	// answer says that is what happened.
@@ -128,19 +143,6 @@ func TestACacheTestAnswersTheFrontDoorItWasConfiguredWith(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "credential") {
 		t.Errorf("the failure does not say a credential is what was missing: %v", err)
-	}
-
-	// A credential named beside an address that answers in plaintext is refused
-	// before a byte of it leaves this machine. The address itself is legal — a cache
-	// on this machine's own number needs no front door, and none asks for one — but a
-	// password is not something to hand over on a wire anybody on the host can read
-	// (DESIGN.md 4.3, ADR 0004).
-	var clear bytes.Buffer
-	if err := run([]string{"cache", "test", "--cache", front.URL,
-		"--auth-file", writeCredentialFile(t, "traveler", "sunny afternoon")}, &clear); err == nil {
-		t.Errorf("a credential was configured for an address that answers in plaintext:\n%s", clear.String())
-	} else if !strings.Contains(err.Error(), "plaintext") {
-		t.Errorf("a credential beside a plaintext address was refused as something else: %v", err)
 	}
 
 	// A credential in the wrong file is still a secret in the wrong file, and it is
@@ -154,37 +156,32 @@ func TestACacheTestAnswersTheFrontDoorItWasConfiguredWith(t *testing.T) {
 	}
 }
 
-// A local port and the private upstream of a deployment look identical from the
-// command line, and only one of the two is what HTTP is legal for: the cache behind a
-// front door of its own, on the machine that runs the proxy (ADR 0004, DESIGN.md
-// 4.3.1). So the answer says which wire the traveler is talking to, in the same voice
-// it uses for a snapshot from another cache.
-func TestAPlaintextAddressSaysSoOnTheWayOut(t *testing.T) {
+// The plaintext of this deployment is the hop between a proxy and the cache behind it,
+// which this client is never on: on the far side of the front door there is a
+// certificate to verify and, for a private cache, a credential to keep. So there is no
+// address — not even this machine's own number — that either cache command will speak
+// plaintext to, and it says so rather than connecting and hoping (ADR 0004,
+// DESIGN.md 4.3.1).
+func TestAPlaintextAddressIsRefusedBeforeAnyRequest(t *testing.T) {
 	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
-	const because = "answers in plaintext"
+	const because = "is not HTTPS"
 
-	var tested bytes.Buffer
-	if err := run([]string{"cache", "test", "--cache", cache.address()}, &tested); err != nil {
-		t.Fatalf("testing a cache that answers in plaintext: %v\n%s", err, tested.String())
-	}
-	if !strings.Contains(tested.String(), because) {
-		t.Errorf("a connection test over plaintext did not say so:\n%s", tested.String())
-	}
-
-	var refreshed bytes.Buffer
-	if err := run([]string{"refresh", "--cache", cache.address(), "--dir", t.TempDir()}, &refreshed); err != nil {
-		t.Fatalf("refreshing from a cache that answers in plaintext: %v\n%s", err, refreshed.String())
-	}
-	// The note names the address as the client canonicalised it, with the trailing
-	// slash every address gets, so the host is what identifies it here.
-	note := ""
-	for _, line := range strings.Split(refreshed.String(), "\n") {
-		if strings.HasPrefix(line, "note: ") {
-			note = line
+	for _, args := range [][]string{
+		{"cache", "test", "--cache", cache.plaintext()},
+		{"refresh", "--cache", cache.plaintext(), "--dir", t.TempDir()},
+	} {
+		var stdout bytes.Buffer
+		err := run(args, &stdout)
+		if err == nil {
+			t.Errorf("%v reached a cache over plaintext:\n%s", args, stdout.String())
+			continue
+		}
+		if !strings.Contains(err.Error(), because) {
+			t.Errorf("%v refused a plaintext address as something else: %v", args, err)
 		}
 	}
-	if !strings.Contains(note, because) || !strings.Contains(note, mustURL(t, cache.address()).Host) {
-		t.Errorf("a refresh over plaintext did not name the address it reached directly: %q\n%s", note, refreshed.String())
+	if asked := cache.requests.all(); len(asked) != 0 {
+		t.Errorf("refusing the plaintext address still asked the cache %d things", len(asked))
 	}
 }
 
@@ -419,7 +416,7 @@ func looseCredentialFile(t *testing.T) string {
 // closedAddress is an address on this machine where nothing listens.
 func closedAddress(t *testing.T) string {
 	t.Helper()
-	server := httptest.NewServer(http.NotFoundHandler())
+	server := serveTrusted(t, http.NotFoundHandler())
 	url := server.URL
 	server.Close()
 	return url

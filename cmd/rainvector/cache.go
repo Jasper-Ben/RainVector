@@ -150,11 +150,8 @@ func refreshCache(ctx context.Context, client *protocol.Client, dir string, out 
 	defer unlock()
 
 	base := client.Base.String()
-	var notes []string
-	if note := plaintextNote(base); note != "" {
-		notes = append(notes, note)
-	}
 	book, note := readCacheBook(dir)
+	var notes []string
 	if note != "" {
 		notes = append(notes, note)
 	}

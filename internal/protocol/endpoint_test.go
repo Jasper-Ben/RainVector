@@ -32,10 +32,6 @@ func TestACacheAddressIsReadTheWayAnOperatorTypesIt(t *testing.T) {
 		// doubled slash that is refused below is a pair of separators.
 		{"https://cache.example/a%2F%2Fb", "https://cache.example/a%2F%2Fb/"},
 		{"https://cache.example/my%20cache", "https://cache.example/my%20cache/"},
-		// HTTP is the transport of the private proxy upstream, and of the tests
-		// that run on this machine; nowhere else does this client speak it
-		// (docs/protocol.md: Addresses).
-		{"http://127.0.0.1:8080/cache", "http://127.0.0.1:8080/cache/"},
 	} {
 		got, err := Address(test.gives)
 		if err != nil {
@@ -50,8 +46,12 @@ func TestACacheAddressIsReadTheWayAnOperatorTypesIt(t *testing.T) {
 	for _, refused := range []struct {
 		gives, because string
 	}{
+		// Not even this machine's own number is an exception: the plaintext of this
+		// protocol is the hop between a proxy and the cache behind it, and a client
+		// on that hop has already missed the front door it was configured to reach.
 		{"http://cache.example", "plaintext to a cache reachable beyond this machine"},
 		{"http://192.0.2.1:8080/cache", "plaintext to an address that is not this machine"},
+		{"http://127.0.0.1:8080/cache", "plaintext to a cache at this machine's own address"},
 		{"ftp://cache.example", "a scheme that cannot carry this protocol"},
 		{"https://user:pass@cache.example", "credentials embedded in the address"},
 		{"https://cache.example/rainvector?token=secret", "a query on a cache address"},
@@ -105,15 +105,23 @@ func TestARefusedAddressDoesNotRepeatWhatWasTypedIntoIt(t *testing.T) {
 	}
 }
 
-// A name is not an address, and plaintext is only ever acceptable where the
-// machine's own number is spelled out, because that is the only case where nobody
-// else can be listening (docs/protocol.md: Addresses; ADR 0004).
-func TestPlaintextIsAcceptedOnlyWhereTheAddressIsThisMachine(t *testing.T) {
-	if _, err := Address("http://127.0.0.1:8080"); err != nil {
-		t.Errorf("refusing a loopback cache: %v", err)
+// There is no address this client will speak plaintext to (docs/protocol.md:
+// Addresses; ADR 0004). The one hop in this deployment that is plaintext runs between
+// a proxy and the cache behind it, on the machine that runs the proxy, and a client on
+// that hop has already passed the front door it was configured to reach — so a local
+// port is refused like any other, rather than trusted to be "probably the upstream".
+func TestPlaintextIsRefusedWhereverTheAddressIs(t *testing.T) {
+	for _, address := range []string{
+		"http://127.0.0.1:8080",
+		"http://localhost:8080",
+		"http://[::1]:8080",
+	} {
+		if got, err := Address(address); err == nil {
+			t.Errorf("Address(%q) = %s, which is a cache reached without TLS", address, got)
+		}
 	}
-	if _, err := Address("http://localhost:8080"); err == nil {
-		t.Error("accepted plaintext to a name, which /etc/hosts can point anywhere")
+	if _, err := Address("https://127.0.0.1:8080"); err != nil {
+		t.Errorf("refusing a cache on this machine over TLS: %v", err)
 	}
 }
 

@@ -4,16 +4,8 @@ package main
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
 	"errors"
-	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,11 +29,12 @@ import (
 // publisher's own store and handler — because the place this can go wrong is the
 // seam between the three, and a mock cannot disagree with anything about a seam.
 
-// The child half of the end-to-end run re-executes this test binary with these, and
-// trusts the certificate authority they name through the operating system's trust
-// store rather than through anything in this program's own code.
+// The child half of the end-to-end run re-executes this test binary with these. It
+// inherits the package's own authority through testCAEnv, and trusts it through the
+// operating system's trust store rather than through anything in this program's code;
+// the untrusted run says so with untrustedEnv, which TestMain honours by leaving the
+// trust store as the machine left it.
 const (
-	trustCAEnv       = "RAINVECTOR_TEST_TRUST_CA"
 	privateCacheAEnv = "RAINVECTOR_TEST_CACHE_A"
 	privateCacheBEnv = "RAINVECTOR_TEST_CACHE_B"
 	credentialAEnv   = "RAINVECTOR_TEST_CREDENTIAL_A"
@@ -77,12 +70,11 @@ const (
 // refreshes from it, switches to the second, and then meets a front door that
 // refuses the credential — which must change nothing at all.
 func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
-	if os.Getenv(trustCAEnv) != "" {
+	if os.Getenv(privateCacheAEnv) != "" {
 		travelerInTheChildProcess(t)
 		return
 	}
 
-	authority := newCertificateAuthority(t)
 	december := publication{
 		payload: payloadOfPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5"),
 		at:      time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC),
@@ -91,8 +83,8 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 	// fronts, and the same forecast each derived from the provider on its own. The
 	// publication times differ, so their validators do too, and a borrowed validator
 	// would then show up as a record that does not match the document it came from.
-	first := servePrivateCache(t, t.TempDir(), "/rainvector", frontUserA, authority, december)
-	second := servePrivateCache(t, t.TempDir(), "/rain", frontUserB, authority, publication{
+	first := servePrivateCache(t, t.TempDir(), "/rainvector", frontUserA, december)
+	second := servePrivateCache(t, t.TempDir(), "/rain", frontUserB, publication{
 		payload: december.payload,
 		at:      december.at.Add(3 * time.Minute),
 	})
@@ -103,7 +95,6 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "state-before-the-refused-refresh")
 	command := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
 	command.Env = append(os.Environ(),
-		trustCAEnv+"="+authority.file,
 		privateCacheAEnv+"="+first.address,
 		privateCacheBEnv+"="+second.address,
 		credentialAEnv+"="+writeCredentialFile(t, frontUserA, frontPassword),
@@ -128,7 +119,7 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 	// Whatever this machine happens to trust is irrelevant here: the one trust store
 	// that matters is the test's own authority, and this child is not told about it.
 	refused.Env = append(withoutTrust(os.Environ()),
-		trustCAEnv+"="+authority.file,
+		untrustedEnv+"=1",
 		privateCacheAEnv+"="+first.address,
 		credentialAEnv+"="+writeCredentialFile(t, frontUserA, frontPassword),
 		expectUntrusted+"=1",
@@ -266,10 +257,9 @@ func travelerInTheChildProcess(t *testing.T) {
 		untrustedTraveler(t)
 		return
 	}
-	// The trust store, stated the way an operator states it for a private
-	// certificate authority, and read by the system's own verifier rather than by
-	// this program.
-	t.Setenv("SSL_CERT_FILE", mustEnv(t, trustCAEnv))
+	// The trust store is the one TestMain settled for this process, which is how an
+	// operator states it for a private certificate authority: a file named for the
+	// operating system's own verifier, and nothing in this program's code.
 	// A key that must never travel anywhere near a cache, present so that the
 	// caches' own logs can be read for it.
 	t.Setenv("KNMI_OPEN_DATA_API_KEY", providerKeyInUse)
@@ -285,12 +275,6 @@ func travelerInTheChildProcess(t *testing.T) {
 		var out bytes.Buffer
 		if err := run(args, &out); err != nil {
 			t.Fatalf("%v: %v\n%s", args, err, out.String())
-		}
-		// Nothing in this deployment answers in plaintext, so nothing may say that it
-		// does: the note is for the other half of the rule, which
-		// TestAPlaintextAddressSaysSoOnTheWayOut runs against a local port.
-		if strings.Contains(out.String(), "answers in plaintext") {
-			t.Errorf("%v reported a plaintext wire where a front door ends the TLS:\n%s", args, out.String())
 		}
 		t.Logf("%v\n%s", args, out.String())
 	}
@@ -347,18 +331,18 @@ type privateCache struct {
 // into its own directory and answering in the clear on a private address, and a
 // front door in front of it that ends the TLS, asks for the credential, and is
 // published below a mount of its own.
-func servePrivateCache(t *testing.T, root, mount, user string, authority *certificateAuthority, one publication) *privateCache {
+func servePrivateCache(t *testing.T, root, mount, user string, one publication) *privateCache {
 	t.Helper()
 	cache := servePublished(t, root, one)
-	if !strings.HasPrefix(cache.address(), "http://127.0.0.1") {
-		t.Fatalf("the deployment's upstream is not answering in the clear on a private address: %s", cache.address())
+	if !strings.HasPrefix(cache.address(), "https://127.0.0.1") {
+		t.Fatalf("the deployment's cache is not answering over TLS on this machine's own address: %s", cache.address())
 	}
 	door := frontDoor(t, user, frontPassword, mount, cache.address())
 	server := httptest.NewUnstartedServer(door.around)
-	// The certificate is this test's own authority's, valid for this machine's
-	// address: a private cache with no publicly known name, which is what a home
-	// deployment is, and the reason the client has to be told to trust it.
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{authority.certificate}}
+	// The certificate is the package authority's, valid for this machine's address:
+	// a private cache with no publicly known name, which is what a home deployment
+	// is, and the reason the client is told to trust that authority by name.
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{theAuthority.certificate}}
 	server.StartTLS()
 	t.Cleanup(server.Close)
 
@@ -414,51 +398,6 @@ func wasOffered(cache *privateCache, etag string) bool {
 		}
 	}
 	return false
-}
-
-// certificateAuthority is a throwaway authority whose one leaf is valid for this
-// machine's own address: the shape of a home deployment that put its own CA on the
-// client, which is how a private cache's TLS stays honest without a publicly known
-// name. Verification against a name rather than a number is covered too, at the
-// other end of the same code path: `the certificate is for somewhere else` in
-// failure_test.go is a name that does not match, and both are the standard
-// verifier's answer to a chain this test made.
-type certificateAuthority struct {
-	certificate tls.Certificate
-	file        string
-}
-
-func newCertificateAuthority(t *testing.T) *certificateAuthority {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("no key for the test authority: %v", err)
-	}
-	template := &x509.Certificate{
-		SerialNumber:          big.NewInt(20261222),
-		Subject:               pkix.Name{CommonName: "RainVector private cache"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("the test certificate could not be made: %v", err)
-	}
-	// The file the operating system's verifier is told to trust, in the ordinary
-	// way: one PEM, and no code of ours involved.
-	path := filepath.Join(t.TempDir(), "private-cache-ca.pem")
-	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return &certificateAuthority{
-		certificate: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
-		file:        path,
-	}
 }
 
 // writeWrongCredentialFile is a real credential file with the right mode and the

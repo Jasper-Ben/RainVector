@@ -30,7 +30,7 @@ api/v1/objects/{sha256}.bin.zz
 `{provider}` and `{region}` are lower-case identifiers matching
 `[a-z0-9][a-z0-9._-]*`; `{sha256}` is 64 lower-case hex characters, the digest of
 the whole object file. All three are relative references under one base URL the
-operator configures, which must be HTTPS except on loopback
+operator configures, which must be HTTPS wherever it points
 ([ADR 0003](../adr/0003-distribute-forecasts-over-https.md)). A client resolves
 them itself and refuses a reference that names a scheme or a host at all — even
 one matching the configured base — as well as one that carries credentials, a
@@ -41,17 +41,16 @@ documents it serves ([ADR 0004](../adr/0004-terminate-cache-tls-and-authenticati
 Every address in this protocol is derived from that base, so a manifest is never
 arbitrary remote input ([DESIGN.md 5.2](../DESIGN.md)).
 
-A credential for a front door is never offered over plaintext, not even to this
-machine's own address: a deployment with a front door has an HTTPS address by
-[ADR 0004](../adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md), and
-the plaintext an address may otherwise name is a cache answering locally, where
-nobody is asking to be let in. A weather provider's key is never sent to a cache at
-all, at any depth ([DESIGN.md 4.3](../DESIGN.md)).
+There is no plaintext in what this client sends, and no exception to it: not a
+credential, and not a request to a port on the machine's own address. The one hop in
+the deployment that speaks plaintext is between a proxy and the cache behind it
+([ADR 0004](../adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)), and
+that hop is the proxy's own, on the machine running it — a client on it has already
+walked past the front door it was configured to reach, which is the half with the
+certificate and, for a private cache, the credential. A weather provider's key is
+never sent to a cache at all, at any depth ([DESIGN.md 4.3](../DESIGN.md)).
 
-A local port is indistinguishable from that private upstream by looking at it, so an
-address that answers in plaintext is answered to *and* named: `cache test` and
-`refresh` end with a note saying the address reached the cache directly rather than
-the front door published for it. A base whose path holds an empty segment
+A base whose path holds an empty segment
 (`https://cache.example/rain//vector`) is refused rather than cleaned, because proxies
 disagree about what that spelling names, and cleaning would let the machine rather
 than the operator choose which mount the credential is offered to.
