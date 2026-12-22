@@ -73,3 +73,22 @@ func isLoopback(host string) bool {
 	address, err := netip.ParseAddr(host)
 	return err == nil && address.IsLoopback()
 }
+
+// Credential is the user and password a private cache's front door asks for, and
+// it is part of one endpoint's configuration rather than a global setting
+// (ADR 0004, issue #1 story 36). A cache is chosen by its address, and the
+// credential is a fact about whoever serves that address, so the two travel
+// together: an operator's password turning up at some other cache would be the
+// leak DESIGN.md 4.3 spends its credential rules ruling out.
+//
+// The zero value means the cache has no front door, which is what an open cache
+// is. Credentials never arrive inside the address, which Address refuses
+// outright; they are supplied beside it, from protected configuration.
+type Credential struct {
+	User     string
+	Password string
+}
+
+// offered reports whether there is a credential to offer at all. A user with an
+// empty password is still a user; nobody with neither is a credential.
+func (c Credential) offered() bool { return c.User != "" || c.Password != "" }

@@ -141,19 +141,15 @@ func TestManifestCheck(t *testing.T) {
 	}
 }
 
+// What an address may say is enumerated once, in endpoint_test.go; this says only
+// that a client cannot exist without one, so the rules cannot be bypassed by
+// whoever builds the client.
 func TestClientRefusesAnAddressItCannotProtect(t *testing.T) {
-	for _, refused := range []string{
-		"http://cache.example", "http://cache.example/path", "ftp://cache.example",
-		"https://cache.example?token=1", "https://user:pass@cache.example", "not a url", "https://",
-	} {
-		if client, err := NewClient(refused); err == nil {
-			t.Errorf("NewClient(%q) built a client for %s", refused, client.Base)
-		}
+	if client, err := NewClient("https://user:pass@cache.example", Credential{}); err == nil {
+		t.Errorf("NewClient built a client for %s, which carries its credential in the address", client.Base)
 	}
-	for _, accepted := range []string{"https://cache.example", "https://cache.example/storage", "http://127.0.0.1:8080"} {
-		if _, err := NewClient(accepted); err != nil {
-			t.Errorf("NewClient(%q) refused a usable address: %v", accepted, err)
-		}
+	if _, err := NewClient("https://cache.example/storage", Credential{}); err != nil {
+		t.Errorf("NewClient refused a usable address: %v", err)
 	}
 }
 
@@ -379,7 +375,7 @@ func mustClient(t *testing.T, server *httptest.Server) *Client {
 	if !strings.HasPrefix(server.URL, "https://") {
 		t.Fatalf("the test cache should have answered over HTTPS, got %s", server.URL)
 	}
-	client, err := NewClient(server.URL)
+	client, err := NewClient(server.URL, Credential{})
 	if err != nil {
 		t.Fatalf("the test cache address was refused: %v", err)
 	}

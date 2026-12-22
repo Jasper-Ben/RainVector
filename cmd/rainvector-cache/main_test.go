@@ -263,7 +263,7 @@ func TestServedCacheAnswersAClientEndToEnd(t *testing.T) {
 	server := httptest.NewServer(handler)
 	defer server.Close()
 
-	client, err := protocol.NewClient(server.URL)
+	client, err := protocol.NewClient(server.URL, protocol.Credential{})
 	if err != nil {
 		t.Fatalf("the test cache's address was refused: %v", err)
 	}

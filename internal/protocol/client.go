@@ -39,13 +39,16 @@ var (
 const maxDocumentBytes = 1 << 20
 
 // Client asks one cache for its catalog, the manifests its catalog lists, and
-// the payloads those manifests name. It never follows a redirect, never sends a
-// credential, and never asks for a URL that is not under the base the operator
-// configured — so the whole conversation is three GETs with no query, no cookie
-// and no identity (DESIGN.md 4.3, 5.2).
+// the payloads those manifests name. It never follows a redirect and never asks
+// for a URL that is not under the base the operator configured, so the whole
+// conversation is three GETs with no query and no cookie, and with nothing about
+// the traveler in it (DESIGN.md 4.3, 5.2). A cache whose front door asks for a
+// user is answered with the one credential configured beside that address
+// (Credential); an open cache is asked as plainly as it is asked by anyone else.
 type Client struct {
 	Base *url.URL
 	HTTP *http.Client
+	Auth Credential
 }
 
 // requestTimeout bounds one request. A payload is at most what a reader may
@@ -57,19 +60,31 @@ const requestTimeout = 60 * time.Second
 // NewClient points a client at a cache; see Address for what an address may say,
 // which is the same question whether it is typed into a flag or saved in a
 // settings screen.
-func NewClient(base string) (*Client, error) {
+func NewClient(base string, auth Credential) (*Client, error) {
 	parsed, err := Address(base)
 	if err != nil {
 		return nil, err
 	}
 	transport := &http.Client{Timeout: requestTimeout}
 	// A redirect would take the request off the configured cache, and nothing
-	// in this protocol needs one: every address is derived or content-named.
+	// in this protocol needs one: every address is derived or content-named. It
+	// would also carry a credential to a host nobody configured it for, which is
+	// the same rule seen from the other side (ADR 0004).
 	transport.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 		return fmt.Errorf("the cache redirected to %s, which is not the configured cache: %w",
 			request.URL.Hostname(), ErrUnavailable)
 	}
-	return &Client{Base: parsed, HTTP: transport}, nil
+	return &Client{Base: parsed, HTTP: transport, Auth: auth}, nil
+}
+
+// offer presents the cache's own credential, if it has one. Every request this
+// package makes is for an address Resolve derived from Client.Base, so offering it
+// here cannot reach any other host: the scope of a credential is the address it
+// was configured with, in the implementation as well as in the rule.
+func (c *Client) offer(request *http.Request) {
+	if c.Auth.offered() {
+		request.SetBasicAuth(c.Auth.User, c.Auth.Password)
+	}
 }
 
 // Catalog asks for the catalog, presenting etag when the client already holds
@@ -152,6 +167,7 @@ func (c *Client) Payload(ctx context.Context, reference, digest string, dst io.W
 	if err != nil {
 		return 0, err
 	}
+	c.offer(request)
 	response, err := c.HTTP.Do(request)
 	if err != nil {
 		return 0, unavailable(err)
@@ -193,6 +209,7 @@ func (c *Client) getDocument(ctx context.Context, address *url.URL, etag string,
 	if etag != "" {
 		request.Header.Set("If-None-Match", etag)
 	}
+	c.offer(request)
 	response, err := c.HTTP.Do(request)
 	if err != nil {
 		return "", unavailable(err)

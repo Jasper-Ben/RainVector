@@ -75,7 +75,7 @@ func (cmd *refreshCmd) Run(host runContext) error {
 		if cmd.APIURL != directAPIURL || cmd.KeyFile != "" {
 			return errors.New("--cache replaces direct access: name either a cache or a KNMI endpoint and key, not both")
 		}
-		client, err := protocol.NewClient(cmd.Cache)
+		client, err := protocol.NewClient(cmd.Cache, protocol.Credential{})
 		if err != nil {
 			return err
 		}

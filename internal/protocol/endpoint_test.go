@@ -92,11 +92,11 @@ func TestTwoSpellingsOfOneCacheAddressAreOneEndpoint(t *testing.T) {
 	// The record of what a machine installed from where is keyed by the address the
 	// client settled on and not by how the flag was typed, so the client and the
 	// address book cannot hold two opinions about what one endpoint is.
-	one, err := NewClient("https://weather.example.org:8443/rainvector")
+	one, err := NewClient("https://weather.example.org:8443/rainvector", Credential{})
 	if err != nil {
 		t.Fatalf("refusing a usable address: %v", err)
 	}
-	two, err := NewClient("https://weather.example.org:8443/rainvector/")
+	two, err := NewClient("https://weather.example.org:8443/rainvector/", Credential{})
 	if err != nil {
 		t.Fatalf("refusing a usable address: %v", err)
 	}
