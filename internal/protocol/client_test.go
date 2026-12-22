@@ -536,9 +536,11 @@ func TestAManifestThatPointsSomewhereElse(t *testing.T) {
 		"//elsewhere.example/api/v1/objects/" + digestA + ".bin.zz",
 		"../../objects/" + digestA + ".bin.zz",
 		"api/v1/objects/" + digestA + ".bin.zz?token=" + aSecret,
-		// A pointer that carries a password is refused for carrying it, and the
-		// refusal is the place a secret must not arrive (DESIGN.md 8).
-		"https://traveller:" + aSecret + "@elsewhere.example/api/v1/objects/" + digestA + ".bin.zz",
+		// Two branches refuse these, and both have to keep the secret out: this one,
+		// where the pointer names an object other than the one the manifest digests
+		// (Manifest.Check), and the query above, whose path matches and so reaches the
+		// resolver (DESIGN.md 8).
+		"https://traveller:" + aSecret + "@elsewhere.example/api/v1/objects/" + digestB + ".bin.zz",
 	} {
 		server, _ := testCache(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/api/v1/forecasts/knmi/nl/latest.json" {
