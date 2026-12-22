@@ -5,11 +5,13 @@ package protocol
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -20,18 +22,24 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
-// The four ways a refresh can fail, and every one of them leaves the client
-// holding what it already had. They are distinguished because the answer to "why
-// could I not refresh?" reaches the user differently: nothing to do (ErrNot
-// Modified), a cache that is not there (ErrUnavailable), a cache this client
-// cannot read (ErrIncompatible), and a cache whose bytes are not what it said
-// (ErrDigest, ErrTooLarge).
+// The ways a refresh can fail, and every one of them leaves the client holding
+// what it already had. They are distinguished because the answer to "why could I
+// not refresh?" reaches the user differently, and the fix differs just as much:
+// nothing to do (ErrNotModified), nothing at the other end (ErrUnavailable), a
+// host that cannot even be found (ErrUnknownHost), a connection whose TLS does
+// not check out (ErrUntrusted), a front door that was not opened for this client
+// (ErrUnauthorized), a cache this client cannot read (ErrIncompatible), and a
+// cache whose bytes are not what it said (ErrDigest, ErrTooLarge).
+// (DESIGN.md 4.3.1, issue #1 story 35.)
 var (
 	ErrNotModified  = errors.New("the cache has nothing new")
 	ErrUnavailable  = errors.New("the cache could not serve it")
 	ErrIncompatible = errors.New("the cache speaks something this client cannot read")
 	ErrTooLarge     = errors.New("the response is larger than a client may hold")
 	ErrDigest       = errors.New("the bytes are not the bytes that were promised")
+	ErrUnknownHost  = errors.New("the cache's host could not be found")
+	ErrUntrusted    = errors.New("the cache's TLS was not accepted")
+	ErrUnauthorized = errors.New("the cache refused the credentials offered to it")
 )
 
 // maxDocumentBytes bounds one JSON document. A catalog or manifest is names,
@@ -170,10 +178,10 @@ func (c *Client) Payload(ctx context.Context, reference, digest string, dst io.W
 	c.offer(request)
 	response, err := c.HTTP.Do(request)
 	if err != nil {
-		return 0, unavailable(err)
+		return 0, classify(err)
 	}
 	defer response.Body.Close()
-	if err := status(response, address); err != nil {
+	if err := c.status(response, address); err != nil {
 		return 0, err
 	}
 	if response.ContentLength > snapshot.MaxPayloadBytes {
@@ -212,7 +220,7 @@ func (c *Client) getDocument(ctx context.Context, address *url.URL, etag string,
 	c.offer(request)
 	response, err := c.HTTP.Do(request)
 	if err != nil {
-		return "", unavailable(err)
+		return "", classify(err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotModified {
@@ -227,7 +235,7 @@ func (c *Client) getDocument(ctx context.Context, address *url.URL, etag string,
 		}
 		return etag, ErrNotModified
 	}
-	if err := status(response, address); err != nil {
+	if err := c.status(response, address); err != nil {
 		return "", err
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxDocumentBytes+1))
@@ -245,10 +253,13 @@ func (c *Client) getDocument(ctx context.Context, address *url.URL, etag string,
 	return response.Header.Get("ETag"), nil
 }
 
-// status is what a response code means here. A cache is anonymous and public,
-// so a 401 or 403 is not a challenge to answer but a cache that is not this
-// cache; a 4xx or 5xx is simply nothing to read.
-func status(response *http.Response, address *url.URL) error {
+// status is what a response code means here. A RainVector cache is anonymous: it
+// has no account system and asks for nothing, so the 401 or 403 a traveler meets
+// is the reverse proxy in front of it speaking, and what that answer means is
+// actionable rather than mysterious — offer a credential, or the one offered is
+// wrong (ADR 0004, issue #1 story 36). Every other 4xx and 5xx is simply nothing
+// to read.
+func (c *Client) status(response *http.Response, address *url.URL) error {
 	switch {
 	case response.StatusCode == http.StatusOK:
 		return nil
@@ -256,6 +267,14 @@ func status(response *http.Response, address *url.URL) error {
 		response.StatusCode == http.StatusFound, response.StatusCode == http.StatusSeeOther,
 		response.StatusCode == http.StatusTemporaryRedirect:
 		return fmt.Errorf("protocol: %s redirected: %w", address.Path, ErrUnavailable)
+	case response.StatusCode == http.StatusUnauthorized, response.StatusCode == http.StatusForbidden,
+		response.StatusCode == http.StatusProxyAuthRequired:
+		if c.Auth.offered() {
+			return fmt.Errorf("protocol: %s answered %d to the credential configured for it: %w",
+				address.Path, response.StatusCode, ErrUnauthorized)
+		}
+		return fmt.Errorf("protocol: %s answered %d and no credential is configured for it: %w",
+			address.Path, response.StatusCode, ErrUnauthorized)
 	case response.StatusCode >= 400:
 		return fmt.Errorf("protocol: %s answered %d: %w", address.Path, response.StatusCode, ErrUnavailable)
 	default:
@@ -274,6 +293,35 @@ func unavailable(err error) error {
 		err = request.Unwrap()
 	}
 	return fmt.Errorf("protocol: %v: %w", err, ErrUnavailable)
+}
+
+// classify names a request that never got an answer by the kind of thing that
+// stopped it, so that "the cache could not serve it" is not said about a
+// certificate, a host name or a proxy that answers in plaintext. What is none of
+// the named kinds stays what it always was, because nothing better is known about
+// it than that nothing came back.
+func classify(err error) error {
+	var request *url.Error
+	if errors.As(err, &request) {
+		err = request.Unwrap()
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return fmt.Errorf("protocol: looking up %s: %v: %w", dns.Name, dns.Err, ErrUnknownHost)
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var validity x509.CertificateInvalidError
+	if errors.As(err, &unknownAuthority) || errors.As(err, &hostname) || errors.As(err, &validity) {
+		return fmt.Errorf("protocol: %v: %w", err, ErrUntrusted)
+	}
+	if errors.Is(err, http.ErrSchemeMismatch) {
+		// Not a bad certificate but no TLS at all, which is the same thing to
+		// whoever has to go and look at the proxy.
+		return fmt.Errorf("protocol: the address answered in plaintext although it was configured as HTTPS: %w",
+			ErrUntrusted)
+	}
+	return unavailable(err)
 }
 
 // join puts a reference under the base directory, so a cache published below a
