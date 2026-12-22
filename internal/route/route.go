@@ -291,9 +291,10 @@ func (s Segment) AtRecordedTimes() (forecast.TimedRoute, error) {
 	}
 	// Elapsed time saturates rather than failing, so a recording spanning more
 	// than the ~292 years a Duration holds would answer with a trip that ends
-	// earlier than it was recorded. Add must give the last timestamp back.
+	// earlier than it was recorded. Adding the span back must give the last
+	// timestamp; when it does not, the span says nothing about the trip.
 	if last := len(points) - 1; last >= 0 && !start.Add(points[last].Offset).Equal(s.Points[last].At) {
-		return forecast.TimedRoute{}, fmt.Errorf("route: the recorded span does not fit in a travel time: %s of elapsed time", points[last].Offset)
+		return forecast.TimedRoute{}, errors.New("route: the recorded span is wider than any travel time can be")
 	}
 	return timedRoute(points)
 }
@@ -330,8 +331,8 @@ func (s Segment) Summary() string {
 		timed      int
 		unreadable int
 		backwards  bool
-		previous   time.Time
-		span       time.Duration
+		first      time.Time
+		last       time.Time
 	)
 	for i, point := range s.Points {
 		if i > 0 {
@@ -343,20 +344,21 @@ func (s Segment) Summary() string {
 			}
 			continue
 		}
-		if timed > 0 {
-			// The span is walked in the order the file wrote it, not taken
-			// from the extremes: a clock that went backwards cannot be shown
-			// as a travel time that selecting the segment would then refuse.
-			step := point.At.Sub(previous)
-			if step < 0 {
-				backwards = true
-			}
-			span += step
+		if timed > 0 && point.At.Before(last) {
+			backwards = true
+		}
+		if timed == 0 {
+			first = point.At
 		}
 		timed++
-		previous = point.At
+		last = point.At
 	}
 	text := fmt.Sprintf("%d points, %.2f km", len(s.Points), metres/1000)
+	// The span is the difference the timing would take, saturating rather than
+	// overflowing; a clock that went backwards, or whose span saturates, would
+	// be refused if it were selected, so it is named as such rather than shown
+	// as a travel time.
+	span := last.Sub(first)
 	switch {
 	case backwards:
 		return text + ", clock runs backwards"
@@ -364,6 +366,11 @@ func (s Segment) Summary() string {
 		return fmt.Sprintf("%s, %d unreadable timestamps", text, unreadable)
 	case timed == 0:
 		return text + ", no timestamps"
+	case !first.Add(span).Equal(last):
+		return text + ", clock spans more than a travel time can hold"
+	case timed < len(s.Points) && unreadable > 0:
+		return fmt.Sprintf("%s, recorded %s across %d of %d points, %d unreadable",
+			text, span, timed, len(s.Points), unreadable)
 	case timed < len(s.Points):
 		return fmt.Sprintf("%s, recorded %s across %d of %d points", text, span, timed, len(s.Points))
 	default:

@@ -57,8 +57,8 @@ func (answer timedAnswer) line() string {
 		filepath.Base(answer.path), answer.chosen, answer.total, answer.timing)
 }
 
-// timedRoute reads the file, hands the choice of run to the flags, and times
-// the one run that was chosen.
+// timedRoute reads the file, hands the choice of segment to the flags, and
+// times the one segment that was chosen.
 func (flags routeFlags) timedRoute() (timedAnswer, error) {
 	switch {
 	case flags.Speed != nil && flags.Recorded:

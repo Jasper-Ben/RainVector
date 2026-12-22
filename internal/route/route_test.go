@@ -122,7 +122,7 @@ func TestDurationsWithAStop(t *testing.T) {
 	}
 }
 
-// recordedGPX is one run with uneven legs, a 15-minute dwell at the second
+// recordedGPX is one segment with uneven legs, a 15-minute dwell at the second
 // position, and a final leg written in a different UTC offset from the rest:
 // 12:04:30+02:00 is 10:04:30 in the file's own clock.
 func recordedGPX(when string) string {
@@ -249,19 +249,33 @@ func TestSummariesTellTheSegmentsApart(t *testing.T) {
   </trkseg><trkseg>
     <trkpt lat="52.30" lon="5.00"><time>soon</time></trkpt>
     <trkpt lat="52.31" lon="5.00"><time>soon</time></trkpt>
+  </trkseg><trkseg>
+    <trkpt lat="52.40" lon="5.00"><time>1700-01-01T00:00:00Z</time></trkpt>
+    <trkpt lat="52.41" lon="5.00"><time>1900-01-01T00:00:00Z</time></trkpt>
+    <trkpt lat="52.42" lon="5.00"><time>2100-01-01T00:00:00Z</time></trkpt>
+  </trkseg><trkseg>
+    <trkpt lat="52.50" lon="5.00"><time>2026-12-13T09:00:00Z</time></trkpt>
+    <trkpt lat="52.51" lon="5.00"><time>soon</time></trkpt>
+    <trkpt lat="52.52" lon="5.00"><time>2026-12-13T09:20:00Z</time></trkpt>
   </trkseg></trk>
 </gpx>`))
 	if err != nil {
 		t.Fatalf("import: %v", err)
 	}
-	if len(segments) != 4 {
-		t.Fatalf("got %d segments, want 4", len(segments))
+	if len(segments) != 6 {
+		t.Fatalf("got %d segments, want 6", len(segments))
 	}
 	for i, wants := range [][]string{
 		{"2 points", "1.11 km", "recorded 10m0s"},
 		{"2 points", "no timestamps"},
 		{"2 points", "clock runs backwards"},
 		{"2 points", "2 unreadable timestamps"},
+		// Each step of this clock fits a Duration; the whole span does not,
+		// and a sum of the steps would print a nonsense travel time.
+		{"3 points", "clock spans more than a travel time can hold"},
+		// Partly readable: the readable span is shown, and so is the
+		// timestamp that will make the selection refuse the segment.
+		{"3 points", "recorded 20m0s across 2 of 3 points", "1 unreadable"},
 	} {
 		summary := segments[i].Summary()
 		for _, want := range wants {
@@ -286,7 +300,7 @@ func TestRecordedSpanTooWideToTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("import: %v", err)
 	}
-	if _, err := segments[0].AtRecordedTimes(); err == nil || !strings.Contains(err.Error(), "does not fit in a travel time") {
+	if _, err := segments[0].AtRecordedTimes(); err == nil || !strings.Contains(err.Error(), "wider than any travel time") {
 		t.Fatalf("err = %v, want the unrepresentable span refused", err)
 	}
 }
