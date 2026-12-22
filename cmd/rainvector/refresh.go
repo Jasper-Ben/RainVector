@@ -30,10 +30,11 @@ import (
 // required (DESIGN.md 4.3, GLOSSARY "Direct access"). What it leaves behind
 // are ordinary files that trip and compare evaluate fully offline.
 type refreshCmd struct {
-	Dir     string `help:"Directory the refreshed forecast is installed into. Defaults to rainvector/knmi inside the OS cache directory." type:"path"`
-	APIURL  string `name:"api-url" default:"https://api.dataplatform.knmi.nl" help:"KNMI Open Data API endpoint. Reachable over HTTPS only, except a loopback URL for tests."`
-	KeyFile string `help:"File holding the personal KNMI Open Data API key, readable by nobody but its owner. Defaults to rainvector/knmi-open-data-api-key inside the OS configuration directory; KNMI_OPEN_DATA_API_KEY is honoured when no file is configured." type:"path"`
-	Cache   string `help:"Refresh from a RainVector cache at this HTTPS address instead of from KNMI directly: one anonymous fetch of a forecast somebody else already verified and published (ADR 0003). Takes the place of the endpoint and the key, never in addition to them."`
+	Dir      string `help:"Directory the refreshed forecast is installed into. Defaults to rainvector/knmi inside the OS cache directory." type:"path"`
+	APIURL   string `name:"api-url" default:"https://api.dataplatform.knmi.nl" help:"KNMI Open Data API endpoint. Reachable over HTTPS only, except a loopback URL for tests."`
+	KeyFile  string `help:"File holding the personal KNMI Open Data API key, readable by nobody but its owner. Defaults to rainvector/knmi-open-data-api-key inside the OS configuration directory; KNMI_OPEN_DATA_API_KEY is honoured when no file is configured." type:"path"`
+	Cache    string `help:"Refresh from a RainVector cache at this HTTPS address instead of from KNMI directly: one anonymous fetch of a forecast somebody else already verified and published (ADR 0003). Takes the place of the endpoint and the key, never in addition to them."`
+	AuthFile string `name:"auth-file" type:"path" help:"File holding user:password for a cache whose reverse proxy asks for Basic Auth, readable by nobody but its owner. A cache credential belongs to the cache named by --cache and is never offered to KNMI or to another cache."`
 }
 
 // directAPIURL is the endpoint above spelled as a value, so the two ways of
@@ -50,7 +51,7 @@ const (
 	maxCandidates        = 4
 	forecastNamePrefix   = "RAD_NL25_RAC_FM_"
 	revisionsFileName    = "revisions.json"
-	maxKeyFileBytes      = 4096
+	maxSecretFileBytes   = 4096
 	maxStateFileBytes    = 1 << 20
 	defaultKeyFileName   = "knmi-open-data-api-key"
 	installedPermissions = 0o644 // the weather itself is CC BY; the key file is stricter
@@ -75,7 +76,11 @@ func (cmd *refreshCmd) Run(host runContext) error {
 		if cmd.APIURL != directAPIURL || cmd.KeyFile != "" {
 			return errors.New("--cache replaces direct access: name either a cache or a KNMI endpoint and key, not both")
 		}
-		client, err := protocol.NewClient(cmd.Cache, protocol.Credential{})
+		credential, err := cacheCredential(cmd.AuthFile)
+		if err != nil {
+			return err
+		}
+		client, err := protocol.NewClient(cmd.Cache, credential)
 		if err != nil {
 			return err
 		}
@@ -501,45 +506,10 @@ func providerKey(keyFile string) (string, error) {
 		}
 	}
 	if keyFile != "" {
-		return readAPIKeyFile(keyFile)
+		return readSecretFile(keyFile)
 	}
 	if key := strings.TrimSpace(os.Getenv("KNMI_OPEN_DATA_API_KEY")); key != "" {
 		return key, nil
 	}
 	return "", fmt.Errorf("no KNMI Open Data API key: set KNMI_OPEN_DATA_API_KEY, write the key to $XDG_CONFIG_HOME/rainvector/%s readable only by you, or pass --key-file", defaultKeyFileName)
-}
-
-// readAPIKeyFile checks the file it has opened, not a name it hopes still
-// points at the same inode: the mode guard and the bytes describe one and
-// the same file (DESIGN.md 4.3 keeps credentials protected at rest).
-func readAPIKeyFile(path string) (string, error) {
-	// O_NONBLOCK matters: opening a FIFO blocking would hang the command
-	// before the regular-file check below can refuse it.
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("%s is not a regular file", path)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("%s is readable by group or others; make it readable only by you (chmod go-rwx) before using it as a key file", path)
-	}
-	raw, err := io.ReadAll(io.LimitReader(file, maxKeyFileBytes+1))
-	if err != nil {
-		return "", err
-	}
-	if len(raw) > maxKeyFileBytes {
-		return "", fmt.Errorf("%s is larger than any API key", path)
-	}
-	key := strings.TrimSpace(string(raw))
-	if key == "" {
-		return "", fmt.Errorf("%s holds no key", path)
-	}
-	return key, nil
 }

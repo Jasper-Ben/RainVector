@@ -366,6 +366,7 @@ func run(args []string, stdout io.Writer) error {
 		Trip    tripCmd    `cmd:"" help:"Evaluate one GPX route and departure against a local forecast snapshot."`
 		Compare compareCmd `cmd:"" help:"Compare candidate departures in a window against one local forecast snapshot."`
 		Refresh refreshCmd `cmd:"" help:"Download the newest KNMI forecast with your own Open Data key, for offline evaluation."`
+		Cache   cacheCmd   `cmd:"" help:"Ask a cache endpoint about itself, without refreshing anything from it."`
 	}
 	parser, err := kong.New(&cli,
 		kong.Name("rainvector"),

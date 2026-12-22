@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"net"
@@ -248,23 +247,7 @@ func (c *servedCache) publish(t *testing.T, one publication) error {
 // "nothing" is.
 func (c *servedCache) state(dir string) string {
 	c.t.Helper()
-	raw, err := os.ReadFile(filepath.Join(dir, cacheStateName))
-	if err != nil {
-		return "no " + cacheStateName + ": " + err.Error()
-	}
-	book := cacheBook{}
-	if err := json.Unmarshal(raw, &book); err != nil {
-		return "unreadable " + cacheStateName + ": " + err.Error()
-	}
-	state := book.answer()
-	digest, err := digestFile(filepath.Join(dir, state.File))
-	if err != nil {
-		return "unreadable payload " + state.File + ": " + err.Error()
-	}
-	return strings.Join([]string{
-		state.Base, state.File, digest, state.ETag,
-		formatTime(state.Reference), formatTime(state.PublishedAt), state.Revision,
-	}, " ")
+	return directoryState(c.t, dir)
 }
 
 // requestLog is what an operator's access log would hold: one line per request
