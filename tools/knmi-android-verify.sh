@@ -105,7 +105,7 @@ cleanup() {
         status=1
     fi
     if (( status == 0 )); then
-        printf '\nPASS: reference contracts, forecast intervals, domain mask and raster measurements\n'
+        printf '\nPASS: reference contracts, forecast intervals, domain mask, raster and snapshot measurements\n'
     fi
     exit "$status"
 }
@@ -163,5 +163,69 @@ for platform in desktop android; do
     for run in 1 2 3 4; do
         printf '%s run %d: ' "$platform" "$run"
         "$platform" measure-rasters "$forecast"
+    done
+done
+
+# Everything above this line decodes the provider's HDF5 files, which is what #3
+# and #25 recorded. What follows reads a published payload instead, which is the
+# code offline evaluation actually runs (ADR 0005) and the measurement #26 asked
+# for on mobile hardware. The two sets of numbers are never in one block, and the
+# publication happens here rather than at the start of the run, so no problem in
+# it can stop a provider-decoder block from being reached.
+printf '\nPublishing the December pair to measure its payload\n'
+GOOS=linux GOARCH=$host_arch CGO_ENABLED=0 GOAMD64=v1 GOARM64=v8.0 \
+    go build -mod=readonly -trimpath -o "$host_dir/rainvector-cache" ./cmd/rainvector-cache
+"$host_dir/rainvector-cache" publish --root "$host_dir/store" \
+    --forecast "$fixture_dir/$forecast" --accumulation "$fixture_dir/$exact" \
+    --revisions "$fixture_dir/$revisions" >"$host_dir/publish"
+published=$(sed -n 's|^object=api/v1/objects/\([0-9a-f]*\)\.bin\.zz$|\1|p' "$host_dir/publish")
+[[ $published =~ ^[0-9a-f]{64}$ ]] || fail "the publisher named no object to measure: $(cat "$host_dir/publish")"
+# The object is found by the name the protocol gives it — its own digest — but
+# under whichever directory the store filed it in, since the name is the promise
+# and the layout is the store's own business (docs/protocol.md: objects).
+payload=$(find "$host_dir/store" -type f -name "$published.bin.zz" -print -quit)
+[[ -n $payload ]] || fail "no object named $published was found under $host_dir/store"
+printf 'Payload %s (%s bytes)\n' "$published" "$(wc -c <"$payload" | tr -d ' ')"
+"${adb_target[@]}" push "$payload" "$remote_dir/" >/dev/null
+# The object keeps the name the store gave it, so the file on the phone is named
+# by the same digest the measurement goes on to report.
+remote_payload=$remote_dir/$(basename -- "$payload")
+
+printf '\nSnapshot path: one published payload, four fresh processes per platform\n'
+for platform in desktop android; do
+    case $platform in
+        desktop) snapshot_argument=$payload ;;
+        android) snapshot_argument=$remote_payload ;;
+    esac
+    for run in 1 2 3 4; do
+        "$platform" measure-snapshot "$snapshot_argument" >"$host_dir/$platform.snapshot.$run"
+    done
+done
+
+# The evidence is everything a run printed except its last line, which is its
+# timing. The first desktop run is the baseline: its payload digest has to be the
+# one the publisher printed, and every other process that contributes a timing —
+# the other three desktop runs and all four target runs — has to have opened the
+# same bytes and read the same values out of them. A phone timing for bytes the
+# desktop never measured, or for samples that drifted on either side, is not a
+# measurement, and drift on both sides at once still is not one (#24).
+sed '$d' "$host_dir/desktop.snapshot.1" >"$host_dir/snapshot.baseline"
+grep -q " sha256=$published " "$host_dir/snapshot.baseline" ||
+    fail "the payload measured is not the one published: $(head -n 1 "$host_dir/snapshot.baseline")"
+for platform in desktop android; do
+    for run in 1 2 3 4; do
+        sed '$d' "$host_dir/$platform.snapshot.$run" >"$host_dir/$platform.snapshot.$run.evidence"
+        diff -u "$host_dir/snapshot.baseline" "$host_dir/$platform.snapshot.$run.evidence" ||
+            fail "$platform run $run did not measure what the first desktop run measured"
+    done
+done
+printf '\nSnapshot payload and every step sampled (identical in all eight runs):\n'
+cat "$host_dir/snapshot.baseline"
+
+printf '\nSnapshot open and sweep timings: four fresh processes per platform\n'
+for platform in desktop android; do
+    for run in 1 2 3 4; do
+        printf '%s run %d: ' "$platform" "$run"
+        tail -n 1 "$host_dir/$platform.snapshot.$run"
     done
 done

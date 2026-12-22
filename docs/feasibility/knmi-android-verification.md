@@ -30,8 +30,12 @@ It removes its own temporary files on the host and under `/data/local/tmp` on
 the selected device; a failed check or failed cleanup exits nonzero.
 
 The Nix shell supplies the pinned Go toolchain; both binaries are built from
-this checkout. The harness requires Android API **30 or newer** and targets
-the device's primary 64-bit ABI:
+this checkout. After the provider-decoder blocks it also builds
+`rainvector-cache` for the host alone, publishes the committed wet December pair
+into a throwaway store, and pushes the object that comes out — the same bytes a
+phone would install, with no key and no network beyond the ADB session. The
+harness requires Android API **30 or newer** and targets the device's primary
+64-bit ABI:
 
 | Android ABI | Go target | Linker |
 | --- | --- | --- |
@@ -66,6 +70,38 @@ and [NDK toolchain conventions](https://developer.android.com/ndk/guides/other_b
    after decoding; it includes startup and metadata memory, not just raster
    storage or Go heap. The page cache is not cleared, so this is not a cold-I/O
    measurement.
+4. The last blocks belong to a different code path: they open a published
+   **payload** rather than the provider's HDF5 files, which is what offline
+   evaluation now reads on both direct and cached access
+   ([ADR 0005](../../docs/adr/0005-publish-immutable-forecast-snapshots.md#direct-access-retention)).
+   `rvfeas measure-snapshot` prints the payload's size and both digests, then one
+   line per step of the payload: how many positions the sweep asked about and how
+   many answered, followed by every rate it read, in the order it read them. The
+   positions are a 3×3 lattice of the grid — the first, middle and last row and
+   column — so the corners the domain mask excludes are sampled as surely as the
+   middle it covers, and the values that stayed unknown are printed as `-`. The
+   last line is `open-ms`, `sweep-ms`, `peak-rss-kib` and `gomaxprocs`, in the
+   vocabulary of item 3. `open-ms` covers `snapshot.Open`: parsing the header,
+   inflating the body and proving its digest. `sweep-ms` covers the nine samples
+   of every step, which is where every step's samples get decoded, so it is the
+   cost an evaluation pays when it walks the whole span rather than one trip; the
+   nine positions are projected before the sweep is timed, and their digits are
+   written out after it. Everything before that last line of the **first desktop
+   run** is the baseline: the payload digest it names is checked against the one
+   the harness's own publisher printed, and the other seven runs — three more on
+   the desktop, four on the target — are each diffed against it before a single
+   timing is reported. A phone timing for bytes the host never measured, or for
+   samples that traded places, is not a measurement, and neither is drift that
+   happens to look the same on both machines. A truncated transfer therefore
+   cannot pass for a fast phone, and the payload is named by digest throughout.
+
+   These are the numbers [issue #26](https://github.com/Jasper-Ben/RainVector/issues/26)
+   asks for before the encoding is locked, and they are recorded beside the rest
+   of the phone's results in
+   [#25](https://github.com/Jasper-Ben/RainVector/issues/25). Report them
+   separately from the `measure-rasters` medians above: one describes the
+   snapshot reader, the other the provider decoder, and the decoder blocks of
+   this run are unchanged so the older records stay comparable.
 
 Save the PASS/failure and raw samples for each platform, then report their
 median and range separately for time and RSS. Keep the printed source and

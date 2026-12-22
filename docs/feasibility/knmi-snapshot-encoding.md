@@ -138,6 +138,11 @@ and [the reader](../../internal/snapshot/open.go).
   transfer figure is an extrapolation until such a file is measured.
 - Decode cost on representative Android hardware, which is
   [#25](https://github.com/Jasper-Ben/RainVector/issues/25)'s, not this one's.
+  `rvfeas measure-snapshot` now measures it — payload bytes, `Open` latency, every
+  step sampled, and peak RSS — and the ADB harness runs it on desktop and
+  device over one published payload, so the phone's number arrives beside a host
+  number for the very same bytes
+  ([the Android verification](knmi-android-verification.md)).
 - Region reduction inside RainVector's own encoding. It cannot be done by
   cropping the provider's file, whose chunk layout makes any cell cost a whole
   step; doing it in this format would need a second region, not a smaller one.

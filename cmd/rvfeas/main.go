@@ -33,6 +33,7 @@ var cli struct {
 	Intervals       intervalsCmd       `cmd:"" help:"State which period each forecast step covers, proved against accumulation products."`
 	DomainMask      domainMaskCmd      `cmd:"" help:"Identify the companion accumulation or verify a forecast's domain mask."`
 	MeasureRasters  measureRastersCmd  `cmd:"" help:"Measure decoding every precipitation raster on Linux or Android."`
+	MeasureSnapshot measureSnapshotCmd `cmd:"" help:"Measure opening and sampling a published snapshot payload on Linux or Android."`
 	MeasureEncoding measureEncodingCmd `cmd:"" help:"Measure what a normalized forecast snapshot costs on a real KNMI pair."`
 }
 
