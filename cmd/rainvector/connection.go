@@ -79,15 +79,14 @@ func cacheCredential(path string) (protocol.Credential, error) {
 	if err != nil {
 		return protocol.Credential{}, err
 	}
-	// One line, because that is what a credential is: a file that goes on is a note,
-	// and a note read as a password is a secret sent over the wire. A break inside
-	// the first line is refused the same way, and because no header can carry one.
-	// Only the line ending at the very end of the file is forgiven, by the reader.
-	line, more, _ := strings.Cut(secret, "\n")
-	if more != "" || strings.ContainsRune(line, '\r') {
+	// No break is left inside a credential. The reader forgave the file's one line
+	// ending; whatever breaks remain mean the file is more than the one line a
+	// credential is, and a note read as a password is a secret sent over the wire. A
+	// carriage return is refused the same way, and because no header can carry one.
+	if strings.ContainsAny(secret, "\r\n") {
 		return protocol.Credential{}, fmt.Errorf("%s holds more than the one user:password line a cache credential is", path)
 	}
-	user, password, ok := strings.Cut(line, ":")
+	user, password, ok := strings.Cut(secret, ":")
 	if !ok || user == "" {
 		return protocol.Credential{}, fmt.Errorf("%s must hold user:password for the cache on one line, with no password at all rather than no separator", path)
 	}
@@ -124,10 +123,13 @@ func readSecretFile(path string) (string, error) {
 	if len(raw) > maxSecretFileBytes {
 		return "", fmt.Errorf("%s is larger than any credential", path)
 	}
-	// Line endings go, and nothing else: what a secret's characters are is the
-	// business of whoever issued it, and a password ending in a space is a password
-	// that ends in a space. Whoever reads it decides what whitespace means.
-	secret := strings.TrimRight(string(raw), "\r\n")
+	// One line ending goes, and nothing else, because that is how a text file ends.
+	// Whatever follows it belongs to the file and not to the secret, and a file with
+	// more lines than one is a file somebody mistook for a credential. What a
+	// secret's characters are is the business of whoever issued it, so this reader
+	// does not decide what whitespace means: a password ending in a space is a
+	// password ending in a space.
+	secret := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
 	if secret == "" {
 		return "", fmt.Errorf("%s holds nothing", path)
 	}

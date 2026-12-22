@@ -62,12 +62,18 @@ func Address(raw string) (*url.URL, error) {
 			return nil, fmt.Errorf("the cache address %s climbs above the server's root; a cache is addressed by the directory it is mounted under", quotable(parsed))
 		}
 	}
-	// Cleaning is left to do whatever the remaining dot segments and doubled slashes
-	// mean, so that one spelling of a mount cannot resolve differently from another.
-	// It happens on the escaped spelling deliberately: `%2F` is one character of one
-	// directory's name, and cleaning the unescaped form would hand it back as a
-	// separator, sending requests — and the credential beside them — to a mount
-	// nobody configured.
+	// A doubled slash is refused rather than cleaned, because cleaning is the dispute:
+	// a proxy that merges slashes and one configured not to (nginx's merge_slashes, to
+	// name one) serve two different locations for one spelling, and a credential would
+	// follow whichever the machine happened to mean.
+	if strings.Contains(strings.TrimPrefix(parsed.EscapedPath(), "/"), "//") {
+		return nil, fmt.Errorf("the cache address %s holds an empty path segment, which one proxy collapses and another serves as a directory of its own", quotable(parsed))
+	}
+	// What is left to clean is the dot segments, and cleaning them is what makes one
+	// mount one directory however it was spelled. It happens on the escaped spelling
+	// deliberately: `%2F` is one character of one directory's name, and cleaning the
+	// unescaped form would hand it back as a separator, sending requests — and the
+	// credential beside them — to a mount nobody configured.
 	escaped := path.Clean(parsed.EscapedPath())
 	if escaped == "." {
 		escaped = "/"

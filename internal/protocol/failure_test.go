@@ -3,6 +3,7 @@
 package protocol
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -131,15 +132,32 @@ func nothingListening(t *testing.T) *Client {
 	return client
 }
 
-// unresolvable asks a name that no resolver can be made to answer for, which is the
-// only way to test a DNS failure without depending on somebody's resolver. The
-// address itself must be one Address accepts, so the failure has to be the lookup.
+// unresolvable asks a name that no resolver can answer for. The name is the one
+// RFC 6761 reserves, so that nothing on earth is configured to look it up, and the
+// lookup itself is kept on this machine: Go's own resolver is dialled at a port this
+// test just stopped listening on, so the answer is a refused lookup rather than
+// somebody's wildcard, and a suite that promises to need no network sends no query.
+// The address is one Address accepts, so what fails has to be the name.
 func unresolvable(t *testing.T) *Client {
 	t.Helper()
 	client, err := NewClient("https://rainvector-nosuchhost.invalid", Credential{})
 	if err != nil {
 		t.Fatalf("refusing an address that merely fails to resolve: %v", err)
 	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("this machine cannot hold a port open in order to close it: %v", err)
+	}
+	dead := listener.Addr().String()
+	listener.Close()
+	client = directConnection(client)
+	dialer := &net.Dialer{Resolver: &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", dead)
+		},
+	}}
+	client.HTTP.Transport.(*http.Transport).DialContext = dialer.DialContext
 	return client
 }
 

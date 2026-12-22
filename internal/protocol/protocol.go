@@ -290,10 +290,11 @@ func Resolve(base *url.URL, reference string) (*url.URL, error) {
 	// the configured base, so that is the boundary a reference may not cross —
 	// not merely the base directory, which would let a manifest name any file
 	// the machine happens to serve (DESIGN.md 5.2: addresses are derived, never
-	// handed over as arbitrary remote input).
-	if !strings.HasPrefix(absolute.Path, directoryOf(base)+Prefix+"/") {
+	// handed over as arbitrary remote input). It is compared on the escaped
+	// spelling, because that is the one a server matches locations with.
+	if !strings.HasPrefix(absolute.EscapedPath(), escapedDirectoryOf(base)+Prefix+"/") {
 		return nil, fmt.Errorf("protocol: %q resolves to %s, outside the %s/ directory of %s",
-			reference, absolute.Path, Prefix, base.Scheme+"://"+base.Host)
+			reference, absolute.EscapedPath(), Prefix, base.Scheme+"://"+base.Host)
 	}
 	return &absolute, nil
 }
@@ -308,14 +309,17 @@ func referencePath(reference string) string {
 	return path.Clean(candidate.Path)
 }
 
-// directoryOf is a base URL's path as a directory, which is what every
-// reference in a catalog or manifest resolves against.
-func directoryOf(base *url.URL) string {
-	if base.Path == "" {
+// escapedDirectoryOf is a base URL's path as the directory it is mounted under, in
+// the spelling a server matches its locations with — which is why a boundary is
+// compared in it: decoded, an escape standing for a separator and a real separator
+// are one string.
+func escapedDirectoryOf(base *url.URL) string {
+	directory := base.EscapedPath()
+	if directory == "" {
 		return "/"
 	}
-	if strings.HasSuffix(base.Path, "/") {
-		return base.Path
+	if strings.HasSuffix(directory, "/") {
+		return directory
 	}
-	return base.Path + "/"
+	return directory + "/"
 }

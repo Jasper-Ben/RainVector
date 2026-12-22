@@ -60,6 +60,7 @@ location /rainvector/ {
   proxy_pass http://127.0.0.1:8080/; # the trailing slash is what removes the mount
   auth_basic "rainvector";
   auth_basic_user_file /etc/nginx/rainvector.passwd;
+  proxy_set_header Authorization ""; # the cache behind has no accounts of its own
 }
 ```
 
@@ -86,13 +87,21 @@ spec:
                   number: 8080
 ```
 
+A proxy forwards what it is given, so an ingress needs one more line to say what the
+nginx block above says with `proxy_set_header`:
+`nginx.ingress.kubernetes.io/configuration-snippet: 'proxy_set_header Authorization
+"";'`. Nothing the client does depends on it — its credential is offered to the
+address it was configured with and to nothing else, whatever the proxy then does
+with it — but ADR 0004 says authentication ends at the front door, and an operator
+reading that literally will want the cache's own log to agree.
+
 A client configured with `https://weather.example.org/rainvector/` then asks for
 `/rainvector/api/v1/catalog.json`, and the credential travels no further than the
-proxy. Both halves of that sentence are executed rather than asserted: a
-deployment of exactly this shape, with two mount prefixes, two independent caches
-and a front door that ends the TLS, is in
+proxy. Both halves of that sentence are executed rather than asserted: a deployment
+of exactly this shape, with two mount prefixes, two independent caches and a front
+door that ends the TLS and answers for the credential itself, is in
 [`cmd/rainvector/proxy_test.go`](../cmd/rainvector/proxy_test.go), and the caches'
-own logs are read for the prefix and the credential that must not be in them.
+own logs are read both for the prefix and for a credential that must not be in them.
 
 ## Catalog
 

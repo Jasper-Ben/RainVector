@@ -28,6 +28,9 @@ func TestACacheAddressIsReadTheWayAnOperatorTypesIt(t *testing.T) {
 		// separator: cleaning the unescaped form would move the mount, and with it
 		// the credential configured beside it.
 		{"https://cache.example/a%2Fb", "https://cache.example/a%2Fb/"},
+		// Two escapes are two characters of one name, and no empty segment: the
+		// doubled slash that is refused below is a pair of separators.
+		{"https://cache.example/a%2F%2Fb", "https://cache.example/a%2F%2Fb/"},
 		{"https://cache.example/my%20cache", "https://cache.example/my%20cache/"},
 		// HTTP is the transport of the private proxy upstream, and of the tests
 		// that run on this machine; nowhere else does this client speak it
@@ -60,6 +63,10 @@ func TestACacheAddressIsReadTheWayAnOperatorTypesIt(t *testing.T) {
 		{"cache.example/rainvector", "a directory with no host to put it under"},
 		{"https://", "a scheme with nothing after it"},
 		{"https://cache.example/../secrets", "a prefix that climbs out of the server's root"},
+		// A proxy that merges slashes and one configured not to serve two different
+		// locations for this spelling, so which one the credential reaches would
+		// depend on the machine rather than on what was typed.
+		{"https://cache.example/rain//vector", "a path segment of its own standing for no directory"},
 		{"https://cache.example:84o3", "a port that is not a number"},
 		{"not a url", "not a URL"},
 	} {

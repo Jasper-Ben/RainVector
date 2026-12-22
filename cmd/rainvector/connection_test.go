@@ -203,6 +203,8 @@ func TestACredentialFileHoldsOneLineAndNothingElse(t *testing.T) {
 		// A blank continuation is a file that was left open in an editor, and a
 		// carriage return inside the line is one header cannot carry.
 		{"traveler:sunny afternoon\n  \n", because},
+		// One line ending is how a text file ends; two are a file that goes on.
+		{"traveler:sunny afternoon\n\n", because},
 		{"traveler:sunny\r afternoon\n", because},
 		{"sunny afternoon without anybody\n", "a credential file with no user in it was used"},
 		{"", "an empty credential file was used"},
