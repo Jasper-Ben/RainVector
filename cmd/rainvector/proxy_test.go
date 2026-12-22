@@ -333,9 +333,13 @@ type privateCache struct {
 // published below a mount of its own.
 func servePrivateCache(t *testing.T, root, mount, user string, one publication) *privateCache {
 	t.Helper()
-	cache := servePublished(t, root, one)
-	if !strings.HasPrefix(cache.address(), "https://127.0.0.1") {
-		t.Fatalf("the deployment's cache is not answering over TLS on this machine's own address: %s", cache.address())
+	// The deployment as ADR 0004 states it: a cache answering in the clear on the
+	// proxy's own machine, and a front door in front of it that ends the TLS, asks for
+	// the credential, and is published below a mount of its own. Only the far hop is
+	// plaintext, and no client address in this test is.
+	cache := servePublishedInClear(t, root, one)
+	if !strings.HasPrefix(cache.address(), "http://127.0.0.1") {
+		t.Fatalf("the deployment's upstream is not answering in the clear on a private address: %s", cache.address())
 	}
 	door := frontDoor(t, user, frontPassword, mount, cache.address())
 	server := httptest.NewUnstartedServer(door.around)

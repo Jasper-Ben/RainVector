@@ -190,7 +190,24 @@ type publication struct {
 	at      time.Time
 }
 
+// servePublished is a cache as a client is allowed to see it: HTTPS, with the
+// certificate the operating system is told to vouch for (docs/protocol.md: Addresses).
 func servePublished(t *testing.T, root string, publications ...publication) *servedCache {
+	t.Helper()
+	return startPublished(t, root, false, publications...)
+}
+
+// servePublishedInClear is a cache with no TLS of its own, which is the one place
+// ADR 0004 puts plaintext: on the machine running the proxy, behind the front door that
+// ends it. Nothing is pointed at one of these as a cache address — an address must be
+// HTTPS — so it exists for the test that runs a real front door in front of a real
+// cache and wants the hop between them to be the documented one.
+func servePublishedInClear(t *testing.T, root string, publications ...publication) *servedCache {
+	t.Helper()
+	return startPublished(t, root, true, publications...)
+}
+
+func startPublished(t *testing.T, root string, inTheClear bool, publications ...publication) *servedCache {
 	t.Helper()
 	store, err := storage.Open(root, nil)
 	if err != nil {
@@ -202,9 +219,12 @@ func servePublished(t *testing.T, root string, publications ...publication) *ser
 		t.Helper()
 		t.Logf("cache: "+format, args...)
 	}
-	// HTTPS, with the certificate the operating system is told to vouch for: the
-	// only transport this protocol is spoken in (DESIGN.md 5.2).
-	server := serveTrusted(t, watched.around(handler))
+	var server *httptest.Server
+	if inTheClear {
+		server = httptest.NewServer(watched.around(handler))
+	} else {
+		server = serveTrusted(t, watched.around(handler))
+	}
 	cache := &servedCache{t: t, root: root, store: store, server: server, log: watched}
 	for _, one := range publications {
 		if err := cache.publish(t, one); err != nil {
