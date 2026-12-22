@@ -67,6 +67,10 @@ func TestACacheAddressIsReadTheWayAnOperatorTypesIt(t *testing.T) {
 		// locations for this spelling, so which one the credential reaches would
 		// depend on the machine rather than on what was typed.
 		{"https://cache.example/rain//vector", "a path segment of its own standing for no directory"},
+		// The one shape that a leading-slash trim would have let through: cleaning
+		// this one does not merely merge two separators, it moves the mount.
+		{"https://cache.example//rainvector/", "a path that begins with a directory of no name"},
+		{"https://cache.example//", "a path that is nothing but a doubled slash"},
 		{"https://cache.example:84o3", "a port that is not a number"},
 		{"not a url", "not a URL"},
 	} {

@@ -87,13 +87,19 @@ spec:
                   number: 8080
 ```
 
-A proxy forwards what it is given, so an ingress needs one more line to say what the
-nginx block above says with `proxy_set_header`:
+A proxy forwards what it is given, so an ingress has to be told to drop the header the
+way the nginx block above does with `proxy_set_header`. ingress-nginx has no first-class
+annotation for it: the way is
 `nginx.ingress.kubernetes.io/configuration-snippet: 'proxy_set_header Authorization
-"";'`. Nothing the client does depends on it — its credential is offered to the
-address it was configured with and to nothing else, whatever the proxy then does
-with it — but ADR 0004 says authentication ends at the front door, and an operator
-reading that literally will want the cache's own log to agree.
+"";'`, which the controller ignores unless its ConfigMap sets
+`allow-snippet-annotations: "true"`, and which the project itself rates a Critical-risk
+annotation, because it injects raw nginx configuration into the location. Ask for it
+only where that is an accepted risk — a proxy in front that is configured to strip the
+header needs no snippet at all. Nothing the client does depends on any of this: its
+credential is offered to the address it was configured with and to nothing else,
+whatever the proxy then does with it. But ADR 0004 says authentication ends at the
+front door, and an operator reading that literally will want the cache's own log to
+agree.
 
 A client configured with `https://weather.example.org/rainvector/` then asks for
 `/rainvector/api/v1/catalog.json`, and the credential travels no further than the
