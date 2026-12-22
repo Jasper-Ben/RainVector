@@ -54,6 +54,15 @@ func TestAddresses(t *testing.T) {
 func TestReferencesStayOnTheConfiguredCache(t *testing.T) {
 	bare := mustURL(t, "https://cache.example")
 	prefixed := mustURL(t, "https://cache.example/storage")
+	// A mount whose name needed escaping, spelled as an operator would spell it: the
+	// escape belongs to one directory's name, and has to survive into every address
+	// derived from it. Cleared on the way through, the request — and the credential
+	// configured beside it — would go to a different directory than the one the
+	// operator pointed at (ADR 0004).
+	mounted, err := Address("https://cache.example/a%2Fb")
+	if err != nil {
+		t.Fatalf("refusing an address an operator may configure: %v", err)
+	}
 
 	for _, test := range []struct {
 		name  string
@@ -64,6 +73,8 @@ func TestReferencesStayOnTheConfiguredCache(t *testing.T) {
 		{name: "relative under a bare host", base: bare, gives: CatalogPath(), want: "https://cache.example/api/v1/catalog.json"},
 		{name: "relative under a path prefix", base: prefixed, gives: CatalogPath(), want: "https://cache.example/storage/api/v1/catalog.json"},
 		{name: "leading slash", base: bare, gives: "/" + CatalogPath(), want: "https://cache.example/api/v1/catalog.json"},
+		{name: "an escaped mount segment stays escaped", base: mounted, gives: CatalogPath(), want: "https://cache.example/a%2Fb/api/v1/catalog.json"},
+		{name: "an escaped mount and an object", base: mounted, gives: "api/v1/objects/" + digestA + ".bin.zz", want: "https://cache.example/a%2Fb/api/v1/objects/" + digestA + ".bin.zz"},
 	} {
 		got, err := Resolve(test.base, test.gives)
 		if err != nil {

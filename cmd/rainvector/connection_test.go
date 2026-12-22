@@ -107,23 +107,15 @@ func TestACacheTestNeedsNoProviderKeyAndIgnoresOne(t *testing.T) {
 }
 
 // The front door of a private cache is somebody else's software, and what it asks
-// for is a user and a password: the credential is read from protected
-// configuration, from a file nobody else on the machine can read, and it is offered
-// to the address it was configured beside and nowhere else (ADR 0004,
-// issue #1 story 36).
+// for is a user and a password. The credential comes from protected configuration,
+// from a file nobody else on the machine can read, and it goes to the TLS address it
+// was named beside and nowhere else (ADR 0004, issue #1 story 36): a working
+// deployment's front door is met over TLS, end to end, in
+// TestACacheBehindARealHTTPProxyAnswersToATraveler.
 func TestACacheTestAnswersTheFrontDoorItWasConfiguredWith(t *testing.T) {
 	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
 	front := httptest.NewServer(frontDoor(t, "traveler", "sunny afternoon", "", cache.address()).around)
 	t.Cleanup(front.Close)
-
-	var stdout bytes.Buffer
-	if err := run([]string{"cache", "test", "--cache", front.URL,
-		"--auth-file", writeCredentialFile(t, "traveler", "sunny afternoon")}, &stdout); err != nil {
-		t.Fatalf("testing a cache behind its front door: %v\n%s", err, stdout.String())
-	}
-	if !strings.Contains(stdout.String(), "reachable") {
-		t.Errorf("the answer is not that the cache is reachable:\n%s", stdout.String())
-	}
 
 	// Without the file, the same cache answers the way a front door does, and the
 	// answer says that is what happened.
@@ -136,52 +128,27 @@ func TestACacheTestAnswersTheFrontDoorItWasConfiguredWith(t *testing.T) {
 		t.Errorf("the failure does not say a credential is what was missing: %v", err)
 	}
 
-	// A credential in the wrong file is still a secret in the wrong file.
-	var loose bytes.Buffer
+	// A credential named beside an address that answers in plaintext is refused
+	// before a byte of it leaves this machine. The address itself is legal — a cache
+	// on this machine's own number needs no front door, and none asks for one — but a
+	// password is not something to hand over on a wire anybody on the host can read
+	// (DESIGN.md 4.3, ADR 0004).
+	var clear bytes.Buffer
 	if err := run([]string{"cache", "test", "--cache", front.URL,
+		"--auth-file", writeCredentialFile(t, "traveler", "sunny afternoon")}, &clear); err == nil {
+		t.Errorf("a credential was configured for an address that answers in plaintext:\n%s", clear.String())
+	} else if !strings.Contains(err.Error(), "plaintext") {
+		t.Errorf("a credential beside a plaintext address was refused as something else: %v", err)
+	}
+
+	// A credential in the wrong file is still a secret in the wrong file, and it is
+	// noticed before anything is asked of anybody.
+	var loose bytes.Buffer
+	if err := run([]string{"cache", "test", "--cache", "https://cache.invalid/",
 		"--auth-file", looseCredentialFile(t)}, &loose); err == nil {
 		t.Errorf("a credential file readable by strangers was used:\n%s", loose.String())
-	}
-}
-
-// A credential is a fact about one endpoint. Two caches on one machine must not
-// come to share one: what the second is told is what the second was configured to
-// be told (DESIGN.md 4.3).
-func TestOneCachesCredentialIsNotOfferedToAnother(t *testing.T) {
-	private := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
-	front := httptest.NewServer(frontDoor(t, "traveler", "sunny afternoon", "", private.address()).around)
-	t.Cleanup(front.Close)
-
-	var asked []http.Header
-	open := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		asked = append(asked, r.Header.Clone())
-		if r.URL.Path == "/api/v1/catalog.json" {
-			writeTestJSON(w, &protocol.Catalog{
-				ProtocolVersion: protocol.Version,
-				Forecasts: []protocol.CatalogEntry{{
-					Provider: "knmi", Region: "nl", SchemaVersion: 1,
-					Href: "api/v1/forecasts/knmi/nl/latest.json",
-				}},
-			})
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	t.Cleanup(open.Close)
-
-	var first bytes.Buffer
-	if err := run([]string{"cache", "test", "--cache", front.URL,
-		"--auth-file", writeCredentialFile(t, "traveler", "sunny afternoon")}, &first); err != nil {
-		t.Fatalf("testing the private cache: %v\n%s", err, first.String())
-	}
-	var second bytes.Buffer
-	if err := run([]string{"cache", "test", "--cache", open.URL}, &second); err != nil {
-		t.Fatalf("testing the open cache: %v\n%s", err, second.String())
-	}
-	for _, headers := range asked {
-		if value := headers.Get("Authorization"); value != "" {
-			t.Errorf("the private cache's credential arrived at an open cache: %q", value)
-		}
+	} else if !strings.Contains(err.Error(), "readable by group or others") {
+		t.Errorf("a credential file with the wrong mode was refused as something else: %v", err)
 	}
 }
 
@@ -222,28 +189,36 @@ func TestAFailedTestAndAFailedRefreshLeaveTheChosenCacheAlone(t *testing.T) {
 	}
 }
 
-// A credential file is read as it was written: the password keeps the characters the
-// operator typed, and a file that holds more than the one line a credential is gets
-// refused rather than sent over the wire (DESIGN.md 4.3, issue #1 story 36).
+// A credential file is one line of user:password, read as it was written and with
+// nothing else in it (DESIGN.md 4.3, issue #1 story 36). What the password has to be
+// to work is proved where a front door can say so, over TLS, in
+// TestACacheBehindARealHTTPProxyAnswersToATraveler; what gets refused before any
+// request is made is proved here.
 func TestACredentialFileHoldsOneLineAndNothingElse(t *testing.T) {
-	const password = "sunny afternoon "
-	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
-	front := httptest.NewServer(frontDoor(t, "traveler", password, "", cache.address()).around)
-	t.Cleanup(front.Close)
+	const address = "https://cache.invalid/"
+	const because = "a credential file that is more than one line was used, and its extra content with it"
 
-	var stdout bytes.Buffer
-	if err := run([]string{"cache", "test", "--cache", front.URL,
-		"--auth-file", writeCredentialFile(t, "traveler", password)}, &stdout); err != nil {
-		t.Fatalf("a password ending in a space was not offered as it was written: %v\n%s", err, stdout.String())
-	}
-
-	note := filepath.Join(t.TempDir(), "two-lines")
-	if err := os.WriteFile(note, []byte("traveler:sunny afternoon\nthe dog is called Bijt\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var extra bytes.Buffer
-	if err := run([]string{"cache", "test", "--cache", front.URL, "--auth-file", note}, &extra); err == nil {
-		t.Errorf("a credential file holding a second line was used, and the second line with it:\n%s", extra.String())
+	for _, test := range []struct{ gives, because string }{
+		{"traveler:sunny afternoon\nthe dog is called Bijt\n", because},
+		// A blank continuation is a file that was left open in an editor, and a
+		// carriage return inside the line is one header cannot carry.
+		{"traveler:sunny afternoon\n  \n", because},
+		{"traveler:sunny\r afternoon\n", because},
+		{"sunny afternoon without anybody\n", "a credential file with no user in it was used"},
+		{"", "an empty credential file was used"},
+	} {
+		path := filepath.Join(t.TempDir(), "credential")
+		if err := os.WriteFile(path, []byte(test.gives), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The file has to be what stopped the command, rather than a host nobody
+		// resolved: every refusal of a secret file names the file.
+		var stdout bytes.Buffer
+		if err := run([]string{"cache", "test", "--cache", address, "--auth-file", path}, &stdout); err == nil {
+			t.Errorf("%s:\n%s", test.because, stdout.String())
+		} else if !strings.Contains(err.Error(), path) {
+			t.Errorf("%s, and the failure did not name the file: %v", test.because, err)
+		}
 	}
 }
 
@@ -271,6 +246,10 @@ func frontDoor(t *testing.T, user, password, mount, upstream string) *frontDoorL
 			return
 		}
 		log.record(r.URL.Path, sentUser)
+		// What ends at the front door is the authentication as well as the TLS: the
+		// request is forwarded without the credential, because the cache behind has no
+		// account system to check it against (ADR 0004).
+		r.Header.Del("Authorization")
 		if mount != "" {
 			if !strings.HasPrefix(r.URL.Path, mount+"/") {
 				// The mount is the only thing this proxy forwards. A proxy that

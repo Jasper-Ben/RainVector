@@ -90,6 +90,9 @@ func Address(raw string) (*url.URL, error) {
 func quotable(parsed *url.URL) string {
 	hidden := *parsed
 	hidden.RawQuery, hidden.Fragment, hidden.ForceQuery = "", "", false
+	// The whole of the userinfo goes, not just the password: a user name is where a
+	// device token tends to live these days.
+	hidden.User = nil
 	return hidden.Redacted()
 }
 
@@ -119,11 +122,12 @@ func isLoopback(host string) bool {
 // is. Credentials never arrive inside the address, which Address refuses
 // outright; they are supplied beside it, from protected configuration.
 //
-// They are also sent nowhere but TLS, with the one exception Address itself
-// allows: a cache at this machine's own number. That exception costs nothing in
-// secrecy, because reading another process's loopback traffic takes the same
-// privileges that already let it read the 0600 file the credential came from; the
-// private upstream leg of ADR 0004 lives there, and nothing else does.
+// They are never offered over plaintext at all, which is what NewClient refuses: a
+// deployment with a front door has an HTTPS address by ADR 0004, and the plaintext
+// that Address does allow is this machine's own number, where there is no front
+// door to answer. Sniffing even that wire takes privileges — CAP_NET_RAW in a
+// container sharing a host network, for one — which reading the 0600 file this came
+// from does not.
 type Credential struct {
 	User     string
 	Password string

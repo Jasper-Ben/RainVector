@@ -41,13 +41,14 @@ import (
 // trusts the certificate authority they name through the operating system's trust
 // store rather than through anything in this program's own code.
 const (
-	trustCAEnv        = "RAINVECTOR_TEST_TRUST_CA"
-	privateCacheAEnv  = "RAINVECTOR_TEST_CACHE_A"
-	privateCacheBEnv  = "RAINVECTOR_TEST_CACHE_B"
-	privateCredential = "RAINVECTOR_TEST_CREDENTIAL"
-	wrongCredential   = "RAINVECTOR_TEST_WRONG_CREDENTIAL"
-	privateDirectory  = "RAINVECTOR_TEST_DIRECTORY"
-	stateProbeName    = ".state-before-the-refused-refresh"
+	trustCAEnv       = "RAINVECTOR_TEST_TRUST_CA"
+	privateCacheAEnv = "RAINVECTOR_TEST_CACHE_A"
+	privateCacheBEnv = "RAINVECTOR_TEST_CACHE_B"
+	credentialAEnv   = "RAINVECTOR_TEST_CREDENTIAL_A"
+	credentialBEnv   = "RAINVECTOR_TEST_CREDENTIAL_B"
+	wrongCredential  = "RAINVECTOR_TEST_WRONG_CREDENTIAL"
+	privateDirectory = "RAINVECTOR_TEST_DIRECTORY"
+	stateProbeName   = ".state-before-the-refused-refresh"
 
 	// The marker for the second child half: the same commands, from a machine that
 	// trusts nothing this test made.
@@ -57,10 +58,14 @@ const (
 	// is a thing that could have gone wrong and been seen.
 	providerKeyInUse = "a-key-that-must-not-travel"
 
-	// The one pair every private cache built here knows, and the user its credential
-	// files are written for.
-	frontUser     = "traveler"
-	frontPassword = "sunny afternoon"
+	// Every private cache built here answers to a user of its own, which is what
+	// makes "a credential is offered only to the endpoint it was named beside" a thing
+	// the two front doors could contradict. The password's last character is a space
+	// on purpose: a file read as one line has to hand that password over exactly as
+	// it was written.
+	frontUserA    = "traveler"
+	frontUserB    = "mirror"
+	frontPassword = "sunny afternoon "
 )
 
 // TestACacheBehindARealHTTPProxyAnswersToATraveler runs the whole deployment: two
@@ -83,8 +88,8 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 	// fronts, and the same forecast each derived from the provider on its own. The
 	// publication times differ, so their validators do too, and a borrowed validator
 	// would then show up as a record that does not match the document it came from.
-	first := servePrivateCache(t, t.TempDir(), authority, "/rainvector", december)
-	second := servePrivateCache(t, t.TempDir(), authority, "/rain", publication{
+	first := servePrivateCache(t, t.TempDir(), "/rainvector", frontUserA, authority, december)
+	second := servePrivateCache(t, t.TempDir(), "/rain", frontUserB, authority, publication{
 		payload: december.payload,
 		at:      december.at.Add(3 * time.Minute),
 	})
@@ -95,7 +100,8 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 		trustCAEnv+"="+authority.file,
 		privateCacheAEnv+"="+first.address,
 		privateCacheBEnv+"="+second.address,
-		privateCredential+"="+writeCredentialFile(t, frontUser, frontPassword),
+		credentialAEnv+"="+writeCredentialFile(t, frontUserA, frontPassword),
+		credentialBEnv+"="+writeCredentialFile(t, frontUserB, frontPassword),
 		wrongCredential+"="+writeWrongCredentialFile(t),
 		privateDirectory+"="+dir,
 	)
@@ -117,7 +123,7 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 	refused.Env = append(withoutTrust(os.Environ()),
 		trustCAEnv+"="+authority.file,
 		privateCacheAEnv+"="+first.address,
-		privateCredential+"="+writeCredentialFile(t, frontUser, frontPassword),
+		credentialAEnv+"="+writeCredentialFile(t, frontUserA, frontPassword),
 		expectUntrusted+"=1",
 	)
 	out, err = refused.CombinedOutput()
@@ -161,6 +167,15 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 	if wasOffered(second, one.ETag) || wasOffered(first, two.ETag) {
 		t.Errorf("a validator was offered to a cache that never issued it: %q and %q", one.ETag, two.ETag)
 	}
+	// And each record states the validator its own cache answers with now, asked
+	// straight of that cache rather than of the client: a record that had been written
+	// under the other endpoint's name would state the other's answer here.
+	if mine, answers := one.ETag, manifestETag(t, first); mine != answers {
+		t.Errorf("%s's record states %q, and that cache answers with %s", first.address, mine, answers)
+	}
+	if mine, answers := two.ETag, manifestETag(t, second); mine != answers {
+		t.Errorf("%s's record states %q, and that cache answers with %s", second.address, mine, answers)
+	}
 
 	// What the front doors were asked for, and what the caches behind them heard.
 	for _, deployment := range []*privateCache{first, second} {
@@ -172,8 +187,13 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 			if !strings.HasPrefix(seen.path, deployment.mount+"/") {
 				t.Errorf("the front door at %s was asked for %s, outside its mount", deployment.address, seen.path)
 			}
-			if seen.credential != "traveler" {
-				t.Errorf("%s arrived at the front door with credential %q", seen.path, seen.credential)
+			// Each front door knows one user, and each command named the credential
+			// file of the endpoint it was given: a credential travelling to the wrong
+			// deployment would show up here as the wrong name at the wrong door
+			// (issue #1 story 36).
+			if seen.credential != deployment.user {
+				t.Errorf("%s arrived at %s as %q, whose front door knows only %q",
+					seen.path, deployment.address, seen.credential, deployment.user)
 			}
 		}
 		for _, line := range deployment.cache.log.all() {
@@ -183,11 +203,15 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 			if line.query != "" {
 				t.Errorf("%s?%s: a cache request carried a query", line.path, line.query)
 			}
-			// A proxy forwards what it is given, so the credential the cache hears is
-			// the front door's own pair. What must never appear on this wire, at any
-			// depth, is the provider key (DESIGN.md 4.3, issue #1 story 38) — and the
-			// child was run with one in its environment precisely so this would show
-			// up if a code path ever decided to be helpful.
+			// The front door answers the challenge itself and forwards the request
+			// without the credential, which is what ADR 0004 means by terminating
+			// authentication at the proxy. What must never appear on this wire at any
+			// depth, in any header, is the provider key (DESIGN.md 4.3, issue #1 story
+			// 38) — and the child was run with one in its environment precisely so
+			// this would show up if a code path ever decided to be helpful.
+			if value := line.headers.Get("Authorization"); value != "" {
+				t.Errorf("a credential reached the cache behind its front door at %s: %s", line.path, value)
+			}
 			for name, values := range line.headers {
 				for _, value := range values {
 					if strings.Contains(value, providerKeyInUse) {
@@ -228,12 +252,13 @@ func travelerInTheChildProcess(t *testing.T) {
 	// caches' own logs can be read for it.
 	t.Setenv("KNMI_OPEN_DATA_API_KEY", providerKeyInUse)
 	first, second := mustEnv(t, privateCacheAEnv), mustEnv(t, privateCacheBEnv)
-	credential, dir := mustEnv(t, privateCredential), mustEnv(t, privateDirectory)
+	one, two := mustEnv(t, credentialAEnv), mustEnv(t, credentialBEnv)
+	dir := mustEnv(t, privateDirectory)
 
 	for _, args := range [][]string{
-		{"cache", "test", "--cache", first, "--auth-file", credential},
-		{"refresh", "--cache", first, "--auth-file", credential, "--dir", dir},
-		{"refresh", "--cache", second, "--auth-file", credential, "--dir", dir},
+		{"cache", "test", "--cache", first, "--auth-file", one},
+		{"refresh", "--cache", first, "--auth-file", one, "--dir", dir},
+		{"refresh", "--cache", second, "--auth-file", two, "--dir", dir},
 	} {
 		var out bytes.Buffer
 		if err := run(args, &out); err != nil {
@@ -268,7 +293,7 @@ func untrustedTraveler(t *testing.T) {
 	t.Helper()
 	var out bytes.Buffer
 	err := run([]string{"cache", "test", "--cache", mustEnv(t, privateCacheAEnv),
-		"--auth-file", mustEnv(t, privateCredential)}, &out)
+		"--auth-file", mustEnv(t, credentialAEnv)}, &out)
 	switch {
 	case err == nil:
 		t.Errorf("a cache whose certificate nothing on this machine trusts was accepted:\n%s", out.String())
@@ -280,11 +305,13 @@ func untrustedTraveler(t *testing.T) {
 }
 
 // privateCache is one deployment: the cache answering in the clear on a private
-// address, and the HTTPS front door the world is told to use.
+// address, and the HTTPS front door the world is told to use, which asks for a user
+// of its own.
 type privateCache struct {
 	cache   *servedCache
 	front   *frontDoorLog
 	mount   string
+	user    string
 	address string
 }
 
@@ -292,13 +319,13 @@ type privateCache struct {
 // into its own directory and answering in the clear on a private address, and a
 // front door in front of it that ends the TLS, asks for the credential, and is
 // published below a mount of its own.
-func servePrivateCache(t *testing.T, root string, authority *certificateAuthority, mount string, one publication) *privateCache {
+func servePrivateCache(t *testing.T, root, mount, user string, authority *certificateAuthority, one publication) *privateCache {
 	t.Helper()
 	cache := servePublished(t, root, one)
 	if !strings.HasPrefix(cache.address(), "http://127.0.0.1") {
 		t.Fatalf("the deployment's upstream is not answering in the clear on a private address: %s", cache.address())
 	}
-	door := frontDoor(t, frontUser, frontPassword, mount, cache.address())
+	door := frontDoor(t, user, frontPassword, mount, cache.address())
 	server := httptest.NewUnstartedServer(door.around)
 	// The certificate is this test's own authority's, valid for this machine's
 	// address: a private cache with no publicly known name, which is what a home
@@ -311,7 +338,7 @@ func servePrivateCache(t *testing.T, root string, authority *certificateAuthorit
 	if err != nil {
 		t.Fatalf("the front door's address is not one a client may configure: %v", err)
 	}
-	return &privateCache{cache: cache, front: door, mount: mount, address: address.String()}
+	return &privateCache{cache: cache, front: door, mount: mount, user: user, address: address.String()}
 }
 
 // payloadsAsked counts the payload requests one cache actually answered, which is
@@ -325,6 +352,25 @@ func payloadsAsked(cache *privateCache) int {
 		}
 	}
 	return asks
+}
+
+// manifestETag asks one cache, in the plainest way there is, what validator it puts
+// on the manifest it serves right now.
+func manifestETag(t *testing.T, cache *privateCache) string {
+	t.Helper()
+	reference, err := protocol.ManifestPath("knmi", "nl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.Get(strings.TrimSuffix(cache.cache.address(), "/") + "/" + reference)
+	if err != nil {
+		t.Fatalf("asking %s for its own manifest: %v", cache.address, err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("asking %s for its own manifest: %s", cache.address, response.Status)
+	}
+	return response.Header.Get("ETag")
 }
 
 // wasOffered reports whether one cache was ever asked with that validator, which is
@@ -388,11 +434,12 @@ func newCertificateAuthority(t *testing.T) *certificateAuthority {
 }
 
 // writeWrongCredentialFile is a real credential file with the right mode and the
-// wrong password, which is the commonest way a front door is met.
+// wrong password, which is the commonest way a front door is met: the second
+// deployment's user, with yesterday's password for it.
 func writeWrongCredentialFile(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "wrong-credential")
-	if err := os.WriteFile(path, []byte(frontUser+":yesterday afternoon\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(frontUserB+":yesterday afternoon\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path

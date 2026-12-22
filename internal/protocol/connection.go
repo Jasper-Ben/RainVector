@@ -36,14 +36,15 @@ type Report struct {
 	// UpdatedAt is the catalog's own, which is when the cache derived this answer
 	// rather than when anything was published.
 	UpdatedAt time.Time
-	// Forecasts is the cache's coverage: everything it can serve, which is not
-	// necessarily what this client came for.
+	// Forecasts is everything this cache can serve, which is not necessarily what
+	// this client came for. Whether a trip is covered by any of it is a different
+	// question, answered by an evaluation (GLOSSARY: Coverage).
 	Forecasts []CatalogEntry
 }
 
-// Covers is the entry for one forecast region, or nil when the cache does not
-// list it. Coverage is what a cache can serve; whether a given trip is covered by
-// what it serves is a different question, answered by an evaluation
+// Covers is the entry naming one forecast region, or nil when the cache does not
+// list it at all. Naming what a cache serves is one thing; whether a trip is covered
+// by what it serves is another, and is answered by an evaluation
 // (GLOSSARY: Coverage).
 func (r *Report) Covers(region snapshot.Region) *CatalogEntry {
 	for index := range r.Forecasts {

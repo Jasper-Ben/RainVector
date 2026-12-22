@@ -41,12 +41,12 @@ documents it serves ([ADR 0004](../adr/0004-terminate-cache-tls-and-authenticati
 Every address in this protocol is derived from that base, so a manifest is never
 arbitrary remote input ([DESIGN.md 5.2](../DESIGN.md)).
 
-A credential for a front door is offered over TLS, with the one exception above:
-this machine's own address, which is where the private upstream of
-[ADR 0004](../adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)
-lives, and where reading the wire already takes the privileges that let a process
-read the file the credential came from. A weather provider's key is never sent to
-a cache at all, at any depth ([DESIGN.md 4.3](../DESIGN.md)).
+A credential for a front door is never offered over plaintext, not even to this
+machine's own address: a deployment with a front door has an HTTPS address by
+[ADR 0004](../adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md), and
+the plaintext an address may otherwise name is a cache answering locally, where
+nobody is asking to be let in. A weather provider's key is never sent to a cache at
+all, at any depth ([DESIGN.md 4.3](../DESIGN.md)).
 
 ### Mounted below a proxy
 

@@ -83,9 +83,14 @@ func TestACacheThatRefusesTheCredentialSaysThatIsWhy(t *testing.T) {
 }
 
 // directConnection is a client that talks to the address it was given, with nothing
-// in between: the transport is Go's own, minus whatever the environment says about
-// proxies, so that a failure is the address's and not a middlebox's.
+// in between: Go's own transport, minus whatever the environment says about proxies,
+// so that the failure is the address's and not a middlebox's. A fixture that already
+// chose a transport — to trust one certificate authority or to verify a different
+// name than it is dialled by — has said how it connects, and is left as it is.
 func directConnection(client *Client) *Client {
+	if client.HTTP.Transport != nil {
+		return client
+	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	client.HTTP.Transport = transport

@@ -273,8 +273,19 @@ func Resolve(base *url.URL, reference string) (*url.URL, error) {
 			return nil, fmt.Errorf("protocol: %q reaches outside the cache's own directory", reference)
 		}
 	}
-	candidate.Path = join(base.Path, candidate.Path)
-	absolute := base.ResolveReference(candidate)
+	// Resolution happens on the escaped spellings, and the answer keeps both: a base
+	// mounted under a name containing an escape must stay that one directory, or the
+	// request — and the credential configured beside it — goes somewhere the operator
+	// did not point at.
+	escaped := join(base.EscapedPath(), candidate.EscapedPath())
+	plain, err := url.PathUnescape(escaped)
+	if err != nil {
+		return nil, fmt.Errorf("protocol: %q resolves to a path that cannot be spelled: %v", reference, err)
+	}
+	// A copy rather than the caller's base: this is a new address, and the base the
+	// operator configured stays as it was spelled.
+	absolute := *base
+	absolute.Path, absolute.RawPath = plain, escaped
 	// Every address this protocol defines lives under the versioned prefix of
 	// the configured base, so that is the boundary a reference may not cross —
 	// not merely the base directory, which would let a manifest name any file
@@ -284,7 +295,7 @@ func Resolve(base *url.URL, reference string) (*url.URL, error) {
 		return nil, fmt.Errorf("protocol: %q resolves to %s, outside the %s/ directory of %s",
 			reference, absolute.Path, Prefix, base.Scheme+"://"+base.Host)
 	}
-	return absolute, nil
+	return &absolute, nil
 }
 
 // referencePath is where a reference would land, ignoring any host a cache may

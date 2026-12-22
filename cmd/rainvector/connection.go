@@ -79,12 +79,12 @@ func cacheCredential(path string) (protocol.Credential, error) {
 	if err != nil {
 		return protocol.Credential{}, err
 	}
-	// One line, because that is what a credential is; a second line is a file that
-	// is not one, and reading a note-to-self as a password would send it over the
-	// wire. One colon, because a password may hold every other character and a user
-	// name may not hold a colon at all, so the split is unambiguous from the front.
+	// One line, because that is what a credential is: a file that goes on is a note,
+	// and a note read as a password is a secret sent over the wire. A break inside
+	// the first line is refused the same way, and because no header can carry one.
+	// Only the line ending at the very end of the file is forgiven, by the reader.
 	line, more, _ := strings.Cut(secret, "\n")
-	if strings.TrimSpace(more) != "" {
+	if more != "" || strings.ContainsRune(line, '\r') {
 		return protocol.Credential{}, fmt.Errorf("%s holds more than the one user:password line a cache credential is", path)
 	}
 	user, password, ok := strings.Cut(line, ":")
