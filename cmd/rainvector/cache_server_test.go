@@ -887,11 +887,18 @@ func TestAnUnusableCopyDoesNotOpenTheDoorToOlderWeather(t *testing.T) {
 // directory as a whole holds.
 func recordFor(t *testing.T, dir, base string) cacheState {
 	t.Helper()
+	// A record is keyed by the address the client settled on, so asking about one
+	// cache means naming it the way the address book does rather than the way a
+	// test happened to copy it out of a listener.
+	address, err := protocol.Address(base)
+	if err != nil {
+		t.Fatalf("the test named a cache by an address the client would refuse (%q): %v", base, err)
+	}
 	book, note := readCacheBook(dir)
 	if note != "" {
 		t.Fatalf("the cache record is itself unreadable: %s", note)
 	}
-	return book.Sources[base]
+	return book.Sources[address.String()]
 }
 
 // corruptFile changes one byte in a payload, where only the digest will notice.

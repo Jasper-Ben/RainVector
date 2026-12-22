@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
@@ -55,23 +54,13 @@ type Client struct {
 // leave a device waiting for weather it will not get.
 const requestTimeout = 60 * time.Second
 
-// NewClient points a client at a cache. HTTPS is required everywhere except
-// loopback, where the tests' own server lives: a forecast is redistributable
-// data, so there is no reason to hand it over in plaintext to anyone who can
-// watch the wire, and a cache that requires a credential is not this cache.
+// NewClient points a client at a cache; see Address for what an address may say,
+// which is the same question whether it is typed into a flag or saved in a
+// settings screen.
 func NewClient(base string) (*Client, error) {
-	parsed, err := url.Parse(base)
+	parsed, err := Address(base)
 	if err != nil {
-		return nil, errors.New("the cache address is not a URL")
-	}
-	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopback(parsed.Hostname())) {
-		return nil, fmt.Errorf("the cache address %s is not HTTPS", parsed.Scheme+"://"+parsed.Host)
-	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return nil, errors.New("the cache address must name a host and a directory only")
-	}
-	if parsed.Host == "" {
-		return nil, errors.New("the cache address names no host")
+		return nil, err
 	}
 	transport := &http.Client{Timeout: requestTimeout}
 	// A redirect would take the request off the configured cache, and nothing
@@ -268,11 +257,6 @@ func unavailable(err error) error {
 		err = request.Unwrap()
 	}
 	return fmt.Errorf("protocol: %v: %w", err, ErrUnavailable)
-}
-
-func isLoopback(host string) bool {
-	address, err := netip.ParseAddr(host)
-	return err == nil && address.IsLoopback()
 }
 
 // join puts a reference under the base directory, so a cache published below a
