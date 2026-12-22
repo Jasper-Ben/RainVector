@@ -87,15 +87,32 @@ func (c *Client) Test(ctx context.Context, want snapshot.Region) (*Report, error
 		return nil, fmt.Errorf("protocol: %s packages %s/%s in schema %d, past the %d this client can read: %w",
 			c.Base, want.Provider, want.ID, entry.SchemaVersion, SupportedSchema, ErrIncompatible)
 	}
-	// A refresh derives the manifest address from the provider and region it was
-	// asked for rather than from this reference, so a catalog could name anything
-	// here and no request would go there. It is checked anyway, because a catalog
-	// whose own listing cannot be addressed under the configured base is a cache
-	// mounted or published wrong, and that is the thing the traveler wanted to
-	// learn (ADR 0004, DESIGN.md 5.2: addresses are derived, never handed out).
-	if _, err := c.Resolve(entry.Href); err != nil {
+	// What the listing says to ask for is compared with what a refresh would ask
+	// for: the manifest address this protocol derives from the provider and region.
+	// A refresh never follows this reference, so a catalog could name anything here
+	// and no request would go there — and a listing that names somewhere else is a
+	// cache mounted or published wrong, which is exactly what the traveler asked
+	// whether it was (ADR 0004, DESIGN.md 5.2, docs/protocol.md: Catalog).
+	listed, err := c.Resolve(entry.Href)
+	if err != nil {
 		return nil, fmt.Errorf("protocol: %s lists %s/%s at a reference this client cannot use (%v): %w",
 			c.Base, want.Provider, want.ID, err, ErrIncompatible)
+	}
+	// The identifier rule in CheckVersions is what keeps this from ever failing:
+	// names that cannot be addressed were refused with the rest of the document.
+	reference, err := ManifestPath(want.Provider, want.ID)
+	if err != nil {
+		return nil, fmt.Errorf("protocol: %s lists %s/%s, which this protocol cannot address (%v): %w",
+			c.Base, want.Provider, want.ID, err, ErrIncompatible)
+	}
+	wanted, err := c.Resolve(reference)
+	if err != nil {
+		return nil, fmt.Errorf("protocol: %s is not an address this client can protect (%v): %w",
+			c.Base, err, ErrIncompatible)
+	}
+	if listed.String() != wanted.String() {
+		return nil, fmt.Errorf("protocol: %s lists %s/%s at %s, where its manifest for that pair is at %s: %w",
+			c.Base, want.Provider, want.ID, listed, wanted, ErrIncompatible)
 	}
 	return report, nil
 }

@@ -334,6 +334,16 @@ func classify(err error) error {
 		errors.As(err, &roots) || errors.As(err, &verification) {
 		return fmt.Errorf("protocol: %v: %w", err, ErrUntrusted)
 	}
+	// A handshake the far end refused arrives as an alert, which crypto/tls reports
+	// through a net.OpError whose operation is named "remote error" and whose inner
+	// error has no exported type: a front door that insists on a client certificate,
+	// or a proxy that will not speak the version offered, both look like this. It is
+	// the cache's TLS that was not accepted, which is what a traveler needs to hear,
+	// and not that nothing was listening.
+	var remote *net.OpError
+	if errors.As(err, &remote) && remote.Op == "remote error" {
+		return fmt.Errorf("protocol: the cache refused the TLS handshake: %v: %w", err, ErrUntrusted)
+	}
 	var record tls.RecordHeaderError
 	if errors.As(err, &record) {
 		// Not a bad certificate but no TLS at all: the address answered with

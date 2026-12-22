@@ -33,6 +33,7 @@ func TestAFailedConnectionNamesTheKindOfFailure(t *testing.T) {
 	}{
 		{"nothing is listening at that address", nothingListening, ErrUnavailable},
 		{"the host cannot be found", unresolvable, ErrUnknownHost},
+		{"the front door asked for a certificate this client does not have", wantsAClientCertificate, ErrUntrusted},
 		{"the certificate is not one this machine trusts", unknownAuthority, ErrUntrusted},
 		{"the certificate is for somewhere else", wrongHost, ErrUntrusted},
 		{"the certificate ran out", expiredCertificate, ErrUntrusted},
@@ -158,6 +159,33 @@ func unresolvable(t *testing.T) *Client {
 		},
 	}}
 	client.HTTP.Transport.(*http.Transport).DialContext = dialer.DialContext
+	return client
+}
+
+// wantsAClientCertificate is a front door that completes the TLS only for a traveler
+// with a certificate of their own. The refusal comes back as a TLS alert, which
+// crypto/tls hands over through an error with no exported type, so what is checked
+// here is that a handshake the far end refused is told as the cache's TLS going wrong
+// rather than as a host that never answered.
+func wantsAClientCertificate(t *testing.T) *Client {
+	t.Helper()
+	certificate, pool := testCertificate(t, "weather.example.org", false)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("a front door served a request whose handshake was never completed")
+	}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{*certificate}, ClientAuth: tls.RequireAndVerifyClientCert}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	client, err := NewClient(server.URL, Credential{})
+	if err != nil {
+		t.Fatalf("refusing the address of a front door that asks for a certificate: %v", err)
+	}
+	// The certificate itself is trusted and named right: the alert is the only thing
+	// wrong with this TLS, which is what the case is about.
+	client.HTTP.Transport = &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "weather.example.org"},
+	}
 	return client
 }
 

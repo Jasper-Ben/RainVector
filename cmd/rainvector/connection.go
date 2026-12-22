@@ -57,11 +57,27 @@ func (cmd *cacheTestCmd) Run(host runContext) error {
 func printCacheTest(out io.Writer, report *protocol.Report) {
 	fmt.Fprintf(out, "reachable cache=%s\n", report.Address)
 	fmt.Fprintf(out, "protocol=%s\n", report.Protocol)
+	if note := plaintextNote(report.Address); note != "" {
+		fmt.Fprintf(out, "note: %s\n", note)
+	}
 	for _, entry := range report.Forecasts {
 		fmt.Fprintf(out, "serves %s/%s published=%s\n",
 			entry.Provider, entry.Region, formatTime(entry.LatestPublication))
 	}
 	fmt.Fprintf(out, "catalog updated=%s etag=%s\n", formatTime(report.UpdatedAt), report.ETag)
+}
+
+// plaintextNote is the quiet part of a plaintext address said out loud. HTTP is legal
+// for one thing only — the private upstream of a deployment whose front door ends the
+// TLS (ADR 0004) — and a traveler who typed a local port rather than the published
+// HTTPS address is talking to the cache itself, past whatever gate it was behind. The
+// request is the same request and the answer is still true, so this is a note and not
+// a refusal; what it is not is silent (DESIGN.md 4.3.1).
+func plaintextNote(address string) string {
+	if !strings.HasPrefix(address, "http://") {
+		return ""
+	}
+	return address + " answers in plaintext, which reaches a cache directly rather than through the front door published for it; a protected cache is configured with its HTTPS address"
 }
 
 // cacheCredential reads the user and password a private cache's front door asks for

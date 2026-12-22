@@ -139,6 +139,19 @@ func TestAConnectionTestSaysWhetherTheRegionWantedIsServed(t *testing.T) {
 			wants: "reference",
 		},
 		{
+			// The route refresh would take is derived, never read from here, so a
+			// listing that points inside the cache and still somewhere else is a
+			// deployment with its mounts crossed rather than a broken wire — and the
+			// one thing the traveler asked about (docs/protocol.md: Catalog).
+			name: "a listing that is not where its own manifest lives",
+			catalog: func() *Catalog {
+				catalog := goodCatalog()
+				catalog.Forecasts[0].Href = "api/v1/manifests/knmi/nl.json"
+				return catalog
+			},
+			wants: "manifest",
+		},
+		{
 			name: "a listing that asks a question",
 			catalog: func() *Catalog {
 				catalog := goodCatalog()

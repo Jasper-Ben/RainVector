@@ -48,7 +48,10 @@ const (
 	credentialBEnv   = "RAINVECTOR_TEST_CREDENTIAL_B"
 	wrongCredential  = "RAINVECTOR_TEST_WRONG_CREDENTIAL"
 	privateDirectory = "RAINVECTOR_TEST_DIRECTORY"
-	stateProbeName   = ".state-before-the-refused-refresh"
+	// Where the child leaves its record of the directory before the refused refresh.
+	// Outside that directory, so that comparing every byte of it afterwards is a
+	// comparison of what the command could touch and nothing else.
+	stateProbeEnv = "RAINVECTOR_TEST_STATE_PROBE"
 
 	// The marker for the second child half: the same commands, from a machine that
 	// trusts nothing this test made.
@@ -95,6 +98,9 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 	})
 
 	dir := t.TempDir()
+	// Where the child leaves the directory's state before the refresh it must survive
+	// unchanged; the child is told the path, this half reads it back.
+	probe := filepath.Join(t.TempDir(), "state-before-the-refused-refresh")
 	command := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
 	command.Env = append(os.Environ(),
 		trustCAEnv+"="+authority.file,
@@ -104,6 +110,7 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 		credentialBEnv+"="+writeCredentialFile(t, frontUserB, frontPassword),
 		wrongCredential+"="+writeWrongCredentialFile(t),
 		privateDirectory+"="+dir,
+		stateProbeEnv+"="+probe,
 	)
 	out, err := command.CombinedOutput()
 	t.Log("the traveler's own run:\n" + string(out))
@@ -195,6 +202,21 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 				t.Errorf("%s arrived at %s as %q, whose front door knows only %q",
 					seen.path, deployment.address, seen.credential, deployment.user)
 			}
+			// One header, exactly, and no other secret in any of what arrived: a
+			// credential offered twice is a client that is asking twice, and a
+			// provider key this far out is the mistake story 38 is about, seen where
+			// it would first be noticed.
+			if values := seen.headers.Values("Authorization"); len(values) != 1 {
+				t.Errorf("%s arrived at %s with %d Authorization headers where one credential was configured",
+					seen.path, deployment.address, len(values))
+			}
+			for name, values := range seen.headers {
+				for _, value := range values {
+					if strings.Contains(value, providerKeyInUse) {
+						t.Errorf("a provider key arrived at the front door at %s in %s: %s", seen.path, name, value)
+					}
+				}
+			}
 		}
 		for _, line := range deployment.cache.log.all() {
 			if strings.HasPrefix(line.path, deployment.mount+"/") {
@@ -227,12 +249,12 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 
 	// The refresh the front door refused: the machine still holds, and still
 	// records, exactly what it held before it asked (issue #1 stories 36 and 41).
-	probe, err := os.ReadFile(filepath.Join(dir, stateProbeName))
+	held, err := os.ReadFile(probe)
 	if err != nil {
 		t.Fatalf("the child never recorded the state the refused refresh had to leave alone: %v", err)
 	}
-	if got := directoryState(t, dir); got != string(probe) {
-		t.Errorf("a refresh the cache refused changed what this machine holds:\nbefore: %s\nafter:  %s", probe, got)
+	if got := directoryState(t, dir); got != string(held) {
+		t.Errorf("a refresh the cache refused changed what this machine holds:\nbefore: %s\nafter:  %s", held, got)
 	}
 }
 
@@ -264,11 +286,17 @@ func travelerInTheChildProcess(t *testing.T) {
 		if err := run(args, &out); err != nil {
 			t.Fatalf("%v: %v\n%s", args, err, out.String())
 		}
+		// Nothing in this deployment answers in plaintext, so nothing may say that it
+		// does: the note is for the other half of the rule, which
+		// TestAPlaintextAddressSaysSoOnTheWayOut runs against a local port.
+		if strings.Contains(out.String(), "answers in plaintext") {
+			t.Errorf("%v reported a plaintext wire where a front door ends the TLS:\n%s", args, out.String())
+		}
 		t.Logf("%v\n%s", args, out.String())
 	}
 
 	probe := directoryState(t, dir)
-	if err := os.WriteFile(filepath.Join(dir, stateProbeName), []byte(probe), 0o600); err != nil {
+	if err := os.WriteFile(mustEnv(t, stateProbeEnv), []byte(probe), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -468,10 +496,21 @@ func TestATravelersRequestsGoOnlyToTheCacheTheyConfigured(t *testing.T) {
 		}
 	}
 	// The failure half, which is where a fallback would hide: a cache that is not
-	// there is not a reason to ask anybody else.
+	// there is not a reason to ask anybody else, and that is as true of the connection
+	// test as of the refresh. Both halves are run, because the two commands reach a
+	// cache by different code and a fallback could hide in either.
 	closed := closedAddress(t)
+	askedOfCache := len(cache.requests.all())
 	if err := run([]string{"refresh", "--cache", closed, "--dir", dir}, &stdout); err == nil {
 		t.Error("a refresh from a cache that is not there succeeded")
+	}
+	if err := run([]string{"cache", "test", "--cache", closed}, &stdout); err == nil {
+		t.Error("a connection test of a cache that is not there succeeded")
+	}
+	// And neither failure asked the healthy cache anything: not a catalog, not a
+	// manifest, not a payload, no conditional request to tide the moment over.
+	if now := len(cache.requests.all()); now != askedOfCache {
+		t.Errorf("a failed test and a failed refresh asked the healthy cache for %d things it never did", now-askedOfCache)
 	}
 
 	// Nothing may leave for an address nobody named. The dead endpoint counts as

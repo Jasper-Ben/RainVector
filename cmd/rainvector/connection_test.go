@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -152,6 +154,40 @@ func TestACacheTestAnswersTheFrontDoorItWasConfiguredWith(t *testing.T) {
 	}
 }
 
+// A local port and the private upstream of a deployment look identical from the
+// command line, and only one of the two is what HTTP is legal for: the cache behind a
+// front door of its own, on the machine that runs the proxy (ADR 0004, DESIGN.md
+// 4.3.1). So the answer says which wire the traveler is talking to, in the same voice
+// it uses for a snapshot from another cache.
+func TestAPlaintextAddressSaysSoOnTheWayOut(t *testing.T) {
+	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+	const because = "answers in plaintext"
+
+	var tested bytes.Buffer
+	if err := run([]string{"cache", "test", "--cache", cache.address()}, &tested); err != nil {
+		t.Fatalf("testing a cache that answers in plaintext: %v\n%s", err, tested.String())
+	}
+	if !strings.Contains(tested.String(), because) {
+		t.Errorf("a connection test over plaintext did not say so:\n%s", tested.String())
+	}
+
+	var refreshed bytes.Buffer
+	if err := run([]string{"refresh", "--cache", cache.address(), "--dir", t.TempDir()}, &refreshed); err != nil {
+		t.Fatalf("refreshing from a cache that answers in plaintext: %v\n%s", err, refreshed.String())
+	}
+	// The note names the address as the client canonicalised it, with the trailing
+	// slash every address gets, so the host is what identifies it here.
+	note := ""
+	for _, line := range strings.Split(refreshed.String(), "\n") {
+		if strings.HasPrefix(line, "note: ") {
+			note = line
+		}
+	}
+	if !strings.Contains(note, because) || !strings.Contains(note, mustURL(t, cache.address()).Host) {
+		t.Errorf("a refresh over plaintext did not name the address it reached directly: %q\n%s", note, refreshed.String())
+	}
+}
+
 // A test that fails is not a way to change which cache a machine uses: the record
 // of what is installed, and of whose forecast that is, says the same thing
 // afterwards as it said before, whether the command that failed was a connection
@@ -247,7 +283,7 @@ func frontDoor(t *testing.T, user, password, mount, upstream string) *frontDoorL
 			http.Error(w, "a user please", http.StatusUnauthorized)
 			return
 		}
-		log.record(r.URL.Path, sentUser)
+		log.record(r.URL.Path, sentUser, r.Header.Clone())
 		// What ends at the front door is the authentication as well as the TLS: the
 		// request is forwarded without the credential, because the cache behind has no
 		// account system to check it against (ADR 0004).
@@ -279,12 +315,16 @@ type frontDoorLog struct {
 type frontDoorRequest struct {
 	path       string
 	credential string
+	// headers is what arrived, before the door answered for it: the credential the
+	// client sent belongs here and is what the door was asked to check, so this is
+	// where a secret that should never have left the machine would first be seen.
+	headers http.Header
 }
 
-func (l *frontDoorLog) record(path, credential string) {
+func (l *frontDoorLog) record(path, credential string, headers http.Header) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.seen = append(l.seen, frontDoorRequest{path: path, credential: credential})
+	l.seen = append(l.seen, frontDoorRequest{path: path, credential: credential, headers: headers})
 }
 
 func (l *frontDoorLog) all() []frontDoorRequest {
@@ -307,6 +347,32 @@ func mustURL(t *testing.T, raw string) *url.URL {
 // in one comparable string, whichever cache it was installed from.
 func directoryState(t *testing.T, dir string) string {
 	t.Helper()
+	// Every byte in the directory, digest by digest. "The selection is unchanged" is a
+	// claim about the whole of what this machine holds, and a comparison of chosen
+	// fields is only as trustworthy as the fields somebody thought to list.
+	var holds []string
+	walk := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		digest, err := digestFile(path)
+		if err != nil {
+			return err
+		}
+		name, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		holds = append(holds, name+"="+digest)
+		return nil
+	})
+	if walk != nil {
+		return "unreadable directory: " + walk.Error()
+	}
+	slices.Sort(holds)
 	raw, err := os.ReadFile(filepath.Join(dir, cacheStateName))
 	if err != nil {
 		return "no " + cacheStateName + ": " + err.Error()
@@ -320,10 +386,12 @@ func directoryState(t *testing.T, dir string) string {
 	if err != nil {
 		return "unreadable payload " + state.File + ": " + err.Error()
 	}
-	return strings.Join([]string{
-		state.Base, state.File, digest, state.ETag,
+	// The record's own words, so that a failure says which promise broke rather than
+	// only that two directory listings differ.
+	return strings.Join(append(holds, strings.Join([]string{
+		"answer", state.Base, state.File, digest, state.ETag,
 		formatTime(state.Reference), formatTime(state.PublishedAt), state.Revision,
-	}, " ")
+	}, " ")), "\n")
 }
 
 // writeCredentialFile is the protected configuration a private cache's credential

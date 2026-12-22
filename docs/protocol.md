@@ -48,6 +48,14 @@ the plaintext an address may otherwise name is a cache answering locally, where
 nobody is asking to be let in. A weather provider's key is never sent to a cache at
 all, at any depth ([DESIGN.md 4.3](../DESIGN.md)).
 
+A local port is indistinguishable from that private upstream by looking at it, so an
+address that answers in plaintext is answered to *and* named: `cache test` and
+`refresh` end with a note saying the address reached the cache directly rather than
+the front door published for it. A base whose path holds an empty segment
+(`https://cache.example/rain//vector`) is refused rather than cleaned, because proxies
+disagree about what that spelling names, and cleaning would let the machine rather
+than the operator choose which mount the credential is offered to.
+
 ### Mounted below a proxy
 
 An operator who already runs a reverse proxy mounts the cache below a path instead
