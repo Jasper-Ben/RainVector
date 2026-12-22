@@ -78,6 +78,22 @@ go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
 
 A refresh that finds nothing new revalidates what is installed with one conditional request and leaves the reported age alone; a cache that is unreachable, incompatible, oversized or corrupt never replaces a usable local copy. A refresh also never installs a forecast measured *earlier* than the one already installed, whoever published it: a late arrival or a stale mirror cannot make your forecast older, and the answer says `keeping` with the reason instead. Pointing `--cache` at a different operator leaves that other operator's payload files in the directory untouched, and sends them no validator they did not issue. Which source a refresh used is fixed by which flags you give it — `--cache` and a KNMI key are mutually exclusive, and a failure never switches sources on its own.
 
+Whether a cache is worth refreshing from is a question of its own, and asking it
+installs nothing, chooses nothing and records nothing:
+
+```sh
+go run ./cmd/rainvector cache test --cache https://cache.example/rainvector/ \
+  --auth-file ~/.config/rainvector/cache-credential
+```
+
+One catalog request answers it: the protocol that cache speaks and the coverage it can
+serve right now, region by region. A cache on a port, below a path prefix, or behind a
+credential is configured entirely by that URL and that file: `--auth-file` holds one
+`user:password` line readable by nobody but its owner, and the pair is offered to the
+address it was named beside — never to KNMI, never to a second `--cache`. TLS is
+validated as TLS always is, so a home cache with its own certificate authority needs
+that authority in the machine's trust store ([ADR 0004](docs/adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)); plain HTTP is accepted only for a loopback address, where something else has already taken the TLS. When it does not work, the answer names which thing failed — nothing answering, a name that does not resolve, a certificate this machine will not vouch for, credentials refused, a protocol this build does not speak — and, as with `refresh`, neither a failed test nor a failed refresh touches the installed snapshot or the memory of which cache was chosen, and nothing is asked of an endpoint nobody named.
+
 A cache is a directory and a process, and both halves are this repository ([`docs/protocol.md`](docs/protocol.md) is the contract between them). Publishing reads a forecast pair the way `trip` does and writes one immutable payload plus the pointer that names it:
 
 ```sh

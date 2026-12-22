@@ -71,6 +71,13 @@ what the cache can actually serve.
 `publishedAt` of a forecast entry is when that snapshot was published; the
 catalog's own `publishedAt` is when this document was derived.
 
+`schemaVersion` says which manifest schema an entry's `href` leads to, and the
+promise runs one way only: a client new enough to know a version may read the
+older schemas too, and a client that does not know one asks nothing behind that
+`href` and says which versions it does speak. Guessing at a newer document would
+turn a version bump into silently wrong weather, which is the one failure a cache
+cannot answer away by serving something else.
+
 ## Latest manifest
 
 ```json

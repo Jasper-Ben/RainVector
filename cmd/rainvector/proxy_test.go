@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Jasper-Ben/RainVector/internal/protocol"
+)
+
+// What an operator actually runs and what a traveler actually configures, together:
+// RainVector answering HTTP on a private address, and somebody else's reverse proxy
+// in front terminating TLS, asking for a user and password, and mounting the whole
+// thing below a path prefix (DESIGN.md 4.3.1, ADR 0004, issue #1 stories 34, 36 and
+// 47). The proxy is a real proxy, the certificate is one this test made and the
+// client is told to trust the ordinary way, and the cache behind it is the
+// publisher's own store and handler — because the place this can go wrong is the
+// seam between the three, and a mock cannot disagree with anything about a seam.
+
+// The child half of the end-to-end run re-executes this test binary with these, and
+// trusts the certificate authority they name through the operating system's trust
+// store rather than through anything in this program's own code.
+const (
+	trustCAEnv        = "RAINVECTOR_TEST_TRUST_CA"
+	privateCacheAEnv  = "RAINVECTOR_TEST_CACHE_A"
+	privateCacheBEnv  = "RAINVECTOR_TEST_CACHE_B"
+	privateCredential = "RAINVECTOR_TEST_CREDENTIAL"
+	wrongCredential   = "RAINVECTOR_TEST_WRONG_CREDENTIAL"
+	privateDirectory  = "RAINVECTOR_TEST_DIRECTORY"
+	stateProbeName    = ".state-before-the-refused-refresh"
+
+	// The marker for the second child half: the same commands, from a machine that
+	// trusts nothing this test made.
+	expectUntrusted = "RAINVECTOR_TEST_EXPECT_UNTRUSTED"
+
+	// A provider key the child is run with, so that "no cache ever hears a KNMI key"
+	// is a thing that could have gone wrong and been seen.
+	providerKeyInUse = "a-key-that-must-not-travel"
+
+	// The one pair every private cache built here knows, and the user its credential
+	// files are written for.
+	frontUser     = "traveler"
+	frontPassword = "sunny afternoon"
+)
+
+// TestACacheBehindARealHTTPProxyAnswersToATraveler runs the whole deployment: two
+// independent caches, each behind its own HTTPS front door with its own mount
+// prefix, with this command on the far side of both. The traveler tests the first,
+// refreshes from it, switches to the second, and then meets a front door that
+// refuses the credential — which must change nothing at all.
+func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
+	if os.Getenv(trustCAEnv) != "" {
+		travelerInTheChildProcess(t)
+		return
+	}
+
+	authority := newCertificateAuthority(t)
+	december := publication{
+		payload: payloadOfPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5"),
+		at:      time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC),
+	}
+	// Two caches that have never spoken to each other: separate stores, separate
+	// fronts, and the same forecast each derived from the provider on its own. The
+	// publication times differ, so their validators do too, and a borrowed validator
+	// would then show up as a record that does not match the document it came from.
+	first := servePrivateCache(t, t.TempDir(), authority, "/rainvector", december)
+	second := servePrivateCache(t, t.TempDir(), authority, "/rain", publication{
+		payload: december.payload,
+		at:      december.at.Add(3 * time.Minute),
+	})
+
+	dir := t.TempDir()
+	command := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+	command.Env = append(os.Environ(),
+		trustCAEnv+"="+authority.file,
+		privateCacheAEnv+"="+first.address,
+		privateCacheBEnv+"="+second.address,
+		privateCredential+"="+writeCredentialFile(t, frontUser, frontPassword),
+		wrongCredential+"="+writeWrongCredentialFile(t),
+		privateDirectory+"="+dir,
+	)
+	out, err := command.CombinedOutput()
+	t.Log("the traveler's own run:\n" + string(out))
+	if err != nil {
+		t.Fatalf("running the commands a traveler would run failed: %v\n%s", err, out)
+	}
+
+	// The control that says the run above really verified a certificate: the same
+	// front door, from a machine that was never told to trust this authority, which
+	// is what an ordinary laptop looks like. Verification is required rather than
+	// merely available, so this traveler is turned away at the TLS and never gets to
+	// the front door at all (DESIGN.md 4.3.1: normal certificate validation, never
+	// disabled).
+	refused := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+	// Whatever this machine happens to trust is irrelevant here: the one trust store
+	// that matters is the test's own authority, and this child is not told about it.
+	refused.Env = append(withoutTrust(os.Environ()),
+		trustCAEnv+"="+authority.file,
+		privateCacheAEnv+"="+first.address,
+		privateCredential+"="+writeCredentialFile(t, frontUser, frontPassword),
+		expectUntrusted+"=1",
+	)
+	out, err = refused.CombinedOutput()
+	t.Log("the same cache, untrusted:\n" + string(out))
+	if err != nil {
+		t.Fatalf("checking that an untrusted cache is refused failed: %v\n%s", err, out)
+	}
+
+	// Both endpoints ended up with a record, naming the same bytes, each carrying
+	// the validator its own cache issued: the forecast was not fetched twice, and no
+	// record borrowed another cache's answer (issue #1 story 40).
+	one, two := recordFor(t, dir, first.address), recordFor(t, dir, second.address)
+	switch {
+	case one.File == "" || two.File == "":
+		t.Fatalf("the two caches did not both come to a record: %+v and %+v", one, two)
+	case one.File != two.File:
+		t.Errorf("the same forecast was written twice, once per cache: %s and %s", one.File, two.File)
+	case one.ETag == "" || one.ETag == two.ETag:
+		t.Errorf("the records state the validators %q and %q, which is not one per cache", one.ETag, two.ETag)
+	}
+	if digest, err := digestFile(filepath.Join(dir, one.File)); err != nil {
+		t.Error(err)
+	} else if want := digestOf(december.payload); digest != want {
+		t.Errorf("the snapshot installed through a proxy is %s, the published payload is %s", digest, want)
+	}
+
+	// What the front doors were asked for, and what the caches behind them heard.
+	for _, deployment := range []*privateCache{first, second} {
+		front := deployment.front.all()
+		if len(front) == 0 {
+			t.Errorf("%s: the front door saw nothing, so nothing went through it", deployment.address)
+		}
+		for _, seen := range front {
+			if !strings.HasPrefix(seen.path, deployment.mount+"/") {
+				t.Errorf("the front door at %s was asked for %s, outside its mount", deployment.address, seen.path)
+			}
+			if seen.credential != "traveler" {
+				t.Errorf("%s arrived at the front door with credential %q", seen.path, seen.credential)
+			}
+		}
+		for _, line := range deployment.cache.log.all() {
+			if strings.HasPrefix(line.path, deployment.mount+"/") {
+				t.Errorf("the mount prefix was passed on to the cache itself: %s", line.path)
+			}
+			if line.query != "" {
+				t.Errorf("%s?%s: a cache request carried a query", line.path, line.query)
+			}
+			// A proxy forwards what it is given, so the credential the cache hears is
+			// the front door's own pair. What must never appear on this wire, at any
+			// depth, is the provider key (DESIGN.md 4.3, issue #1 story 38) — and the
+			// child was run with one in its environment precisely so this would show
+			// up if a code path ever decided to be helpful.
+			for name, values := range line.headers {
+				for _, value := range values {
+					if strings.Contains(value, providerKeyInUse) {
+						t.Errorf("the KNMI key reached the cache at %s in the %s header", line.path, name)
+					}
+				}
+			}
+			if value := line.headers.Get("X-Api-Key"); value != "" {
+				t.Errorf("a cache request carried an API key header: %s", value)
+			}
+		}
+	}
+
+	// The refresh the front door refused: the machine still holds, and still
+	// records, exactly what it held before it asked (issue #1 stories 36 and 41).
+	probe, err := os.ReadFile(filepath.Join(dir, stateProbeName))
+	if err != nil {
+		t.Fatalf("the child never recorded the state the refused refresh had to leave alone: %v", err)
+	}
+	if got := directoryState(t, dir); got != string(probe) {
+		t.Errorf("a refresh the cache refused changed what this machine holds:\nbefore: %s\nafter:  %s", probe, got)
+	}
+}
+
+// travelerInTheChildProcess is the run itself, from the traveler's side: the
+// commands that must work, and one that must fail without leaving a mark.
+func travelerInTheChildProcess(t *testing.T) {
+	t.Helper()
+	if os.Getenv(expectUntrusted) != "" {
+		untrustedTraveler(t)
+		return
+	}
+	// The trust store, stated the way an operator states it for a private
+	// certificate authority, and read by the system's own verifier rather than by
+	// this program.
+	t.Setenv("SSL_CERT_FILE", mustEnv(t, trustCAEnv))
+	// A key that must never travel anywhere near a cache, present so that the
+	// caches' own logs can be read for it.
+	t.Setenv("KNMI_OPEN_DATA_API_KEY", providerKeyInUse)
+	first, second := mustEnv(t, privateCacheAEnv), mustEnv(t, privateCacheBEnv)
+	credential, dir := mustEnv(t, privateCredential), mustEnv(t, privateDirectory)
+
+	for _, args := range [][]string{
+		{"cache", "test", "--cache", first, "--auth-file", credential},
+		{"refresh", "--cache", first, "--auth-file", credential, "--dir", dir},
+		{"refresh", "--cache", second, "--auth-file", credential, "--dir", dir},
+	} {
+		var out bytes.Buffer
+		if err := run(args, &out); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out.String())
+		}
+		t.Logf("%v\n%s", args, out.String())
+	}
+
+	probe := directoryState(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, stateProbeName), []byte(probe), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	err := run([]string{"refresh", "--cache", second,
+		"--auth-file", mustEnv(t, wrongCredential), "--dir", dir}, &out)
+	switch {
+	case err == nil:
+		t.Errorf("a front door that refuses the credential let the refresh through:\n%s", out.String())
+	case !errors.Is(err, protocol.ErrUnauthorized):
+		t.Errorf("a refused credential was reported as something else: %v", err)
+	default:
+		t.Logf("the refused refresh: %v", err)
+	}
+}
+
+// untrustedTraveler is the control: the same front door, the same credential, and a
+// machine that has never heard of the authority that signed it. A client that let
+// its verification be skipped would report a reachable cache here, and the run
+// above would prove nothing about TLS.
+func untrustedTraveler(t *testing.T) {
+	t.Helper()
+	var out bytes.Buffer
+	err := run([]string{"cache", "test", "--cache", mustEnv(t, privateCacheAEnv),
+		"--auth-file", mustEnv(t, privateCredential)}, &out)
+	switch {
+	case err == nil:
+		t.Errorf("a cache whose certificate nothing on this machine trusts was accepted:\n%s", out.String())
+	case !errors.Is(err, protocol.ErrUntrusted):
+		t.Errorf("an untrusted cache was reported as something other than a TLS failure: %v", err)
+	default:
+		t.Logf("the untrusted cache: %v", err)
+	}
+}
+
+// privateCache is one deployment: the cache answering in the clear on a private
+// address, and the HTTPS front door the world is told to use.
+type privateCache struct {
+	cache   *servedCache
+	front   *frontDoorLog
+	mount   string
+	address string
+}
+
+// frontDoorLog is what the proxy itself was asked for, which is the only place a
+// traveler's credential can be seen arriving, and the only place the mount exists.
+type frontDoorLog struct {
+	mu   sync.Mutex
+	seen []frontDoorRequest
+}
+
+type frontDoorRequest struct {
+	path       string
+	credential string
+}
+
+func (l *frontDoorLog) record(path, credential string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.seen = append(l.seen, frontDoorRequest{path: path, credential: credential})
+}
+
+func (l *frontDoorLog) all() []frontDoorRequest {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]frontDoorRequest{}, l.seen...)
+}
+
+func servePrivateCache(t *testing.T, root string, authority *certificateAuthority, mount string, one publication) *privateCache {
+	t.Helper()
+	cache := servePublished(t, root, one)
+	upstream, err := url.Parse(cache.address())
+	if err != nil {
+		t.Fatalf("the private upstream's address cannot be parsed: %v", err)
+	}
+	proxy := &httputil.ReverseProxy{Rewrite: func(request *httputil.ProxyRequest) {
+		// SetURL keeps the path the client asked for and changes only the origin,
+		// which is the whole of what a RainVector front door does: the protocol's
+		// references are relative, so nothing in a catalog or a manifest has to know
+		// which mount it was served from (ADR 0004).
+		request.SetURL(upstream)
+	}}
+	log := &frontDoorLog{}
+	front := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, password, ok := r.BasicAuth()
+		if !ok || user != frontUser || password != frontPassword {
+			w.Header().Set("WWW-Authenticate", `Basic realm="rainvector"`)
+			http.Error(w, "a user please", http.StatusUnauthorized)
+			return
+		}
+		log.record(r.URL.Path, user)
+		if !strings.HasPrefix(r.URL.Path, mount+"/") {
+			// The mount is the only thing this proxy forwards. A proxy that guessed
+			// would be a way into whatever else listens upstream.
+			http.NotFound(w, r)
+			return
+		}
+		r.URL.Path = strings.TrimPrefix(r.URL.Path, mount)
+		proxy.ServeHTTP(w, r)
+	})
+	server := httptest.NewUnstartedServer(front)
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{authority.certificate}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	address, err := protocol.Address(server.URL + mount + "/")
+	if err != nil {
+		t.Fatalf("the front door's address is not one a client may configure: %v", err)
+	}
+	return &privateCache{cache: cache, front: log, mount: mount, address: address.String()}
+}
+
+// certificateAuthority is a throwaway authority whose one leaf is valid for this
+// machine's own address: the shape of a home deployment that put its own CA on the
+// client, which is how a private cache's TLS stays honest without a publicly known
+// name.
+type certificateAuthority struct {
+	certificate tls.Certificate
+	file        string
+}
+
+func newCertificateAuthority(t *testing.T) *certificateAuthority {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("no key for the test authority: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(20261222),
+		Subject:               pkix.Name{CommonName: "RainVector private cache"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("the test certificate could not be made: %v", err)
+	}
+	// The file the operating system's verifier is told to trust, in the ordinary
+	// way: one PEM, and no code of ours involved.
+	path := filepath.Join(t.TempDir(), "private-cache-ca.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &certificateAuthority{
+		certificate: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
+		file:        path,
+	}
+}
+
+// writeWrongCredentialFile is a real credential file with the right mode and the
+// wrong password, which is the commonest way a front door is met.
+func writeWrongCredentialFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "wrong-credential")
+	if err := os.WriteFile(path, []byte(frontUser+":yesterday afternoon\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestATravelersRequestsGoOnlyToTheCacheTheyConfigured is story 39 in the form that
+// can be tested from here: there is no public RainVector cache in this program to
+// contact, so the claim is that every request this process made went to the endpoint
+// that was named — including when the refresh after it failed and the answer was a
+// kept snapshot rather than a new one.
+func TestATravelersRequestsGoOnlyToTheCacheTheyConfigured(t *testing.T) {
+	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+	counted := &hostLog{inner: http.DefaultTransport}
+	uncounted := http.DefaultTransport
+	http.DefaultTransport = counted
+	defer func() { http.DefaultTransport = uncounted }()
+
+	dir := t.TempDir()
+	var stdout bytes.Buffer
+	for _, args := range [][]string{
+		{"cache", "test", "--cache", cache.address()},
+		{"refresh", "--cache", cache.address(), "--dir", dir},
+	} {
+		if err := run(args, &stdout); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, stdout.String())
+		}
+	}
+	// The failure half, which is where a fallback would hide: a cache that is not
+	// there is not a reason to ask anybody else.
+	closed := closedAddress(t)
+	if err := run([]string{"refresh", "--cache", closed, "--dir", dir}, &stdout); err == nil {
+		t.Error("a refresh from a cache that is not there succeeded")
+	}
+
+	// Nothing may leave for an address nobody named. The dead endpoint counts as
+	// named, because a failing refresh was asked for it by the traveler; a public
+	// RainVector cache would not, and story 39 is about that one.
+	configured := []string{hostOf(t, cache.address()), hostOf(t, closed)}
+	asked := counted.hostsAsked()
+	for _, host := range asked {
+		if !slices.Contains(configured, host) {
+			t.Errorf("a request left this machine for %s, which nobody configured: %v", host, asked)
+		}
+	}
+	// And the run has to have actually talked to the cache it was pointed at, or the
+	// assertion above proves nothing about where the traffic went: the catalog, the
+	// manifest and the payload are three requests of their own.
+	want := hostOf(t, cache.address())
+	reached := 0
+	for _, host := range asked {
+		if host == want {
+			reached++
+		}
+	}
+	if reached < 3 {
+		t.Errorf("only %d requests reached the configured cache, so this proved nothing about the rest: %v", reached, asked)
+	}
+}
+
+// hostLog is the ordinary transport plus a list of the hosts it was asked of: the
+// one question story 39 asks is who else got a request, and an absence of evidence
+// is not an answer.
+type hostLog struct {
+	// inner is the transport that was installed when this one was built, captured
+	// then so that recording cannot end up asking itself.
+	inner http.RoundTripper
+	mu    sync.Mutex
+	seen  []string
+}
+
+func (l *hostLog) RoundTrip(request *http.Request) (*http.Response, error) {
+	l.mu.Lock()
+	l.seen = append(l.seen, request.URL.Host)
+	l.mu.Unlock()
+	return l.inner.RoundTrip(request)
+}
+
+func (l *hostLog) hostsAsked() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string{}, l.seen...)
+}
+
+func hostOf(t *testing.T, raw string) string {
+	t.Helper()
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("%q is not a URL: %v", raw, err)
+	}
+	return parsed.Host
+}
+
+func mustEnv(t *testing.T, name string) string {
+	t.Helper()
+	value := os.Getenv(name)
+	if value == "" {
+		t.Fatalf("%s is not set, so this is not the child half of the test", name)
+	}
+	return value
+}
+
+// withoutTrust is an environment with the system trust store left where it was
+// found, so that a machine configured to trust something extraordinary cannot
+// quietly decide what a test about ordinary trust observes.
+func withoutTrust(environment []string) []string {
+	var kept []string
+	for _, entry := range environment {
+		if strings.HasPrefix(entry, "SSL_CERT_FILE=") || strings.HasPrefix(entry, "SSL_CERT_DIR=") {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return kept
+}
