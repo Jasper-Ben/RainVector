@@ -506,7 +506,17 @@ func providerKey(keyFile string) (string, error) {
 		}
 	}
 	if keyFile != "" {
-		return readSecretFile(keyFile)
+		// A key is one token, so the whitespace a hand-edited file tends to carry at
+		// its ends is stripped here rather than in the reader, which also serves
+		// credentials whose spaces are part of the secret.
+		key, err := readSecretFile(keyFile)
+		if err != nil {
+			return "", err
+		}
+		if key = strings.TrimSpace(key); key == "" {
+			return "", fmt.Errorf("%s holds no key", keyFile)
+		}
+		return key, nil
 	}
 	if key := strings.TrimSpace(os.Getenv("KNMI_OPEN_DATA_API_KEY")); key != "" {
 		return key, nil

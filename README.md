@@ -86,9 +86,11 @@ go run ./cmd/rainvector cache test --cache https://cache.example/rainvector/ \
   --auth-file ~/.config/rainvector/cache-credential
 ```
 
-One catalog request answers it: the protocol that cache speaks and the coverage it can
-serve right now, region by region. A cache on a port, below a path prefix, or behind a
-credential is configured entirely by that URL and that file: `--auth-file` holds one
+One catalog request answers it: the protocol that cache speaks and which regions it can
+serve right now, with when each was last published. A cache on a port, below a path
+prefix, or behind a credential is configured entirely by that URL and that file
+([`docs/protocol.md`](docs/protocol.md) shows the proxy side of the same arrangement):
+`--auth-file` holds one
 `user:password` line readable by nobody but its owner, and the pair is offered to the
 address it was named beside — never to KNMI, never to a second `--cache`. TLS is
 validated as TLS always is, so a home cache with its own certificate authority needs

@@ -79,9 +79,15 @@ func cacheCredential(path string) (protocol.Credential, error) {
 	if err != nil {
 		return protocol.Credential{}, err
 	}
-	// One colon, because a password may contain any other character; a user name
-	// may not contain one at all, so the split is unambiguous from the front.
-	user, password, ok := strings.Cut(secret, ":")
+	// One line, because that is what a credential is; a second line is a file that
+	// is not one, and reading a note-to-self as a password would send it over the
+	// wire. One colon, because a password may hold every other character and a user
+	// name may not hold a colon at all, so the split is unambiguous from the front.
+	line, more, _ := strings.Cut(secret, "\n")
+	if strings.TrimSpace(more) != "" {
+		return protocol.Credential{}, fmt.Errorf("%s holds more than the one user:password line a cache credential is", path)
+	}
+	user, password, ok := strings.Cut(line, ":")
 	if !ok || user == "" {
 		return protocol.Credential{}, fmt.Errorf("%s must hold user:password for the cache on one line, with no password at all rather than no separator", path)
 	}
@@ -118,7 +124,10 @@ func readSecretFile(path string) (string, error) {
 	if len(raw) > maxSecretFileBytes {
 		return "", fmt.Errorf("%s is larger than any credential", path)
 	}
-	secret := strings.TrimSpace(string(raw))
+	// Line endings go, and nothing else: what a secret's characters are is the
+	// business of whoever issued it, and a password ending in a space is a password
+	// that ends in a space. Whoever reads it decides what whitespace means.
+	secret := strings.TrimRight(string(raw), "\r\n")
 	if secret == "" {
 		return "", fmt.Errorf("%s holds nothing", path)
 	}

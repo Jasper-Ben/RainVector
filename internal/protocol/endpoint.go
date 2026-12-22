@@ -3,6 +3,7 @@
 package protocol
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -28,45 +29,78 @@ import (
 // Plaintext to a name is not that exception, since a name is whatever /etc/hosts
 // says it is tonight.
 //
+// A query or fragment separator is refused wherever it appears, including as an
+// empty one: `?` alone is still a question, and the escape-free separator is the
+// only sign of it in the string a person typed.
+//
 // The answer is canonical: the path always ends in a slash, so two spellings of
 // one endpoint are one key wherever an address is used to remember something
 // (issue #1 story 40).
 func Address(raw string) (*url.URL, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("the cache address %q is not a URL: %v", raw, err)
+		// The reason, never the string: Go quotes the whole address inside its own
+		// parse error, and an address that fails to parse may carry a password in
+		// the middle of a typo.
+		return nil, fmt.Errorf("the cache address given is not a URL: %v", bare(err))
 	}
 	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopback(parsed.Hostname())) {
 		return nil, fmt.Errorf("the cache address %s is not HTTPS, and only a cache at this machine's own address may answer in plaintext",
 			parsed.Scheme+"://"+parsed.Host)
 	}
 	if parsed.User != nil {
-		return nil, fmt.Errorf("the cache address %q carries credentials: name a private cache's user and password separately, never inside its address", raw)
+		return nil, fmt.Errorf("the cache address %s carries credentials: name a private cache's user and password separately, never inside its address", quotable(parsed))
 	}
-	if parsed.RawQuery != "" || parsed.Fragment != "" {
-		return nil, fmt.Errorf("the cache address %q must name a host and a directory only", raw)
+	if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || strings.ContainsAny(raw, "?#") {
+		return nil, fmt.Errorf("the cache address %s must name a host and a directory only", quotable(parsed))
 	}
 	if parsed.Host == "" {
-		return nil, fmt.Errorf("the cache address %q names no host", raw)
+		return nil, fmt.Errorf("the cache address %s names no host", quotable(parsed))
 	}
 	for _, segment := range strings.Split(parsed.Path, "/") {
 		if segment == ".." {
-			return nil, fmt.Errorf("the cache address %q climbs above the server's root; a cache is addressed by the directory it is mounted under", raw)
+			return nil, fmt.Errorf("the cache address %s climbs above the server's root; a cache is addressed by the directory it is mounted under", quotable(parsed))
 		}
 	}
-	// Cleaning is left to do whatever the remaining dot segments and doubled
-	// slashes mean, so that one spelling of a mount cannot resolve differently
-	// from another.
-	cleaned := path.Clean(parsed.Path)
-	if cleaned == "." {
-		cleaned = "/"
+	// Cleaning is left to do whatever the remaining dot segments and doubled slashes
+	// mean, so that one spelling of a mount cannot resolve differently from another.
+	// It happens on the escaped spelling deliberately: `%2F` is one character of one
+	// directory's name, and cleaning the unescaped form would hand it back as a
+	// separator, sending requests — and the credential beside them — to a mount
+	// nobody configured.
+	escaped := path.Clean(parsed.EscapedPath())
+	if escaped == "." {
+		escaped = "/"
 	}
-	if !strings.HasSuffix(cleaned, "/") {
-		cleaned += "/"
+	if !strings.HasSuffix(escaped, "/") {
+		escaped += "/"
 	}
-	parsed.Path = cleaned
-	parsed.RawPath = ""
+	plain, err := url.PathUnescape(escaped)
+	if err != nil {
+		return nil, fmt.Errorf("the cache address %s names a directory that cannot be spelled: %v", parsed.Host, err)
+	}
+	parsed.RawPath, parsed.Path = escaped, plain
 	return parsed, nil
+}
+
+// quotable is an address as it may be repeated back to whoever typed it: the
+// password behind it is removed, because an error message is a log line that has
+// not happened yet (DESIGN.md 8: redact credentials from logs), and a query is
+// removed with it, since nobody needs the address of a rejected query.
+func quotable(parsed *url.URL) string {
+	hidden := *parsed
+	hidden.RawQuery, hidden.Fragment, hidden.ForceQuery = "", "", false
+	return hidden.Redacted()
+}
+
+// bare is what Go's own error says once its wrapper stops repeating the string
+// that caused it.
+func bare(err error) error {
+	var wrapper *url.Error
+	if errors.As(err, &wrapper) {
+		return wrapper.Unwrap()
+	}
+	return err
 }
 
 func isLoopback(host string) bool {
@@ -84,6 +118,12 @@ func isLoopback(host string) bool {
 // The zero value means the cache has no front door, which is what an open cache
 // is. Credentials never arrive inside the address, which Address refuses
 // outright; they are supplied beside it, from protected configuration.
+//
+// They are also sent nowhere but TLS, with the one exception Address itself
+// allows: a cache at this machine's own number. That exception costs nothing in
+// secrecy, because reading another process's loopback traffic takes the same
+// privileges that already let it read the 0600 file the credential came from; the
+// private upstream leg of ADR 0004 lives there, and nothing else does.
 type Credential struct {
 	User     string
 	Password string

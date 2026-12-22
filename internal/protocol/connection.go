@@ -33,10 +33,9 @@ type Report struct {
 	// bytes. It is not remembered anywhere, because a test does not choose a
 	// cache — refreshing from it does.
 	ETag string
-	// UpdatedAt and PublishedAt are the catalog's, which is when the cache derived
-	// this answer rather than when anything was published.
-	UpdatedAt   time.Time
-	PublishedAt time.Time
+	// UpdatedAt is the catalog's own, which is when the cache derived this answer
+	// rather than when anything was published.
+	UpdatedAt time.Time
 	// Forecasts is the cache's coverage: everything it can serve, which is not
 	// necessarily what this client came for.
 	Forecasts []CatalogEntry
@@ -72,12 +71,11 @@ func (c *Client) Test(ctx context.Context, want snapshot.Region) (*Report, error
 		return nil, err
 	}
 	report := &Report{
-		Address:     c.Base.String(),
-		Protocol:    catalog.ProtocolVersion,
-		ETag:        etag,
-		UpdatedAt:   catalog.Catalog.UpdatedAt,
-		PublishedAt: catalog.Catalog.PublishedAt,
-		Forecasts:   catalog.Forecasts,
+		Address:   c.Base.String(),
+		Protocol:  catalog.ProtocolVersion,
+		ETag:      etag,
+		UpdatedAt: catalog.Catalog.UpdatedAt,
+		Forecasts: catalog.Forecasts,
 	}
 	entry := report.Covers(want)
 	if entry == nil {
@@ -87,6 +85,16 @@ func (c *Client) Test(ctx context.Context, want snapshot.Region) (*Report, error
 	if entry.SchemaVersion > SupportedSchema {
 		return nil, fmt.Errorf("protocol: %s packages %s/%s in schema %d, past the %d this client can read: %w",
 			c.Base, want.Provider, want.ID, entry.SchemaVersion, SupportedSchema, ErrIncompatible)
+	}
+	// A refresh derives the manifest address from the provider and region it was
+	// asked for rather than from this reference, so a catalog could name anything
+	// here and no request would go there. It is checked anyway, because a catalog
+	// whose own listing cannot be addressed under the configured base is a cache
+	// mounted or published wrong, and that is the thing the traveler wanted to
+	// learn (ADR 0004, DESIGN.md 5.2: addresses are derived, never handed out).
+	if _, err := c.Resolve(entry.Href); err != nil {
+		return nil, fmt.Errorf("protocol: %s lists %s/%s at a reference this client cannot use (%v): %w",
+			c.Base, want.Provider, want.ID, err, ErrIncompatible)
 	}
 	return report, nil
 }

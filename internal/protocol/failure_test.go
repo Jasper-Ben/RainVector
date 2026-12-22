@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -34,9 +35,13 @@ func TestAFailedConnectionNamesTheKindOfFailure(t *testing.T) {
 		{"the certificate is not one this machine trusts", unknownAuthority, ErrUntrusted},
 		{"the certificate is for somewhere else", wrongHost, ErrUntrusted},
 		{"the certificate ran out", expiredCertificate, ErrUntrusted},
+		{"the address speaks plaintext, not TLS", answeredInPlaintext, ErrUntrusted},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, _, err := test.client(t).Catalog(t.Context(), "")
+			// No proxy in the middle of a test about how a connection failed: with
+			// HTTPS_PROXY set in the environment, every one of these failures would
+			// be somebody else's, and the DNS one would not be a DNS failure at all.
+			_, _, err := directConnection(test.client(t)).Catalog(t.Context(), "")
 			if err == nil {
 				t.Fatal("a failing connection reported success")
 			}
@@ -75,6 +80,33 @@ func TestACacheThatRefusesTheCredentialSaysThatIsWhy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// directConnection is a client that talks to the address it was given, with nothing
+// in between: the transport is Go's own, minus whatever the environment says about
+// proxies, so that a failure is the address's and not a middlebox's.
+func directConnection(client *Client) *Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	client.HTTP.Transport = transport
+	return client
+}
+
+// answeredInPlaintext is what pointing --cache at the wrong port of a deployment
+// looks like: the plain HTTP port of the cache itself, named as HTTPS because that
+// is what the operator's address should have been. Nothing about the certificate is
+// even reached, because the first bytes back are not a handshake
+// (ADR 0004: TLS ends at the front door, so a client that reached the upstream has
+// the wrong address).
+func answeredInPlaintext(t *testing.T) *Client {
+	t.Helper()
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	client, err := NewClient("https://"+strings.TrimPrefix(server.URL, "http://"), Credential{})
+	if err != nil {
+		t.Fatalf("refusing the loopback address of a cache that speaks the wrong transport: %v", err)
+	}
+	return client
 }
 
 // nothingListening is a port this machine stopped listening on: the fastest way to

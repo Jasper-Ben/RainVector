@@ -5,6 +5,7 @@ package protocol
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
@@ -171,14 +172,9 @@ func (c *Client) Payload(ctx context.Context, reference, digest string, dst io.W
 	if err != nil {
 		return 0, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.String(), nil)
+	response, err := c.get(ctx, address, "")
 	if err != nil {
 		return 0, err
-	}
-	c.offer(request)
-	response, err := c.HTTP.Do(request)
-	if err != nil {
-		return 0, classify(err)
 	}
 	defer response.Body.Close()
 	if err := c.status(response, address); err != nil {
@@ -210,17 +206,9 @@ func (c *Client) Payload(ctx context.Context, reference, digest string, dst io.W
 // failure: it is the cache saying the copy held is still current, which is the
 // whole reason an ETag is kept between refreshes.
 func (c *Client) getDocument(ctx context.Context, address *url.URL, etag string, out any) (string, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.String(), nil)
+	response, err := c.get(ctx, address, etag)
 	if err != nil {
 		return "", err
-	}
-	if etag != "" {
-		request.Header.Set("If-None-Match", etag)
-	}
-	c.offer(request)
-	response, err := c.HTTP.Do(request)
-	if err != nil {
-		return "", classify(err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotModified {
@@ -251,6 +239,26 @@ func (c *Client) getDocument(ctx context.Context, address *url.URL, etag string,
 			address.Path, err, ErrIncompatible)
 	}
 	return response.Header.Get("ETag"), nil
+}
+
+// get is the one GET this package makes: a plain request for an address Resolve
+// derived from the configured base, the configured credential on it, and a failure
+// named by its kind rather than by the transport that raised it. A document and a
+// payload differ in what they do with the answer, not in how it is asked for.
+func (c *Client) get(ctx context.Context, address *url.URL, etag string) (*http.Response, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if etag != "" {
+		request.Header.Set("If-None-Match", etag)
+	}
+	c.offer(request)
+	response, err := c.HTTP.Do(request)
+	if err != nil {
+		return nil, classify(err)
+	}
+	return response, nil
 }
 
 // status is what a response code means here. A RainVector cache is anonymous: it
@@ -312,12 +320,23 @@ func classify(err error) error {
 	var unknownAuthority x509.UnknownAuthorityError
 	var hostname x509.HostnameError
 	var validity x509.CertificateInvalidError
-	if errors.As(err, &unknownAuthority) || errors.As(err, &hostname) || errors.As(err, &validity) {
+	var roots x509.SystemRootsError
+	var verification *tls.CertificateVerificationError
+	if errors.As(err, &unknownAuthority) || errors.As(err, &hostname) || errors.As(err, &validity) ||
+		errors.As(err, &roots) || errors.As(err, &verification) {
 		return fmt.Errorf("protocol: %v: %w", err, ErrUntrusted)
 	}
+	var record tls.RecordHeaderError
+	if errors.As(err, &record) {
+		// Not a bad certificate but no TLS at all: the address answered with
+		// something else, which is what pointing --cache at the plain HTTP port
+		// instead of the proxy looks like from here (ADR 0004: TLS ends at the
+		// front door, and a client that reached the upstream has the wrong address).
+		return fmt.Errorf("protocol: the address answered in plaintext although it was configured as HTTPS: %w",
+			ErrUntrusted)
+	}
 	if errors.Is(err, http.ErrSchemeMismatch) {
-		// Not a bad certificate but no TLS at all, which is the same thing to
-		// whoever has to go and look at the proxy.
+		// The same thing seen from a redirect that was never followed.
 		return fmt.Errorf("protocol: the address answered in plaintext although it was configured as HTTPS: %w",
 			ErrUntrusted)
 	}

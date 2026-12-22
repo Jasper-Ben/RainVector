@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -95,6 +96,9 @@ func TestOneCachesCredentialIsNotAnotherCaches(t *testing.T) {
 // configured beside the address it belongs to.
 func armed(t *testing.T, server *httptest.Server, auth Credential) *Client {
 	t.Helper()
+	if !strings.HasPrefix(server.URL, "https://") {
+		t.Fatalf("the test cache should have answered over HTTPS, got %s", server.URL)
+	}
 	client, err := NewClient(server.URL, auth)
 	if err != nil {
 		t.Fatalf("refusing the test cache's address: %v", err)

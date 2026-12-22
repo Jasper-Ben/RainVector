@@ -41,6 +41,59 @@ documents it serves ([ADR 0004](../adr/0004-terminate-cache-tls-and-authenticati
 Every address in this protocol is derived from that base, so a manifest is never
 arbitrary remote input ([DESIGN.md 5.2](../DESIGN.md)).
 
+A credential for a front door is offered over TLS, with the one exception above:
+this machine's own address, which is where the private upstream of
+[ADR 0004](../adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)
+lives, and where reading the wire already takes the privileges that let a process
+read the file the credential came from. A weather provider's key is never sent to
+a cache at all, at any depth ([DESIGN.md 4.3](../DESIGN.md)).
+
+### Mounted below a proxy
+
+An operator who already runs a reverse proxy mounts the cache below a path instead
+of giving it a host. The address a client configures is the mounted one, with its
+trailing slash; nothing the cache publishes mentions the mount, because every
+reference in it is relative.
+
+```nginx
+location /rainvector/ {
+  proxy_pass http://127.0.0.1:8080/; # the trailing slash is what removes the mount
+  auth_basic "rainvector";
+  auth_basic_user_file /etc/nginx/rainvector.passwd;
+}
+```
+
+The same arrangement as an ingress, where the controller does not strip a prefix
+until it is told to:
+
+```yaml
+metadata:
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+    nginx.ingress.kubernetes.io/auth-type: basic
+    nginx.ingress.kubernetes.io/auth-secret: rainvector/basic-auth
+spec:
+  rules:
+    - host: weather.example.org
+      http:
+        paths:
+          - path: /rainvector(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: rainvector-cache
+                port:
+                  number: 8080
+```
+
+A client configured with `https://weather.example.org/rainvector/` then asks for
+`/rainvector/api/v1/catalog.json`, and the credential travels no further than the
+proxy. Both halves of that sentence are executed rather than asserted: a
+deployment of exactly this shape, with two mount prefixes, two independent caches
+and a front door that ends the TLS, is in
+[`cmd/rainvector/proxy_test.go`](../cmd/rainvector/proxy_test.go), and the caches'
+own logs are read for the prefix and the credential that must not be in them.
+
 ## Catalog
 
 Derived from the store, not configured ([DESIGN.md 5.2](../DESIGN.md)): it lists

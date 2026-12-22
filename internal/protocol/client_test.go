@@ -370,19 +370,12 @@ func testCache(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *[]see
 	return server, &seen
 }
 
+// mustClient is a client pointed at one of the test caches with nothing else
+// configured, which is the ordinary cache: see armed for the one that has a
+// credential.
 func mustClient(t *testing.T, server *httptest.Server) *Client {
 	t.Helper()
-	if !strings.HasPrefix(server.URL, "https://") {
-		t.Fatalf("the test cache should have answered over HTTPS, got %s", server.URL)
-	}
-	client, err := NewClient(server.URL, Credential{})
-	if err != nil {
-		t.Fatalf("the test cache address was refused: %v", err)
-	}
-	// The test certificate authority, and no system trust store: the client
-	// under test proves it verifies the chain rather than accepting anything.
-	client.HTTP.Transport = server.Client().Transport
-	return client
+	return armed(t, server, Credential{})
 }
 
 func mustURL(t *testing.T, raw string) *url.URL {

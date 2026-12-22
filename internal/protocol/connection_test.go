@@ -123,6 +123,30 @@ func TestAConnectionTestSaysWhetherTheRegionWantedIsServed(t *testing.T) {
 				return catalog
 			},
 		},
+		{
+			// A refresh derives the manifest address from the provider and region
+			// rather than from this reference, so neither of these sends a request
+			// anywhere. They are still refused: a cache that cannot name its own
+			// listing under the address it was reached by is mounted or published
+			// wrong, which is the thing a connection test exists to say
+			// (ADR 0004, DESIGN.md 5.2).
+			name: "a listing that names somebody else's cache",
+			catalog: func() *Catalog {
+				catalog := goodCatalog()
+				catalog.Forecasts[0].Href = "https://someone.elses.cache/api/v1/forecasts/knmi/nl/latest.json"
+				return catalog
+			},
+			wants: "reference",
+		},
+		{
+			name: "a listing that asks a question",
+			catalog: func() *Catalog {
+				catalog := goodCatalog()
+				catalog.Forecasts[0].Href = "api/v1/forecasts/knmi/nl/latest.json?cache=bust"
+				return catalog
+			},
+			wants: "reference",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server, _ := testCache(t, func(w http.ResponseWriter, r *http.Request) {

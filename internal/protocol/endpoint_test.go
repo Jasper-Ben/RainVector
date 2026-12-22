@@ -3,6 +3,7 @@
 package protocol
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -23,6 +24,11 @@ func TestACacheAddressIsReadTheWayAnOperatorTypesIt(t *testing.T) {
 		// cleaned rather than refused; a dot-dot segment says which other
 		// directory is meant, and that is refused below.
 		{"https://cache.example/./rainvector", "https://cache.example/rainvector/"},
+		// An escaped slash is one character of one directory's name, not a
+		// separator: cleaning the unescaped form would move the mount, and with it
+		// the credential configured beside it.
+		{"https://cache.example/a%2Fb", "https://cache.example/a%2Fb/"},
+		{"https://cache.example/my%20cache", "https://cache.example/my%20cache/"},
 		// HTTP is the transport of the private proxy upstream, and of the tests
 		// that run on this machine; nowhere else does this client speak it
 		// (docs/protocol.md: Addresses).
@@ -47,6 +53,10 @@ func TestACacheAddressIsReadTheWayAnOperatorTypesIt(t *testing.T) {
 		{"https://user:pass@cache.example", "credentials embedded in the address"},
 		{"https://cache.example/rainvector?token=secret", "a query on a cache address"},
 		{"https://cache.example/rainvector#part", "a fragment on a cache address"},
+		// A separator with nothing after it is still a separator, and the only sign
+		// of it in what the operator typed.
+		{"https://cache.example/rainvector?", "an empty query on a cache address"},
+		{"https://cache.example/rainvector#", "an empty fragment on a cache address"},
 		{"cache.example/rainvector", "a directory with no host to put it under"},
 		{"https://", "a scheme with nothing after it"},
 		{"https://cache.example/../secrets", "a prefix that climbs out of the server's root"},
@@ -55,6 +65,31 @@ func TestACacheAddressIsReadTheWayAnOperatorTypesIt(t *testing.T) {
 	} {
 		if got, err := Address(refused.gives); err == nil {
 			t.Errorf("Address(%q) = %s, which is %s", refused.gives, got, refused.because)
+		}
+	}
+}
+
+// An address is refused by hand, one character at a time, on a terminal, and the
+// refusal is what gets pasted into a bug report or a log. What was typed into it
+// must not come back out (DESIGN.md 8: credentials are redacted from logs, and a
+// password in an address is a credential like any other).
+func TestARefusedAddressDoesNotRepeatWhatWasTypedIntoIt(t *testing.T) {
+	const secret = "sunnyafternoon"
+	for _, address := range []string{
+		"https://traveler:" + secret + "@cache.example/rainvector",
+		"https://cache.example/rainvector?token=" + secret,
+		"https://cache.example/rainvector#" + secret,
+		"https://cache.example/rainvector?token=" + secret + "@cache.example",
+		// Unparseable, where Go's own error would otherwise quote the whole thing.
+		"https://traveler:" + secret + "@cache.example:84o3",
+	} {
+		_, err := Address(address)
+		if err == nil {
+			t.Errorf("%s was accepted, and there was a secret in it", address)
+			continue
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("refusing %s repeated the secret in it: %v", address, err)
 		}
 	}
 }

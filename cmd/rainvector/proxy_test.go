@@ -16,8 +16,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -146,6 +144,24 @@ func TestACacheBehindARealHTTPProxyAnswersToATraveler(t *testing.T) {
 		t.Errorf("the snapshot installed through a proxy is %s, the published payload is %s", digest, want)
 	}
 
+	// The bytes travelled once. A file named by its own digest would look the same
+	// however many times it was fetched, so the claim is checked where it can fail:
+	// the second cache was asked about a forecast this machine already held, and
+	// answered with a manifest rather than with the payload again
+	// (issue #1 story 40).
+	if asked := payloadsAsked(first); asked != 1 {
+		t.Errorf("the first cache was asked for the payload %d times, want once", asked)
+	}
+	if asked := payloadsAsked(second); asked != 0 {
+		t.Errorf("the payload was fetched %d more times from the second cache, which had nothing new to say", asked)
+	}
+	// And neither cache was ever asked with the other's validator: the records differ
+	// because each states what its own cache issued, not because one repeated what it
+	// had been told elsewhere.
+	if wasOffered(second, one.ETag) || wasOffered(first, two.ETag) {
+		t.Errorf("a validator was offered to a cache that never issued it: %q and %q", one.ETag, two.ETag)
+	}
+
 	// What the front doors were asked for, and what the caches behind them heard.
 	for _, deployment := range []*privateCache{first, second} {
 		front := deployment.front.all()
@@ -272,63 +288,21 @@ type privateCache struct {
 	address string
 }
 
-// frontDoorLog is what the proxy itself was asked for, which is the only place a
-// traveler's credential can be seen arriving, and the only place the mount exists.
-type frontDoorLog struct {
-	mu   sync.Mutex
-	seen []frontDoorRequest
-}
-
-type frontDoorRequest struct {
-	path       string
-	credential string
-}
-
-func (l *frontDoorLog) record(path, credential string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.seen = append(l.seen, frontDoorRequest{path: path, credential: credential})
-}
-
-func (l *frontDoorLog) all() []frontDoorRequest {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]frontDoorRequest{}, l.seen...)
-}
-
+// servePrivateCache is one deployment as an operator builds it: the cache publishing
+// into its own directory and answering in the clear on a private address, and a
+// front door in front of it that ends the TLS, asks for the credential, and is
+// published below a mount of its own.
 func servePrivateCache(t *testing.T, root string, authority *certificateAuthority, mount string, one publication) *privateCache {
 	t.Helper()
 	cache := servePublished(t, root, one)
-	upstream, err := url.Parse(cache.address())
-	if err != nil {
-		t.Fatalf("the private upstream's address cannot be parsed: %v", err)
+	if !strings.HasPrefix(cache.address(), "http://127.0.0.1") {
+		t.Fatalf("the deployment's upstream is not answering in the clear on a private address: %s", cache.address())
 	}
-	proxy := &httputil.ReverseProxy{Rewrite: func(request *httputil.ProxyRequest) {
-		// SetURL keeps the path the client asked for and changes only the origin,
-		// which is the whole of what a RainVector front door does: the protocol's
-		// references are relative, so nothing in a catalog or a manifest has to know
-		// which mount it was served from (ADR 0004).
-		request.SetURL(upstream)
-	}}
-	log := &frontDoorLog{}
-	front := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, password, ok := r.BasicAuth()
-		if !ok || user != frontUser || password != frontPassword {
-			w.Header().Set("WWW-Authenticate", `Basic realm="rainvector"`)
-			http.Error(w, "a user please", http.StatusUnauthorized)
-			return
-		}
-		log.record(r.URL.Path, user)
-		if !strings.HasPrefix(r.URL.Path, mount+"/") {
-			// The mount is the only thing this proxy forwards. A proxy that guessed
-			// would be a way into whatever else listens upstream.
-			http.NotFound(w, r)
-			return
-		}
-		r.URL.Path = strings.TrimPrefix(r.URL.Path, mount)
-		proxy.ServeHTTP(w, r)
-	})
-	server := httptest.NewUnstartedServer(front)
+	door := frontDoor(t, frontUser, frontPassword, mount, cache.address())
+	server := httptest.NewUnstartedServer(door.around)
+	// The certificate is this test's own authority's, valid for this machine's
+	// address: a private cache with no publicly known name, which is what a home
+	// deployment is, and the reason the client has to be told to trust it.
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{authority.certificate}}
 	server.StartTLS()
 	t.Cleanup(server.Close)
@@ -337,13 +311,44 @@ func servePrivateCache(t *testing.T, root string, authority *certificateAuthorit
 	if err != nil {
 		t.Fatalf("the front door's address is not one a client may configure: %v", err)
 	}
-	return &privateCache{cache: cache, front: log, mount: mount, address: address.String()}
+	return &privateCache{cache: cache, front: door, mount: mount, address: address.String()}
+}
+
+// payloadsAsked counts the payload requests one cache actually answered, which is
+// how to tell a forecast that was fetched once from one that was fetched twice
+// because the machine forgot where it had seen it.
+func payloadsAsked(cache *privateCache) int {
+	asks := 0
+	for _, line := range cache.cache.log.all() {
+		if strings.HasPrefix(line.path, "/api/v1/objects/") {
+			asks++
+		}
+	}
+	return asks
+}
+
+// wasOffered reports whether one cache was ever asked with that validator, which is
+// the shape a borrowed validator takes on the wire: a conditional request naming a
+// document the cache behind it never issued (issue #1 story 40).
+func wasOffered(cache *privateCache, etag string) bool {
+	if etag == "" {
+		return false
+	}
+	for _, line := range cache.cache.log.all() {
+		if line.etag == etag {
+			return true
+		}
+	}
+	return false
 }
 
 // certificateAuthority is a throwaway authority whose one leaf is valid for this
 // machine's own address: the shape of a home deployment that put its own CA on the
 // client, which is how a private cache's TLS stays honest without a publicly known
-// name.
+// name. Verification against a name rather than a number is covered too, at the
+// other end of the same code path: `the certificate is for somewhere else` in
+// failure_test.go is a name that does not match, and both are the standard
+// verifier's answer to a chain this test made.
 type certificateAuthority struct {
 	certificate tls.Certificate
 	file        string
@@ -425,7 +430,7 @@ func TestATravelersRequestsGoOnlyToTheCacheTheyConfigured(t *testing.T) {
 	// Nothing may leave for an address nobody named. The dead endpoint counts as
 	// named, because a failing refresh was asked for it by the traveler; a public
 	// RainVector cache would not, and story 39 is about that one.
-	configured := []string{hostOf(t, cache.address()), hostOf(t, closed)}
+	configured := []string{mustURL(t, cache.address()).Host, mustURL(t, closed).Host}
 	asked := counted.hostsAsked()
 	for _, host := range asked {
 		if !slices.Contains(configured, host) {
@@ -435,7 +440,7 @@ func TestATravelersRequestsGoOnlyToTheCacheTheyConfigured(t *testing.T) {
 	// And the run has to have actually talked to the cache it was pointed at, or the
 	// assertion above proves nothing about where the traffic went: the catalog, the
 	// manifest and the payload are three requests of their own.
-	want := hostOf(t, cache.address())
+	want := mustURL(t, cache.address()).Host
 	reached := 0
 	for _, host := range asked {
 		if host == want {
@@ -469,15 +474,6 @@ func (l *hostLog) hostsAsked() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]string{}, l.seen...)
-}
-
-func hostOf(t *testing.T, raw string) string {
-	t.Helper()
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		t.Fatalf("%q is not a URL: %v", raw, err)
-	}
-	return parsed.Host
 }
 
 func mustEnv(t *testing.T, name string) string {

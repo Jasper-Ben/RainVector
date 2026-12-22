@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
@@ -66,8 +67,12 @@ func TestACacheTestAsksTheCacheOneQuestion(t *testing.T) {
 		writeTestJSON(w, &protocol.Catalog{
 			ProtocolVersion: protocol.Version,
 			Catalog:         protocol.CatalogBody{ETag: `"catalog-1"`},
+			// A real cache names where each entry is served, and a connection test
+			// checks that the address is one under the base it was reached by
+			// (docs/protocol.md: Catalog).
 			Forecasts: []protocol.CatalogEntry{{
 				ETag: `"latest-1"`, Provider: "knmi", Region: "nl", SchemaVersion: 1,
+				Href: "api/v1/forecasts/knmi/nl/latest.json",
 			}},
 		})
 	}))
@@ -108,7 +113,7 @@ func TestACacheTestNeedsNoProviderKeyAndIgnoresOne(t *testing.T) {
 // issue #1 story 36).
 func TestACacheTestAnswersTheFrontDoorItWasConfiguredWith(t *testing.T) {
 	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
-	front := httptest.NewServer(basicAuthFrontDoor(t, "traveler", "sunny afternoon", cache.address()))
+	front := httptest.NewServer(frontDoor(t, "traveler", "sunny afternoon", "", cache.address()).around)
 	t.Cleanup(front.Close)
 
 	var stdout bytes.Buffer
@@ -144,7 +149,7 @@ func TestACacheTestAnswersTheFrontDoorItWasConfiguredWith(t *testing.T) {
 // be told (DESIGN.md 4.3).
 func TestOneCachesCredentialIsNotOfferedToAnother(t *testing.T) {
 	private := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
-	front := httptest.NewServer(basicAuthFrontDoor(t, "traveler", "sunny afternoon", private.address()))
+	front := httptest.NewServer(frontDoor(t, "traveler", "sunny afternoon", "", private.address()).around)
 	t.Cleanup(front.Close)
 
 	var asked []http.Header
@@ -153,7 +158,10 @@ func TestOneCachesCredentialIsNotOfferedToAnother(t *testing.T) {
 		if r.URL.Path == "/api/v1/catalog.json" {
 			writeTestJSON(w, &protocol.Catalog{
 				ProtocolVersion: protocol.Version,
-				Forecasts:       []protocol.CatalogEntry{{Provider: "knmi", Region: "nl", SchemaVersion: 1}},
+				Forecasts: []protocol.CatalogEntry{{
+					Provider: "knmi", Region: "nl", SchemaVersion: 1,
+					Href: "api/v1/forecasts/knmi/nl/latest.json",
+				}},
 			})
 			return
 		}
@@ -179,8 +187,9 @@ func TestOneCachesCredentialIsNotOfferedToAnother(t *testing.T) {
 
 // A test that fails is not a way to change which cache a machine uses: the record
 // of what is installed, and of whose forecast that is, says the same thing
-// afterwards as it said before (issue #1 stories 39, 40 and 41).
-func TestAFailedCacheTestLeavesTheChosenCacheAlone(t *testing.T) {
+// afterwards as it said before, whether the command that failed was a connection
+// test or a refresh (issue #1 stories 39, 40 and 41).
+func TestAFailedTestAndAFailedRefreshLeaveTheChosenCacheAlone(t *testing.T) {
 	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
 	dir := t.TempDir()
 	var installed bytes.Buffer
@@ -201,30 +210,106 @@ func TestAFailedCacheTestLeavesTheChosenCacheAlone(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "cache.json")); err != nil {
 		t.Errorf("the record the failed test was not entitled to touch is gone: %v", err)
 	}
+
+	// The same promise from the command that could have changed it: a refresh that
+	// got nowhere leaves both the record of which cache this machine listens to and
+	// that cache's own record of what it installed exactly as they were.
+	if err := run([]string{"refresh", "--cache", closedAddress(t), "--dir", dir}, &stdout); err == nil {
+		t.Fatal("a refresh from a cache that is not there succeeded")
+	}
+	if got := directoryState(t, dir); got != before {
+		t.Errorf("a failed refresh changed what this machine holds:\nbefore: %s\nafter:  %s", before, got)
+	}
 }
 
-// basicAuthFrontDoor is what a reverse proxy puts in front of a RainVector cache:
-// a challenge for whoever has no credential, and forwarding for whoever has the
-// right one (ADR 0004). It is real proxying rather than a mock of one, so the
-// cache behind it is the same cache a traveler would run.
-func basicAuthFrontDoor(t *testing.T, user, password string, upstream string) http.Handler {
+// A credential file is read as it was written: the password keeps the characters the
+// operator typed, and a file that holds more than the one line a credential is gets
+// refused rather than sent over the wire (DESIGN.md 4.3, issue #1 story 36).
+func TestACredentialFileHoldsOneLineAndNothingElse(t *testing.T) {
+	const password = "sunny afternoon "
+	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+	front := httptest.NewServer(frontDoor(t, "traveler", password, "", cache.address()).around)
+	t.Cleanup(front.Close)
+
+	var stdout bytes.Buffer
+	if err := run([]string{"cache", "test", "--cache", front.URL,
+		"--auth-file", writeCredentialFile(t, "traveler", password)}, &stdout); err != nil {
+		t.Fatalf("a password ending in a space was not offered as it was written: %v\n%s", err, stdout.String())
+	}
+
+	note := filepath.Join(t.TempDir(), "two-lines")
+	if err := os.WriteFile(note, []byte("traveler:sunny afternoon\nthe dog is called Bijt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var extra bytes.Buffer
+	if err := run([]string{"cache", "test", "--cache", front.URL, "--auth-file", note}, &extra); err == nil {
+		t.Errorf("a credential file holding a second line was used, and the second line with it:\n%s", extra.String())
+	}
+}
+
+// frontDoor is what a reverse proxy puts in front of a RainVector cache: a challenge
+// for whoever arrives without a credential, the mount prefix the cache is published
+// under trimmed off on the way in, and forwarding for everybody else. It is real
+// proxying rather than a mock of one, so the cache behind it is the same cache a
+// traveler would run, asked the same way (ADR 0004).
+func frontDoor(t *testing.T, user, password, mount, upstream string) *frontDoorLog {
 	t.Helper()
 	target := mustURL(t, upstream)
-	// SetURL keeps the path the client asked for, which is the whole of what a
-	// RainVector proxy has to do: the protocol's own addresses are relative, so
-	// nothing in the documents needs to know where it was mounted (ADR 0004).
 	proxy := &httputil.ReverseProxy{Rewrite: func(request *httputil.ProxyRequest) {
+		// SetURL keeps the path the client asked for and changes only the origin,
+		// which is the whole of what a RainVector front door does: the protocol's own
+		// addresses are relative, so nothing in the documents has to know where it was
+		// mounted (ADR 0004).
 		request.SetURL(target)
 	}}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	log := &frontDoorLog{}
+	log.around = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sentUser, sentPassword, ok := r.BasicAuth()
 		if !ok || sentUser != user || sentPassword != password {
 			w.Header().Set("WWW-Authenticate", `Basic realm="rainvector"`)
 			http.Error(w, "a user please", http.StatusUnauthorized)
 			return
 		}
+		log.record(r.URL.Path, sentUser)
+		if mount != "" {
+			if !strings.HasPrefix(r.URL.Path, mount+"/") {
+				// The mount is the only thing this proxy forwards. A proxy that
+				// guessed at something else would be a way into whatever else listens
+				// upstream.
+				http.NotFound(w, r)
+				return
+			}
+			r.URL.Path = strings.TrimPrefix(r.URL.Path, mount)
+		}
 		proxy.ServeHTTP(w, r)
 	})
+	return log
+}
+
+// frontDoorLog is what a front door was asked for: the one place a traveler's
+// credential can be seen arriving, and the one place the mount prefix still exists,
+// because the cache behind it hears neither.
+type frontDoorLog struct {
+	around http.Handler
+	mu     sync.Mutex
+	seen   []frontDoorRequest
+}
+
+type frontDoorRequest struct {
+	path       string
+	credential string
+}
+
+func (l *frontDoorLog) record(path, credential string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.seen = append(l.seen, frontDoorRequest{path: path, credential: credential})
+}
+
+func (l *frontDoorLog) all() []frontDoorRequest {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]frontDoorRequest{}, l.seen...)
 }
 
 // mustURL is an address a test is about to hand to a proxy.
