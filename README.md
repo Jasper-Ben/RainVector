@@ -13,6 +13,28 @@ go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
 
 A departure with no forecast coverage prints "no-estimate", never a dry zero; partial coverage qualifies every metric as describing only the covered stretch.
 
+Where the route goes is one question and how long the trip takes is another, so the tool asks instead of inferring. Name exactly one timing: a steady `--speed` of your own, or `--recorded-timings` to reuse the clock inside the file.
+
+```sh
+go run ./cmd/rainvector trip --gpx ride.gpx --recorded-timings \
+  --depart 2026-12-13T06:00:00Z RAD_NL25_RAC_FM_202612130600.h5 \
+  --accumulation RAD_NL25_RAC_RT_202612130600.h5 \
+  --revisions testdata/knmi/domain-mask-revisions.json
+```
+
+`--recorded-timings` is an opt-in because a recording's timestamps belong to the day they were written: they become **elapsed time only**, so uneven legs and a half-hour stop survive into the answer, while the date of the recording is discarded and never becomes a departure. The same route at the same departure then reports the rain depth that ride accumulated, not the depth a constant pace would have produced — measured on one route through a rain band, 0.78 mm of rain depth and 31 minutes of wet time over 50 minutes including a stop, against 0.33 mm and 25 minutes wet over 1 h 24 min for the same path ridden at 30 km/h. Every answer says which timing it used (`timing=recorded` or `timing=speed 28.0 km/h`). Timestamps that are missing, unreadable, or running backwards refuse the option, and the path still times out fine at a `--speed`.
+
+A recording with a gap in it is several continuous segments, and joining them would invent the stretch that is missing, so the tool lists what the file holds and asks which segment today's journey is:
+
+```text
+$ go run ./cmd/rainvector trip --gpx fragmented.gpx --speed 15 …
+fragmented.gpx holds 2 separate continuous segments, which are not one journey; select one with --segment N:
+  1: 2 points, 8.27 km, recorded 11m0s
+  2: 2 points, 34.52 km, no timestamps
+```
+
+`--segment 1` evaluates that segment and nothing else, which the answer reports as `segment=1/2`.
+
 Comparing a window checks both ends of it, plus every `--spacing` interval anchored at the earliest departure, all against one snapshot:
 
 ```sh

@@ -12,84 +12,179 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
 	"github.com/Jasper-Ben/RainVector/internal/geo"
 )
 
-// Geometry is the ordered path, without any timing.
-type Geometry struct {
-	Points []forecast.Coordinate
+// Point is one recorded position, with the instant the file says it was
+// reached. At is the zero time when the file carried no timestamp, or one too
+// garbled to read as an instant; the file's own text is kept in that case, so
+// a refusal can quote what was unreadable instead of guessing at the cause.
+// The zero time is therefore the absence of a usable timestamp, which reads a
+// file stamped at exactly the zero instant as silent — a refusal to time it
+// from the clock, never an invented one.
+type Point struct {
+	Position forecast.Coordinate
+	At       time.Time
+
+	unreadable string
 }
 
-// gpxDocument is the subset of GPX 1.0/1.1 this slice reads: one track or
-// one route. Recorded <time> values are parsed but deliberately unused:
-// reusing another day's timings needs an explicit opt-in, tracked as its own
-// ticket (#6), so silence here can never invent tomorrow's departure.
-type gpxDocument struct {
-	XMLName xml.Name `xml:"gpx"`
-	Tracks  []struct {
-		XMLName  xml.Name `xml:"trk"`
-		Segments []struct {
-			XMLName xml.Name   `xml:"trkseg"`
-			Points  []gpxPoint `xml:"trkpt"`
-		} `xml:"trkseg"`
-	} `xml:"trk"`
-	Routes []struct {
-		XMLName xml.Name   `xml:"rte"`
-		Points  []gpxPoint `xml:"rtept"`
-	} `xml:"rte"`
+// Segment is one continuous segment of a GPX file: a track segment, or a
+// whole planned route, which has no parts that could be disconnected. A file
+// can hold many, and nothing here joins two of them — a gap between segments
+// is a decision for the traveler, not a default (issue #7).
+type Segment struct {
+	Points []Point
 }
 
-// gpxPoint reads the attributes as pointers: a point without lat or lon is
-// a broken file, not a trip through the Gulf of Guinea.
+// gpxPoint is one <trkpt> or <rtept> as the file writes it. The coordinates
+// are pointers because a point without one is a broken file, not a trip
+// through the Gulf of Guinea.
 type gpxPoint struct {
-	Lat *float64 `xml:"lat,attr"`
-	Lon *float64 `xml:"lon,attr"`
+	Lat  *float64 `xml:"lat,attr"`
+	Lon  *float64 `xml:"lon,attr"`
+	Time string   `xml:"time"`
 }
 
-// FromGPX reads track or route geometry from GPX bytes. A file holding more
-// than one track segment is refused: joining unrelated segments is a
-// decision for the traveler, not a default (issue #6 gives the choice).
-func FromGPX(data []byte) (Geometry, error) {
-	var doc gpxDocument
+// FromGPX reads the GPX bytes and returns every continuous segment they
+// describe, in the order the file gives them: each <trkseg> of each <trk>,
+// and each <rte> as a segment of its own. Segments come back side by side
+// rather than joined or narrowed to one, because which of them is today's
+// journey is something only the traveler knows; the caller selects one. A
+// segment is reported even when it cannot be travelled — one position is not
+// a journey — so the caller can show what the file holds and refuse the
+// choice rather than hide it. An <trkseg> holding nothing at all is not a
+// segment and is dropped.
+//
+// What the timing methods make of a timestamp is always an elapsed time
+// measured against the first timestamp of the same segment. The instant
+// itself travels in Point.At, but nothing here turns it into a time of day or
+// a date: a recording made last Tuesday cannot say when tomorrow's trip
+// starts.
+func FromGPX(data []byte) ([]Segment, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(&doc); err != nil {
-		return Geometry{}, fmt.Errorf("route: not readable as GPX: %w", err)
+	var (
+		segments []Segment
+		path     []string
+	)
+	// The walk ends at the document's own end rather than at the end of the
+	// input, so that what follows belongs to refuseTrailingContent, which
+	// refuses a stack of documents instead of importing them as one file.
+	for done := false; !done; {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("route: not readable as GPX: %w", err)
+		}
+		switch token := token.(type) {
+		case xml.StartElement:
+			if len(path) == 0 && token.Name.Local != "gpx" {
+				return nil, fmt.Errorf("route: the root element is %s, not gpx", token.Name.Local)
+			}
+			switch {
+			case enters(token.Name.Local, path, "gpx", "trk", "trkseg") ||
+				enters(token.Name.Local, path, "gpx", "rte"):
+				segments = append(segments, Segment{})
+			case enters(token.Name.Local, path, "gpx", "trk", "trkseg", "trkpt") ||
+				enters(token.Name.Local, path, "gpx", "rte", "rtept"):
+				point, err := readPoint(decoder, token)
+				if err != nil {
+					return nil, err
+				}
+				last := len(segments) - 1
+				segments[last].Points = append(segments[last].Points, point)
+				continue // readPoint consumed the element's end tag
+			}
+			path = append(path, token.Name.Local)
+		case xml.EndElement:
+			if len(path) == 0 {
+				return nil, errors.New("route: an end tag with no element open")
+			}
+			path = path[:len(path)-1]
+			done = len(path) == 0 // the document is over; whatever follows is not geometry
+		}
 	}
 	if err := refuseTrailingContent(decoder); err != nil {
-		return Geometry{}, err
+		return nil, err
 	}
-	var points []forecast.Coordinate
-	switch segments := countSegments(&doc); {
-	case segments > 1:
-		return Geometry{}, fmt.Errorf("route: %d separate track segments in one file; select one continuous segment", segments)
-	case segments == 1 && len(doc.Routes) == 0:
-		for _, track := range doc.Tracks {
-			for _, segment := range track.Segments {
-				p, err := appendPoints(points, segment.Points)
-				if err != nil {
-					return Geometry{}, err
-				}
-				points = p
-			}
+	kept := segments[:0]
+	for _, segment := range segments {
+		if len(segment.Points) > 0 {
+			kept = append(kept, segment)
 		}
-	case segments == 0 && len(doc.Routes) == 1:
-		p, err := appendPoints(points, doc.Routes[0].Points)
-		if err != nil {
-			return Geometry{}, err
+	}
+	if len(kept) == 0 {
+		return nil, errors.New("route: no track segment or planned route with points in the GPX file")
+	}
+	return kept, nil
+}
+
+// enters reports whether the element being opened sits directly under the
+// named parents, so that a <time> in the file's metadata is never a point's
+// timestamp and an <extensions><trkpt> is never a position.
+func enters(element string, path []string, parents ...string) bool {
+	if len(path)+1 != len(parents) || element != parents[len(parents)-1] {
+		return false
+	}
+	for i, parent := range parents[:len(parents)-1] {
+		if path[i] != parent {
+			return false
 		}
-		points = p
-	case segments == 0 && len(doc.Routes) > 1:
-		return Geometry{}, errors.New("route: more than one planned route in one file; select one")
-	default:
-		return Geometry{}, errors.New("route: no track or route in the GPX file")
 	}
-	if len(points) < 2 {
-		return Geometry{}, fmt.Errorf("route: %d track points, need at least two", len(points))
+	return true
+}
+
+// readPoint reads one point element, which the caller has already matched by
+// name and position in the document.
+func readPoint(decoder *xml.Decoder, element xml.StartElement) (Point, error) {
+	var read gpxPoint
+	if err := decoder.DecodeElement(&read, &element); err != nil {
+		return Point{}, fmt.Errorf("route: not readable as GPX: %w", err)
 	}
-	return Geometry{Points: points}, nil
+	if read.Lat == nil || read.Lon == nil {
+		return Point{}, errors.New("route: a track point has no lat or lon attribute")
+	}
+	latitude, longitude := *read.Lat, *read.Lon
+	if math.IsNaN(latitude) || math.IsNaN(longitude) || math.IsInf(latitude, 0) || math.IsInf(longitude, 0) ||
+		latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180 {
+		return Point{}, errors.New("route: a track point is not a position on earth")
+	}
+	point := Point{Position: forecast.Coordinate{Latitude: latitude, Longitude: longitude}}
+	if read.Time == "" {
+		return point, nil
+	}
+	at, err := parseInstant(read.Time)
+	if err != nil {
+		point.unreadable = read.Time
+		return point, nil
+	}
+	point.At = at
+	return point, nil
+}
+
+// parseInstant reads a GPX dateTime: RFC 3339, whose optional fractional
+// seconds and UTC offsets Go accepts, plus the lowercase separators and the
+// space for the T that recorders write although the schema forbids them.
+func parseInstant(text string) (time.Time, error) {
+	text = strings.TrimSpace(text)
+	at, err := time.Parse(time.RFC3339, text)
+	if err == nil {
+		return at, nil
+	}
+	normalized := []rune(text)
+	if len(normalized) > 10 && (normalized[10] == 't' || normalized[10] == ' ') {
+		normalized[10] = 'T'
+	}
+	if len(normalized) > 0 && normalized[len(normalized)-1] == 'z' {
+		normalized[len(normalized)-1] = 'Z'
+	}
+	return time.Parse(time.RFC3339, string(normalized))
 }
 
 // refuseTrailingContent stops concatenated GPX documents from silently
@@ -115,67 +210,163 @@ func refuseTrailingContent(decoder *xml.Decoder) error {
 	}
 }
 
-func appendPoints(points []forecast.Coordinate, found []gpxPoint) ([]forecast.Coordinate, error) {
-	for _, point := range found {
-		if point.Lat == nil || point.Lon == nil {
-			return nil, errors.New("route: a track point has no lat or lon attribute")
-		}
-		if math.IsNaN(*point.Lat) || math.IsNaN(*point.Lon) || math.IsInf(*point.Lat, 0) || math.IsInf(*point.Lon, 0) ||
-			*point.Lat < -90 || *point.Lat > 90 || *point.Lon < -180 || *point.Lon > 180 {
-			return nil, errors.New("route: a track point is not a position on earth")
-		}
-		points = append(points, forecast.Coordinate{Latitude: *point.Lat, Longitude: *point.Lon})
-	}
-	return points, nil
-}
-
-func countSegments(doc *gpxDocument) int {
-	var count int
-	for _, track := range doc.Tracks {
-		count += len(track.Segments)
-	}
-	return count
-}
-
-// AtSpeed times the geometry at a steady ground speed in km/h: every vertex
-// is reached when the cumulative great-circle distance says so.
-func (g Geometry) AtSpeed(kmh float64) (forecast.TimedRoute, error) {
+// AtSpeed times the segment at a steady ground speed in km/h: every position is
+// reached when the cumulative great-circle distance says so. This is the
+// timing for a file whose own timestamps are missing or unusable, and the one
+// a traveler chooses to plan a trip that has not happened.
+func (s Segment) AtSpeed(kmh float64) (forecast.TimedRoute, error) {
 	if !(kmh > 0) || math.IsInf(kmh, 0) {
 		return forecast.TimedRoute{}, fmt.Errorf("route: speed %v km/h is not a positive ground speed", kmh)
 	}
 	metresPerSecond := kmh * 1000 / 3600
-	route := forecast.TimedRoute{Points: make([]forecast.RoutePoint, 0, len(g.Points))}
+	points := make([]forecast.RoutePoint, 0, len(s.Points))
 	var travelled float64
-	for i, point := range g.Points {
+	for i, point := range s.Points {
 		if i > 0 {
-			previous := g.Points[i-1]
-			travelled += geo.GreatCircleMetres(previous.Latitude, previous.Longitude, point.Latitude, point.Longitude)
+			travelled += metresFrom(s.Points[i-1], point)
 		}
-		route.Points = append(route.Points, forecast.RoutePoint{
-			Position: point,
+		points = append(points, forecast.RoutePoint{
+			Position: point.Position,
 			Offset:   time.Duration(travelled / metresPerSecond * float64(time.Second)),
 		})
 	}
-	return route, nil
+	return timedRoute(points)
 }
 
-// AtDurations times the geometry with an explicit elapsed time per segment,
-// for travelers whose climbs and stops the flat-speed model would misjudge:
-// durations[i] is the time from point i to point i+1.
-func (g Geometry) AtDurations(durations []time.Duration) (forecast.TimedRoute, error) {
-	if len(durations) != len(g.Points)-1 {
-		return forecast.TimedRoute{}, fmt.Errorf("route: %d durations for %d points", len(durations), len(g.Points))
+// AtDurations times the segment with an explicit elapsed time per leg, for
+// travelers whose climbs and stops the flat-speed model would misjudge:
+// durations[i] is the time from position i to position i+1.
+func (s Segment) AtDurations(durations []time.Duration) (forecast.TimedRoute, error) {
+	if len(durations) != len(s.Points)-1 {
+		return forecast.TimedRoute{}, fmt.Errorf("route: %d durations for %d points", len(durations), len(s.Points))
 	}
-	timed := forecast.TimedRoute{Points: make([]forecast.RoutePoint, 0, len(g.Points))}
+	points := make([]forecast.RoutePoint, 0, len(s.Points))
 	var elapsed time.Duration
-	for i, point := range g.Points {
+	for i, point := range s.Points {
 		if i > 0 {
 			if durations[i-1] < 0 {
-				return forecast.TimedRoute{}, fmt.Errorf("route: segment %d takes negative time", i-1)
+				return forecast.TimedRoute{}, fmt.Errorf("route: leg %d takes negative time", i-1)
 			}
 			elapsed += durations[i-1]
 		}
-		timed.Points = append(timed.Points, forecast.RoutePoint{Position: point, Offset: elapsed})
+		points = append(points, forecast.RoutePoint{Position: point.Position, Offset: elapsed})
 	}
-	return timed, nil
+	return timedRoute(points)
+}
+
+// AtRecordedTimes turns a recording's timestamps into elapsed time and nothing
+// else: every offset is measured from the first timestamp of the segment, so
+// the date the recording was made is dropped and cannot be reused as a
+// departure (issue #7). Uneven legs and stops survive exactly as recorded,
+// which is the point of the opt-in; a clock that ran backwards, a position
+// that moved while no time passed, or a missing or unreadable timestamp is
+// refused, because a flat guess about the minute that is missing would be
+// presented as something the file said.
+func (s Segment) AtRecordedTimes() (forecast.TimedRoute, error) {
+	points := make([]forecast.RoutePoint, 0, len(s.Points))
+	var start, previous time.Time
+	var before Point
+	for i, point := range s.Points {
+		if point.At.IsZero() {
+			if point.unreadable != "" {
+				return forecast.TimedRoute{}, fmt.Errorf("route: point %d records %q, which is not an instant", i+1, point.unreadable)
+			}
+			return forecast.TimedRoute{}, fmt.Errorf("route: point %d records no time", i+1)
+		}
+		if i > 0 {
+			if point.At.Before(previous) {
+				return forecast.TimedRoute{}, fmt.Errorf("route: point %d is %s before the point before it; a clock running backwards times nothing",
+					i+1, previous.Sub(point.At))
+			}
+			if point.At.Equal(previous) && point.Position != before.Position {
+				return forecast.TimedRoute{}, fmt.Errorf("route: point %d is %.0f m away from point %d with no time between them",
+					i+1, metresFrom(before, point), i)
+			}
+		}
+		if i == 0 {
+			start = point.At
+		}
+		previous, before = point.At, point
+		points = append(points, forecast.RoutePoint{Position: point.Position, Offset: point.At.Sub(start)})
+	}
+	// Elapsed time saturates rather than failing, so a recording spanning more
+	// than the ~292 years a Duration holds would answer with a trip that ends
+	// earlier than it was recorded. Add must give the last timestamp back.
+	if last := len(points) - 1; last >= 0 && !start.Add(points[last].Offset).Equal(s.Points[last].At) {
+		return forecast.TimedRoute{}, fmt.Errorf("route: the recorded span does not fit in a travel time: %s of elapsed time", points[last].Offset)
+	}
+	return timedRoute(points)
+}
+
+// metresFrom is the ground covered between two recorded positions.
+func metresFrom(from, to Point) float64 {
+	return geo.GreatCircleMetres(from.Position.Latitude, from.Position.Longitude,
+		to.Position.Latitude, to.Position.Longitude)
+}
+
+// timedRoute hands the elapsed times to the calculation core after refusing a
+// segment that cannot be a journey: fewer than two positions, or a whole
+// segment over in no time at all, which no forecast could tell apart from not
+// travelling.
+func timedRoute(points []forecast.RoutePoint) (forecast.TimedRoute, error) {
+	if len(points) < 2 {
+		return forecast.TimedRoute{}, fmt.Errorf("route: %d positions, need at least two", len(points))
+	}
+	if points[len(points)-1].Offset <= 0 {
+		return forecast.TimedRoute{}, errors.New("route: this segment takes no time to travel")
+	}
+	return forecast.TimedRoute{Points: points}, nil
+}
+
+// Summary describes a segment in the terms a traveler chooses between: how
+// many positions, how far, and what the recording says about the clock. It is
+// for showing the choices a file offers, not for computing anything, which is
+// why an unreadable timestamp is reported as one rather than as no timestamp:
+// the traveler choosing between segments cannot be told the file was silent
+// when it only mumbled.
+func (s Segment) Summary() string {
+	var (
+		metres     float64
+		timed      int
+		unreadable int
+		backwards  bool
+		previous   time.Time
+		span       time.Duration
+	)
+	for i, point := range s.Points {
+		if i > 0 {
+			metres += metresFrom(s.Points[i-1], point)
+		}
+		if point.At.IsZero() {
+			if point.unreadable != "" {
+				unreadable++
+			}
+			continue
+		}
+		if timed > 0 {
+			// The span is walked in the order the file wrote it, not taken
+			// from the extremes: a clock that went backwards cannot be shown
+			// as a travel time that selecting the segment would then refuse.
+			step := point.At.Sub(previous)
+			if step < 0 {
+				backwards = true
+			}
+			span += step
+		}
+		timed++
+		previous = point.At
+	}
+	text := fmt.Sprintf("%d points, %.2f km", len(s.Points), metres/1000)
+	switch {
+	case backwards:
+		return text + ", clock runs backwards"
+	case timed == 0 && unreadable > 0:
+		return fmt.Sprintf("%s, %d unreadable timestamps", text, unreadable)
+	case timed == 0:
+		return text + ", no timestamps"
+	case timed < len(s.Points):
+		return fmt.Sprintf("%s, recorded %s across %d of %d points", text, span, timed, len(s.Points))
+	default:
+		return fmt.Sprintf("%s, recorded %s", text, span)
+	}
 }

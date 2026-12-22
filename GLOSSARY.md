@@ -15,6 +15,15 @@ A route the traveler chooses to keep for reuse, optionally with travel-time pref
 **Timed route**:
 A route with elapsed travel times along its path, including any stops. It has no absolute departure time.
 
+**Continuous segment**:
+One unbroken part of an imported route: a track segment, or a whole planned route. A file can hold several; they are never joined into one trip, and one is evaluated only when the traveler selects it.
+
+**Speed timing**:
+Travel times estimated from distance and a single average speed. It is a model of a trip, not a record of one.
+
+**Recorded timing**:
+Travel times taken from the timestamps a recording carries, expressed as elapsed time from the start of the route. Uneven legs and stops survive; the date the recording was made does not, so it cannot become a departure.
+
 **Trip**:
 A timed route placed in time by a specific departure.
 

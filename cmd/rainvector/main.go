@@ -16,6 +16,8 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/alecthomas/kong"
@@ -27,23 +29,100 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/weather"
 )
 
-// routeFlags locate the path a command times and evaluates.
+// routeFlags locate the path a command times and evaluates. Which segment of
+// the file it is, and whose clock it rides on, are the traveler's decisions
+// rather than something a tool may infer: --segment picks one continuous
+// segment out of a recording with gaps in it, and exactly one of --speed or
+// --recorded-timings says where the travel times come from (issue #7).
 type routeFlags struct {
-	GPX   string  `type:"existingfile" required:"" help:"GPX track or route file."`
-	Speed float64 `required:"" help:"Average ground speed in km/h."`
+	GPX      string   `type:"existingfile" required:"" help:"GPX track or route file."`
+	Segment  *int     `help:"Which continuous segment of the file to evaluate, numbered from 1 in the file's own order; required when the file holds more than one."`
+	Speed    *float64 `help:"Average ground speed in km/h, for a path whose recorded times are not used. Name this or --recorded-timings, never both."`
+	Recorded bool     `name:"recorded-timings" help:"Time the trip from the timestamps recorded in the file, as elapsed time only: the date of the recording is never the departure. Name this or --speed, never both."`
 }
 
-// timedRoute reads the geometry whole and times it at a steady speed.
-func (flags routeFlags) timedRoute() (forecast.TimedRoute, error) {
+// timedAnswer is a timed route together with what the answer has to say about
+// how it was timed. A travel= that could be a model or could be someone's
+// actual ride is not evidence a traveler can act on.
+type timedAnswer struct {
+	route  forecast.TimedRoute
+	path   string
+	chosen int // which segment of the file, numbered the way the refusal lists them
+	total  int
+	timing string
+}
+
+func (answer timedAnswer) line() string {
+	return fmt.Sprintf("route=%s segment=%d/%d timing=%s",
+		filepath.Base(answer.path), answer.chosen, answer.total, answer.timing)
+}
+
+// timedRoute reads the file, hands the choice of run to the flags, and times
+// the one run that was chosen.
+func (flags routeFlags) timedRoute() (timedAnswer, error) {
+	switch {
+	case flags.Speed != nil && flags.Recorded:
+		return timedAnswer{}, errors.New("name one timing: --speed, or --recorded-timings to take the travel times from the file, not both")
+	case flags.Speed == nil && !flags.Recorded:
+		return timedAnswer{}, errors.New("name a timing: --speed in km/h, or --recorded-timings to reuse the travel times the file records")
+	}
 	gpx, err := readLimited(flags.GPX, maxRouteBytes)
 	if err != nil {
-		return forecast.TimedRoute{}, err
+		return timedAnswer{}, err
 	}
-	geometry, err := route.FromGPX(gpx)
+	segments, err := route.FromGPX(gpx)
 	if err != nil {
-		return forecast.TimedRoute{}, err
+		return timedAnswer{}, err
 	}
-	return geometry.AtSpeed(flags.Speed)
+	chosen, err := flags.pick(segments)
+	if err != nil {
+		return timedAnswer{}, err
+	}
+	answer := timedAnswer{path: flags.GPX, chosen: chosen, total: len(segments)}
+	if flags.Recorded {
+		timed, err := segments[chosen-1].AtRecordedTimes()
+		if err != nil {
+			// The file's clock is the one thing this option trusts, so a
+			// broken one is refused rather than quietly replaced by a
+			// steady-speed guess about the missing minutes.
+			return timedAnswer{}, fmt.Errorf("%w; time it at a steady pace with --speed instead", err)
+		}
+		answer.route, answer.timing = timed, "recorded"
+		return answer, nil
+	}
+	timed, err := segments[chosen-1].AtSpeed(*flags.Speed)
+	if err != nil {
+		return timedAnswer{}, err
+	}
+	answer.route, answer.timing = timed, fmt.Sprintf("speed %.1f km/h", *flags.Speed)
+	return answer, nil
+}
+
+// pick returns the 1-based segment the traveler named. Naming none is a choice
+// only where there is nothing to choose between; the refusal then lists the
+// segments, because a count alone does not tell a commute from a GPS glitch.
+func (flags routeFlags) pick(segments []route.Segment) (int, error) {
+	named, chosen := false, 0
+	if flags.Segment != nil {
+		named, chosen = true, *flags.Segment
+		if chosen < 1 {
+			return 0, fmt.Errorf("--segment %d: segments are numbered from 1", chosen)
+		}
+	}
+	switch {
+	case !named && len(segments) > 1:
+		listing := new(strings.Builder)
+		fmt.Fprintf(listing, "%s holds %d separate continuous segments, which are not one journey; select one with --segment N:", flags.GPX, len(segments))
+		for i, segment := range segments {
+			fmt.Fprintf(listing, "\n  %d: %s", i+1, segment.Summary())
+		}
+		return 0, errors.New(listing.String())
+	case !named:
+		return 1, nil
+	case chosen > len(segments):
+		return 0, fmt.Errorf("--segment %d names a segment %s does not hold: it has %d", chosen, flags.GPX, len(segments))
+	}
+	return chosen, nil
 }
 
 // evaluationFlags are the measuring rules. They are shared because a
@@ -195,12 +274,13 @@ func (cmd *tripCmd) Run(host runContext) error {
 		return err
 	}
 
-	result, err := forecast.Evaluate(context.Background(), timed, departure, snap.grid, options)
+	result, err := forecast.Evaluate(context.Background(), timed.route, departure, snap.grid, options)
 	if err != nil {
 		return err
 	}
 
 	fmt.Fprintf(stdout, "departure=%s travel=%s\n", formatTime(departure), result.TotalDuration)
+	fmt.Fprintln(stdout, timed.line())
 	switch {
 	case !result.Estimate:
 		fmt.Fprintf(stdout, "no-estimate coverage=0.0%% covered=0s total=%s\n  the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride\n", result.TotalDuration)

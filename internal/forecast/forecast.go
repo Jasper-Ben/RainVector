@@ -33,6 +33,11 @@ type TimedRoute struct {
 	Points []RoutePoint
 }
 
+// Duration is how long the trip takes: the elapsed time of its last position.
+func (route TimedRoute) Duration() time.Duration {
+	return route.Points[len(route.Points)-1].Offset
+}
+
 // Sample is what a forecast says about one position at one instant. Rate
 // values between IntervalFrom (inclusive) and IntervalTo (exclusive) describe
 // the same interval; the core splits its integration steps at those boundaries.
@@ -116,7 +121,7 @@ func Evaluate(ctx context.Context, route TimedRoute, departure time.Time,
 	if err := validate(route, interval); err != nil {
 		return Result{}, err
 	}
-	end := departure.Add(route.Points[len(route.Points)-1].Offset)
+	end := departure.Add(route.Duration())
 
 	result := Result{ReferenceTime: weather.ReferenceTime(), Provenance: weather.Provenance()}
 	if !opts.Now.IsZero() {
@@ -287,7 +292,7 @@ func validate(route TimedRoute, interval time.Duration) error {
 			return fmt.Errorf("forecast: route point %d teleports at the same instant as point %d", i, i-1)
 		}
 	}
-	total := route.Points[len(route.Points)-1].Offset
+	total := route.Duration()
 	if total <= 0 {
 		return errors.New("forecast: route has no travel time")
 	}

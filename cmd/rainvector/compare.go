@@ -56,16 +56,17 @@ func (cmd *compareCmd) Run(host runContext) error {
 		return err
 	}
 
-	comparison, err := forecast.Compare(context.Background(), timed,
+	comparison, err := forecast.Compare(context.Background(), timed.route,
 		forecast.DepartureWindow{Earliest: earliest, Latest: latest}, snap.grid,
 		forecast.CompareOptions{Options: options, Spacing: cmd.Spacing, FreshnessLimit: cmd.StaleAfter})
 	if err != nil {
 		return err
 	}
 
-	travel := timed.Points[len(timed.Points)-1].Offset
+	travel := timed.route.Duration()
 	fmt.Fprintf(stdout, "window=%s..%s spacing=%s travel=%s candidates=%d\n",
 		formatTime(earliest), formatTime(latest), cmd.Spacing, travel, len(comparison.Candidates))
+	fmt.Fprintln(stdout, timed.line())
 	current := "fresh"
 	if comparison.Stale {
 		current = fmt.Sprintf("stale: older than the %s freshness limit", cmd.StaleAfter)
