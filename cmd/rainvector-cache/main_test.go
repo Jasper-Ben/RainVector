@@ -211,6 +211,19 @@ func TestPublishFromAPayloadNeedsNoProviderAndNoKey(t *testing.T) {
 	}
 }
 
+func TestServeAcceptsAWildcardBindItCanName(t *testing.T) {
+	// The compose deployment binds every interface of its private network
+	// and is published by a proxy; that is the configuration this refusal
+	// must not fire on.
+	if err := (&serveCmd{Listen: "0.0.0.0:8080", BaseURL: "https://cache.example/rainvector/"}).
+		checkTransport(); err != nil {
+		t.Errorf("a wildcard bind naming its https address was refused: %v", err)
+	}
+	if err := (&serveCmd{Listen: "::", BaseURL: "http://cache.example"}).checkTransport(); err == nil {
+		t.Error("a wildcard bind naming only a plaintext address was accepted")
+	}
+}
+
 func TestServeRefusesToAnswerTheInternetInPlaintext(t *testing.T) {
 	root := t.TempDir()
 	for _, test := range []struct {

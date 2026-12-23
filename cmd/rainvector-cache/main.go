@@ -268,13 +268,17 @@ func (cmd *serveCmd) checkTransport() error {
 	if err != nil {
 		host = cmd.Listen
 	}
-	if host == "" || host == "::" || host == "0.0.0.0" || strings.HasPrefix(host, "0:") {
-		return fmt.Errorf("--listen %s answers every interface, which needs --base-url naming this cache over https", cmd.Listen)
+	// Loopback is exempt, because that is where a test's own server lives.
+	// A bind to every interface is reachable beyond this machine by the
+	// same fact as a routable address is, and the container of a compose
+	// deployment binds exactly this way behind its proxy: what makes it
+	// safe is not the interface but knowing the https address it is
+	// published at.
+	if host == "localhost" || strings.HasPrefix(host, "127.") || host == "::1" {
+		return nil
 	}
-	if host != "localhost" && !strings.HasPrefix(host, "127.") && host != "::1" {
-		if !strings.HasPrefix(cmd.BaseURL, "https://") {
-			return fmt.Errorf("--listen %s is reachable beyond this machine, so --base-url must name the https address this cache is served at", cmd.Listen)
-		}
+	if !strings.HasPrefix(cmd.BaseURL, "https://") {
+		return fmt.Errorf("--listen %s is reachable beyond this machine, so --base-url must name the https address this cache is served at", cmd.Listen)
 	}
 	return nil
 }

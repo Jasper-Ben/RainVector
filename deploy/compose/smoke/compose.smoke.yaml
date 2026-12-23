@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: MIT
+#
+# The smoke overlay: same compose.yaml the operator runs, plus a controlled
+# provider that shares the ingest container's network namespace so the real
+# `ingest` command talks to a loopback endpoint exactly as it would refuse
+# any other non-KNMI one (opendata.EndpointAllowed), and the pair registry
+# opens and heals on command. No real credentials exist anywhere in this
+# file's world; the API key it authenticates is a fiction declared below.
+#
+# The script that runs this (tools/compose-smoke.sh) exports
+# RAINVECTOR_FIXTURES_DIR, RAINVECTOR_REPO_ROOT and the image overrides; the
+# defaults spell the repository layout so the file is also readable as
+# documentation of what the smoke adds.
+
+services:
+  cache:
+    # The scratch image carries no probe command, so the smoke reads
+    # /readyz and /metrics from the host side over a loopback-published
+    # port; operators keep these on the private network instead.
+    ports:
+      - "${RAINVECTOR_SMOKE_BIND:-127.0.0.1}:${RAINVECTOR_CACHE_PORT:-8080}:8080"
+
+  ingest:
+    command:
+      - ingest
+      - --root
+      - /var/lib/rainvector
+      - --api-url
+      - http://127.0.0.1:8071
+      # Quoted, because YAML 1.1 reads a bare off as the boolean false, and
+      # the flag wants the word.
+      - --notifications
+      - "off"
+      - --poll-interval
+      - 5s
+      - --key-file
+      - /run/secrets/knmi_open_data_api_key
+    ports:
+      - "${RAINVECTOR_SMOKE_BIND:-127.0.0.1}:${RAINVECTOR_PROVIDER_PORT:-8071}:8071"
+
+  provider:
+    build:
+      context: ${RAINVECTOR_REPO_ROOT:-../../..}
+      dockerfile: deploy/compose/smoke/provider.Dockerfile
+    image: ${RAINVECTOR_PROVIDER_IMAGE:-localhost/rainvector-testprovider:local}
+    command:
+      - serve
+      - --listen
+      - 0.0.0.0:8071
+      - --fixtures
+      - /fixtures
+      - --pair
+      - ${RAINVECTOR_PROVIDER_PAIR:-202602150000}
+    volumes:
+      - ${RAINVECTOR_FIXTURES_DIR:-../../../testdata/knmi}:/fixtures:ro
+    # The provider shares the ingest container's network namespace: the
+    # loopback address is what makes it a legal --api-url, and it is shared
+    # in both directions, so control and listing meet on the same loopback.
+    network_mode: service:ingest
+    # The namespace it shares is the ingest container's; starting after it
+    # is what makes that statement true.
+    depends_on: [ingest]
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 256
+
+secrets:
+  knmi_open_data_api_key:
+    file: ${RAINVECTOR_SECRETS_DIR:-./secrets}/knmi-open-data-api-key

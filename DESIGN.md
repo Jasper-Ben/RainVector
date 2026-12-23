@@ -204,7 +204,7 @@ A native projected grid avoids needless resampling and loss of precision. The cl
 | GET | `/api/v1/forecasts/{provider}/{region}/latest.json` | Manifest for the newest validated snapshot | implemented |
 | GET | `/api/v1/objects/{sha256}.bin.zz` | Immutable compressed weather object | implemented |
 | GET | `/healthz` | Process liveness | implemented |
-| GET | `/readyz` | Whether an acceptably fresh snapshot is available | implemented |
+| GET | `/readyz` | Whether a snapshot is present and servable; staleness is a field of the answers, not a gate here | implemented |
 | GET | `/metrics` | Operator-only Prometheus metrics | implemented |
 | GET | `/source` | Corresponding server source and deployed revision | open |
 
@@ -407,7 +407,7 @@ Helm CI should lint and render the chart, validate manifests, and exercise an en
 
 ### 8.3 Observability and self-hosting
 
-Track ingest success/failure, last successful reference time, processing duration, published payload size, age, and cache health. Use structured logging without user-specific identifiers. Liveness should remain independent of provider outages; readiness can signal that fresh data is unavailable. Publish a privacy notice explaining network metadata and any third-party infrastructure.
+Track ingest success/failure, last successful reference time, processing duration, published payload size, age, and cache health. Use structured logging without user-specific identifiers. Liveness must stay independent of provider outages, and readiness too: what fails readiness is having nothing left to serve, while a snapshot's staleness stays a field of the answers and a metric, not a gate (a stale-but-served cache is working, not failing — story 55). Publish a privacy notice explaining network metadata and any third-party infrastructure.
 
 Support hosted and self-hosted distribution endpoints, plus independent direct KNMI access as specified in section 4.3. Document the externally reachable cache base URL that users enter in the app, including any ingress path prefix; verify that the published catalog, manifests and object paths work through that URL. Kubernetes, Helm and S3 are deployment requirements for the caching backend only; direct-mode users do not need any RainVector infrastructure.
 

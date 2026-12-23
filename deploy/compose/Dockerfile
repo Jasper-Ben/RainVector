@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT
+#
+# One image, both halves of a cache. The same binary carries `serve` (the
+# anonymous half, which reads a store and answers strangers over HTTP) and
+# `ingest` (the provider half, which holds the key and writes that store),
+# and the deployment runs it twice with different commands — which is how
+# ADR 0003 keeps its promise inside one host: the process holding the key
+# never listens, and the process that listens never reads the key.
+FROM golang:1.27-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+# CGO stays off: the decoder and the calculation core are pure Go, so the
+# result is a static binary and the runtime stage needs no libc.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' \
+    -o /out/rainvector-cache ./cmd/rainvector-cache
+# An empty directory, owned by the workload's uid: when the runtime
+# initializes a named volume it copies the ownership of this path, and the
+# store is the one directory this process must be able to write.
+RUN mkdir -p /store && chown 10001:10001 /store
+
+FROM scratch
+# Scratch, because there is nothing to carry: a static Go binary and the CA
+# bundle the ingestion half needs to trust KNMI's certificate. No shell, so
+# no healthcheck command either — readiness is /readyz on the container's
+# own port, which a host probe or an overlay port exposes (see README.md).
+# A cache answers strangers, so the workload runs as a user that owns
+# nothing: the store directory belongs to the uid the compose file sets on
+# the volume, and no package in this image needs root at runtime.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /out/rainvector-cache /usr/local/bin/rainvector-cache
+COPY --from=build --chown=10001:10001 /store /var/lib/rainvector
+USER 10001:10001
+WORKDIR /var/lib/rainvector
+ENTRYPOINT ["/usr/local/bin/rainvector-cache"]

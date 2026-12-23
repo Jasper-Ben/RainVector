@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: MIT
+#
+# A private RainVector cache on one host: persistent filesystem storage, TLS
+# and optional Basic Auth at the proxy (ADR 0004), no Kubernetes and no
+# object storage (ADR 0003). Read deploy/compose/README.md before the first
+# `up`; `.env.example` and the secrets directory say what to fill in.
+#
+# The workload runs non-root (the image's user, uid 10001), answers only on
+# the private network, and gets bounded resources so a cache cannot grow
+# into the host it shares. Secrets are files on the host, mounted read-only
+# under /run/secrets: nothing in this file or the image is a credential.
+name: rainvector-cache
+
+services:
+  cache:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+    # The localhost/ namespace says "this host's registry of none": a
+    # runtime looking up this name never wonders whether a hub has it.
+    # The variable exists so a test run can build its own tag instead of
+    # replacing the one this deployment runs on.
+    image: ${RAINVECTOR_CACHE_IMAGE:-localhost/rainvector-cache:local}
+    command:
+      - serve
+      - --root
+      - /var/lib/rainvector
+      - --listen
+      - 0.0.0.0:8080
+      # The https address clients will be configured with. Serving beyond
+      # loopback refuses to start without it, and its path must be the
+      # proxy's mount; --prefix says where the proxy forwards the cache to,
+      # which is the origin root here because the mount is stripped.
+      - --base-url
+      - ${RAINVECTOR_PUBLIC_URL:?set RAINVECTOR_PUBLIC_URL, the https address clients reach this cache at}
+      - --prefix
+      - api/v1
+    volumes:
+      - store:/var/lib/rainvector
+      # An explicit mode: a runtime that copies the mountpoint's own
+      # permissions would hand the workload a /tmp it cannot write in,
+      # and this process is not that mountpoint's owner. The long form is
+      # where mount options live, for every runtime.
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          mode: "1777"
+    networks: [edge]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # The image is scratch, so it carries no healthcheck command: point an
+    # external probe at http://<container>:8080/healthz (liveness) and
+    # /readyz (can it serve a forecast right now), or publish the port to
+    # the host the way the smoke overlay does.
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+
+  ingest:
+    image: ${RAINVECTOR_CACHE_IMAGE:-localhost/rainvector-cache:local}
+    command:
+      - ingest
+      - --root
+      - /var/lib/rainvector
+      - --key-file
+      - /run/secrets/knmi_open_data_api_key
+      - --notifications
+      - ${RAINVECTOR_INGEST_NOTIFICATIONS:-knmi}
+      - --client-id
+      # An MQTT session is named, and a broker keeps one per name (ADR 0009):
+      # two deployments sharing this default displace each other's session,
+      # so there is no shared default to fall back to.
+      - ${RAINVECTOR_INGEST_CLIENT_ID:?a session name unique to this deployment}
+    secrets:
+      - knmi_open_data_api_key
+    volumes:
+      - store:/var/lib/rainvector
+      # An explicit mode: a runtime that copies the mountpoint's own
+      # permissions would hand the workload a /tmp it cannot write in,
+      # and this process is not that mountpoint's owner. The long form is
+      # where mount options live, for every runtime.
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          mode: "1777"
+    networks: [edge]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+
+  proxy:
+    # Fully qualified and series-pinned: a runtime that refuses short names
+    # pulls the same nginx, and "1" alone would float across a major line
+    # whose changes nobody this host watches chose (DESIGN.md §11).
+    image: ${RAINVECTOR_PROXY_IMAGE:-docker.io/library/nginx:1.29-alpine}
+    # nginx reads its resolver from nowhere else, and the right one is the
+    # nameserver this container itself was given: substitute it, then
+    # start. The wrapper is the whole entrypoint; the flag keeps it in the
+    # foreground for the runtime to supervise.
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        # $$ escapes, here and nowhere else: compose interpolates $VAR in
+        # this file, and this one belongs to the shell.
+        r=$(awk '/^nameserver/{print $$2; exit}' /etc/resolv.conf)
+        sed "s|@RESOLVER@|$$r|" /config/nginx.conf >/tmp/nginx.conf
+        exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+    volumes:
+      - ./nginx/nginx.conf:/config/nginx.conf:ro
+      - ${RAINVECTOR_SECRETS_DIR:-./secrets}/tls-cert.pem:/run/secrets/tls_cert:ro
+      - ${RAINVECTOR_SECRETS_DIR:-./secrets}/tls-key.pem:/run/secrets/tls_key:ro
+      # Optional: delete this mount and the auth_basic lines in nginx.conf
+      # to run the cache open to whoever can route to it.
+      - ${RAINVECTOR_SECRETS_DIR:-./secrets}/htpasswd:/run/secrets/htpasswd:ro
+      # Same reason as the workloads: nginx's workers write here without
+      # owning the mountpoints.
+      - type: tmpfs
+        target: /var/cache/nginx
+        tmpfs:
+          mode: "1777"
+      - type: tmpfs
+        target: /var/run
+        tmpfs:
+          mode: "1777"
+      # nginx opens the error log it was compiled with before it reads any
+      # config; on a read-only root that default cannot be a file in the
+      # image, so it is a mountpoint — an official nginx turns it into a
+      # symlink to stderr, a Nix-built one writes to the tmpfs above.
+      - type: tmpfs
+        target: /var/log/nginx
+        tmpfs:
+          size: 1048576
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          mode: "1777"
+    ports:
+      - "${RAINVECTOR_PUBLIC_PORT:-8443}:8443"
+    networks: [edge]
+    # A start order, not a health gate: requests that arrive while the
+    # cache is still binding get a refused connection, not a wrong one;
+    # the proxy re-asks DNS about the cache from then on (nginx.conf).
+    depends_on: [cache]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE, CHOWN, SETGID, SETUID, DAC_OVERRIDE]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 256
+
+volumes:
+  store:
+
+networks:
+  edge:
+
+secrets:
+  knmi_open_data_api_key:
+    file: ${RAINVECTOR_SECRETS_DIR:-./secrets}/knmi-open-data-api-key

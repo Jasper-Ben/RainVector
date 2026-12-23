@@ -1,0 +1,4 @@
+# The operator's secrets belong to the host, never to the checkout: the
+# compose file mounts them from this directory by path.
+secrets/
+.env

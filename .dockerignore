@@ -1,0 +1,18 @@
+# An allowlist, so nothing enters the build context unless the build asks
+# for it: the daemon receives the Go module and nothing else, which means
+# no secrets directory — under any name, in any directory — can ride along
+# to the daemon by accident.
+*
+!go.mod
+!go.sum
+!cmd
+!cmd/**
+!internal
+!internal/**
+# And even inside what is admitted, these names are off limits again —
+# a secrets directory that wandered into the source tree stays out.
+**/secrets
+**/.env
+**/*.pem
+**/knmi-open-data-api-key
+**/htpasswd

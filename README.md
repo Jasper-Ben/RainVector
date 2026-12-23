@@ -131,7 +131,7 @@ RainVector evaluates existing routes. It does not choose roads, reroute trips, o
 Route import, storage, and evaluation stay on the device. Refreshing weather is a separate, explicit action: clients download a fixed regional forecast, not weather queries based on the route or departure window. Cached forecasts can be evaluated offline. No RainVector account or Google Play Services is required by the design.
 
 - **Hosted cache:** Use RainVector's public forecast distribution endpoint. No such service exists yet; the client half of the protocol is what `--cache` speaks.
-- **Self-hosted cache:** Use your own HTTPS endpoint. `cmd/rainvector-cache publish` and `serve` implement the whole protocol on a filesystem directory; packaged deployments are not in this repository yet. Planned shapes are Docker Compose with persistent local storage or Helm with external S3-compatible storage.
+- **Self-hosted cache:** Use your own HTTPS endpoint. [`deploy/compose/`](deploy/compose/) runs the whole thing — the cache, its ingestion loop and a TLS-terminating proxy with optional Basic Auth — as three containers on one host with persistent local storage; see its README for what to fill in before the first `up`. A Helm shape is planned, not present.
 - **Direct access:** Use a personal KNMI API key without contacting RainVector infrastructure. Public availability depends on KNMI confirming this use and viable on-device decoding. This is the path `refresh` takes when `--cache` is absent, and it is the only one that has run against a live provider.
 
 A refresh failure will not silently switch weather sources.
@@ -152,6 +152,17 @@ pinned nixpkgs input and the dependencies named by `go.sum`; the checks
 themselves run offline. The flake targets Linux on `x86_64` and `aarch64`, and
 `nix flake check` runs its checks for the current system only — on another
 system it reports nothing about this module rather than a failure.
+
+On `x86_64` Linux the flake runs one check that boots a virtual machine: the
+compose deployment of [`deploy/compose/`](deploy/compose/), started for real
+in a NixOS test host and driven end to end by
+[`tools/compose-smoke.sh`](tools/compose-smoke.sh) through its public HTTPS
+listener; the runtime in that VM is podman, the same one the host-side
+smoke drives. The KNMI provider there is a stand-in built from the committed
+fixtures ([`cmd/rvtestprovider`](cmd/rvtestprovider/)), so the check needs no
+credentials, no network and no patience with someone else's rate limits; it
+does need a hypervisor, and takes a few minutes. The same script drives the
+same deployment on a developer's own runtime, described in its header.
 
 The checks themselves live in [`tools/check.sh`](tools/check.sh): build, vet,
 gofmt and `go test` for every package, with the committed fixtures in
