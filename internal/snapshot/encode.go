@@ -92,6 +92,7 @@ func KNMI(product *knmi.File, masked *knmi.MaskedForecast) (*Forecast, error) {
 			},
 			Sources: []Source{
 				{
+					Bracketed:      attested(forecastRevision),
 					Role:           RoleForecast,
 					Dataset:        knmi.RadarForecastDataset,
 					DatasetVersion: knmi.RadarForecastVersion,
@@ -102,6 +103,7 @@ func KNMI(product *knmi.File, masked *knmi.MaskedForecast) (*Forecast, error) {
 					LastModified:   forecastRevision.LastModified,
 				},
 				{
+					Bracketed:      attested(maskRevision),
 					Role:           RoleDomainMask,
 					Dataset:        knmi.DomainMaskDataset,
 					DatasetVersion: knmi.DomainMaskVersion,
@@ -458,6 +460,14 @@ func contains(codes []uint16, code uint16) bool {
 		}
 	}
 	return false
+}
+
+// attested decides which sources earn the payload's bracket statement: one
+// whose record is an ordinary original publication says nothing that needs
+// attesting, and stamping it anyway would teach every reader to ignore the
+// field. Only a record that dates a rewrite leans on the bracket (#11).
+func attested(r knmi.FileRevision) bool {
+	return r.Bracketed && !r.Created.Equal(r.LastModified)
 }
 
 func isHex(text string) bool {

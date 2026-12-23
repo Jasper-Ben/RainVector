@@ -203,9 +203,9 @@ A native projected grid avoids needless resampling and loss of precision. The cl
 | GET | `/api/v1/catalog.json` | Available providers and fixed coverage regions, derived from the store | implemented |
 | GET | `/api/v1/forecasts/{provider}/{region}/latest.json` | Manifest for the newest validated snapshot | implemented |
 | GET | `/api/v1/objects/{sha256}.bin.zz` | Immutable compressed weather object | implemented |
-| GET | `/healthz` | Process liveness | open |
-| GET | `/readyz` | Whether an acceptably fresh snapshot is available | open |
-| GET | `/metrics` | Operator-only Prometheus metrics | open |
+| GET | `/healthz` | Process liveness | implemented |
+| GET | `/readyz` | Whether an acceptably fresh snapshot is available | implemented |
+| GET | `/metrics` | Operator-only Prometheus metrics | implemented |
 | GET | `/source` | Corresponding server source and deployed revision | open |
 
 The schema above this table was illustrative; v1 is specified in
@@ -384,7 +384,7 @@ A native OsmAnd plugin is not the initial architecture: it would require upstrea
 
 The primary supported backend deployment is an OCI container installed through a Helm chart. An externally provisioned S3-compatible bucket is the durable store for normalized forecasts and manifests. The chart does not provision an object storage server or require AWS-specific services. A local development adapter may use the filesystem or an S3-compatible test service, but a production deployment does not require persistent Kubernetes volumes, a database, Redis or a message broker.
 
-- **Ingestion:** start with one active writer, running the KNMI MQTT subscription and reconciliation loop. Prevent overlapping publishers during rollout (initially use a single-replica Deployment with `Recreate`); introduce leader election only if required later.
+- **Ingestion:** one active writer, `rainvector-cache ingest`: the KNMI Notification Service subscription (MQTT over TLS, via Paho) with the Open Data listing as the authority, bounded fallback polling, and a store-level lease so an overlapping rollout refuses rather than double-publishes. Prevent overlapping publishers during rollout (initially use a single-replica Deployment with `Recreate`); introduce leader election only if required later.
 - **Distribution:** the Go HTTP service reads the published objects and exposes the stable public API. It may run independently as a horizontally scalable, read-only workload; a CDN or separate HTTPS origin can serve immutable data when needed. A single combined worker/service is acceptable initially.
 - **Storage:** configure endpoint URL, bucket, region/signing region, key prefix and path-style versus virtual-host addressing. Use a standard S3 client (AWS SDK for Go v2 is a candidate [13]), TLS and a provider-compatible credential mechanism. Keep write credentials with the publisher and grant serving components read-only access. Do not expose credentials or unrestricted bucket listing to clients.
 - **Publication:** write the content-addressed payload first, verify its integrity/availability, and only then replace the small `latest.json` object with a complete PUT. Never depend on filesystem rename semantics. Confirm read-after-write behavior and retry safely on the chosen S3 implementation; retain the previous manifest on failure. Single-writer ordering must prevent an older forecast from superseding a newer one.
@@ -451,7 +451,7 @@ Dependency direction, whatever the tree looks like: the calculation core imports
 | GPX | Standard XML decoder or `gpxgo` after dependency review |
 | MQTT | Eclipse Paho Go client |
 | Compression | Standard interoperable Zstandard implementation, subject to benchmark |
-| Metrics | Prometheus Go client |
+| Metrics | Hand-written Prometheus text exposition in `internal/server/distribution` — the format is a handful of lines, and a registry would count requests the handler already counts, then disagree |
 | Android | Kotlin, Compose, gomobile, Android SDK/NDK |
 | Tooling | Nix flake for pinned development dependencies; pinned Go and Gradle tooling; OCI image |
 

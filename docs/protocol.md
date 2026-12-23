@@ -69,6 +69,11 @@ location /rainvector/ {
   auth_basic_user_file /etc/nginx/rainvector.passwd;
   proxy_set_header Authorization ""; # the cache behind has no accounts of its own
 }
+location = /rainvector/metrics {
+  allow 10.0.0.0/8; # the operator network; DESIGN.md 5.2 keeps metrics from clients
+  deny  all;
+  proxy_pass http://127.0.0.1:8080/metrics;
+}
 ```
 
 The same arrangement as an ingress, where the controller does not strip a prefix
@@ -94,6 +99,12 @@ spec:
                   number: 8080
 ```
 
+Either arrangement catches the whole API with its wildcard, and the cache
+behind answers `/metrics` for anyone who asks. Metrics are for operators
+(DESIGN.md 5.2), so the proxy is where that stays true: keep `/metrics` off
+the public listener, or confine it to the operator network as the nginx
+block above does.
+
 A proxy forwards what it is given, so an ingress has to be told to drop the header the
 way the nginx block above does with `proxy_set_header`. ingress-nginx has no first-class
 annotation for it: the way is
@@ -117,6 +128,13 @@ of exactly this shape, with two mount prefixes, two independent caches and a fro
 door that ends the TLS and answers for the credential itself, is in
 [`cmd/rainvector/proxy_test.go`](../cmd/rainvector/proxy_test.go), and the caches'
 own logs are read both for the prefix and for a credential that must not be in them.
+
+One thing does not travel the client's road: `/healthz`, `/readyz` and `/metrics`
+are what an orchestrator and a Prometheus scraper ask the cache directly, not what
+a weather client asks, and the cache answers them at the origin root — the upstream
+root of the proxy examples above, which is where probes are pointed. A client that
+fetches them fetches something outside this protocol; the protocol's own paths are
+the three under `api/v1/` and nothing else.
 
 ## Catalog
 
@@ -334,6 +352,21 @@ person appears in it, and a client that re-checks one of these digests must
 fetch it from the provider's published location by file name and
 `created`, not from any URL embedded here
 ([fixture provenance](testdata/knmi/PROVENANCE.md)).
+A source may additionally carry `bracketed: true`, the publisher's attestation
+that it fetched those bytes between two agreeing provider listings. It appears
+only beside a record whose `lastModified` is later than its `created` — the
+statement that a file KNMI corrected after publication was verified by
+retrieval rather than by timestamp — and never on an original publication,
+which needs no attestation. A corrected accumulation is listed bracketed only
+when the forecast was re-issued strictly after the correction — a mask
+that moved after the forecast's last word is the one pairing the bracket
+cannot resolve, and it stays refused
+([ADR 0009](adr/0009-trigger-ingestion-from-notifications-with-the-listing-as-authority.md)).
+Readers that predate corrections refuse payloads carrying the field and keep
+their last good snapshot; how long such a reader stays shut out depends on the
+cache's next compatible publication rather than on KNMI's next file, and
+publishing corrections at all was accepted as that reader's bounded break
+([ADR 0010](adr/0010-publish-corrected-snapshots-as-a-bounded-v1-addition.md)).
 
 A reader enforces five things about those records, on reading rather than only on
 writing, because a cache can be handed a payload nobody in this repository encoded:
@@ -346,10 +379,11 @@ record that identifies a file by name alone can never be checked afterwards; a r
 label somebody typed and the pair is the address of the thing, and a record under a
 `knmi/nl` snapshot whose forecast dataset is blank or belongs to another revision credits
 these samples to a source nobody can go and look at; the two timestamps of a record have
-to be the same instant, since they are copied from one listing entry and an entry that
-says a file was modified after it appeared is reporting an overwriting — which is the
-event the digests beside them exist to notice, not something a payload can ask to be
-taken on trust; and a `knmi/nl` snapshot names the accumulation its domain mask came
+to be the same instant, or the payload attests the bracketed retrieval of that file,
+since they are copied from one listing entry and an entry that says a file was modified
+after it appeared is reporting an overwriting — which the digests beside them exist to
+notice, and which only a retrieval that agreed with the listing on both sides of the
+download can honestly state (above); and a `knmi/nl` snapshot names the accumulation its domain mask came
 from as well, published no earlier than the minutes it measured ended and before the
 forecast that was compared to it, because a mask that cannot be traced to five minutes of
 measurements cannot be audited

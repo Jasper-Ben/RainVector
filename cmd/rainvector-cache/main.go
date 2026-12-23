@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -30,7 +31,10 @@ import (
 
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
+	"github.com/Jasper-Ben/RainVector/internal/provider/knmi/notify"
+	"github.com/Jasper-Ben/RainVector/internal/provider/knmi/opendata"
 	"github.com/Jasper-Ben/RainVector/internal/server/distribution"
+	"github.com/Jasper-Ben/RainVector/internal/server/ingest"
 	"github.com/Jasper-Ben/RainVector/internal/server/storage"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
@@ -298,6 +302,36 @@ func readLimited(path string, limit int64) ([]byte, error) {
 	return io.ReadAll(file)
 }
 
+// readSecretFile reads a credentials file under the same rules the client
+// binary enforces (cmd/rainvector's connection command): a regular file,
+// readable by nobody but its owner, of bounded size. O_NONBLOCK matters:
+// opening a FIFO blocking would hang the daemon before the refusal.
+func readSecretFile(path string) (string, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("%s is readable by group or others; make it readable only by you (chmod go-rwx) before using it as a secret file", path)
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, 1<<16+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > 1<<16 {
+		return "", fmt.Errorf("%s is past what any key can be", path)
+	}
+	return string(raw), nil
+}
+
 func parseTime(value, flag string) (time.Time, error) {
 	if value == "" || value == "now" {
 		return time.Time{}, nil
@@ -335,13 +369,25 @@ func (cmd *pruneCmd) Run(host runContext) error {
 }
 
 // runContext carries the host's stdout to commands: Kong binds it by its
-// concrete type, keeping main() honest about where output goes.
-type runContext struct{ stdout io.Writer }
+// concrete type, keeping main() honest about where output goes. The context
+// is the host's lifetime — nil for the ordinary program, whose long-running
+// commands stop at the terminal's signals themselves, and a test's own
+// context where a test needs to say "stop" without killing the process that
+// runs it.
+type runContext struct {
+	stdout io.Writer
+	ctx    context.Context
+}
 
 func run(args []string, stdout io.Writer) error {
+	return runWithContext(nil, args, stdout)
+}
+
+func runWithContext(ctx context.Context, args []string, stdout io.Writer) error {
 	var cli struct {
 		Publish publishCmd `cmd:"" help:"Publish one forecast snapshot into a cache store."`
 		Serve   serveCmd   `cmd:"" help:"Serve a cache store's catalog, manifests and payloads."`
+		Ingest  ingestCmd  `cmd:"" help:"Keep a cache store current from KNMI's files, forever."`
 		Prune   pruneCmd   `cmd:"" help:"Reclaim stored objects no manifest names any more."`
 	}
 	parser, err := kong.New(&cli,
@@ -356,7 +402,160 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return parsed.Run(runContext{stdout: stdout})
+	return parsed.Run(runContext{stdout: stdout, ctx: ctx})
+}
+
+// ingestCmd is the cache's long-lived provider half: it holds the key, talks
+// to KNMI, and writes the store that serve answers from — and it answers no
+// stranger. It is the scheduled publish of the publish command grown into a
+// loop, for a deployment that wants the cache current without a cron
+// (DESIGN.md 4.2). ADR 0003 still splits the processes: this one never
+// listens on a socket, and the serving process needs neither key nor route.
+type ingestCmd struct {
+	Root    string `required:"" type:"path" help:"Store directory to keep current."`
+	APIURL  string `name:"api-url" default:"https://api.dataplatform.knmi.nl" help:"KNMI Open Data endpoint to read listings and bytes from."`
+	KeyFile string `type:"path" help:"File holding the personal KNMI Open Data API key, readable by nobody but its owner. Defaults to rainvector/knmi-open-data-api-key inside the OS configuration directory; KNMI_OPEN_DATA_API_KEY is honoured when no file is configured. The same key authenticates the Notification Service."`
+
+	// Notifications is the loop's ears, not its authority: knmi subscribes
+	// to KNMI's file events, off polls the listing alone. Both modes act
+	// only on what the listing confirms, so "off" costs reaction speed and
+	// nothing at all in correctness.
+	Notifications string `default:"knmi" enum:"knmi,off" help:"knmi watches the KNMI Notification Service and polls as fallback; off polls only."`
+	ClientID      string `default:"" help:"Notification Service client id. The broker replays missed events to a named session, so a deployment that wants reconnects cheap should give a stable one. Empty means the host name, and otherwise a fresh random session."`
+
+	// NotificationKeyFile names the Notification Service token when it is
+	// not the Open Data key. KNMI's portal issues keys per product, and
+	// many products share one consumer key, so the Open Data key is the
+	// default and a separate token is one flag away rather than a
+	// surprise failure at the broker.
+	NotificationKeyFile string        `name:"notification-key-file" type:"path" help:"File holding the Notification Service token, for the deployment whose notification token is not its Open Data key. KNMI_NOTIFICATION_SERVICE_KEY is honoured when no file is configured; without either, the Open Data key is offered."`
+	PollInterval        time.Duration `type:"duration" default:"5m" help:"First fallback poll spacing; quiet rounds back off from it."`
+
+	// logf receives the loop's lines; the test puts its own here rather
+	// than fighting the process-global stderr for them.
+	logf func(format string, args ...any)
+}
+
+// Run keeps the store current until the host's lifetime ends: signals stop
+// it the way they stop serve, and a test's cancelled context stops it the
+// way a test needs. The lease is the whole safety story against double
+// publication — two loops over one store would fetch twice the quota to
+// publish the same bytes, and their bookkeeping, not least the status page
+// /metrics reads, would race.
+func (cmd *ingestCmd) Run(host runContext) error {
+	key, err := providerKey(cmd.KeyFile)
+	if err != nil {
+		return err
+	}
+	// The key travels to KNMI and only to KNMI: the same rule refresh
+	// enforces for --api-url, because a key that will be offered to
+	// whatever --api-url says is a key an operator has already sent.
+	if err := opendata.EndpointAllowed(cmd.APIURL); err != nil {
+		return err
+	}
+	store, err := storage.Open(cmd.Root, nil)
+	if err != nil {
+		return err
+	}
+	release, err := store.Lease("ingest")
+	if err != nil {
+		if errors.Is(err, storage.ErrLeaseHeld) {
+			return fmt.Errorf("%w — this store is already being kept current by another ingest process", err)
+		}
+		return err
+	}
+	defer release()
+
+	// The notification key is resolved only when notifications are on: a
+	// deployment that polls must not be grounded by a stale key file for a
+	// service it chose not to call.
+	var subscriber ingest.Subscriber
+	if cmd.Notifications == "knmi" {
+		notificationKey, err := notificationKey(cmd.NotificationKeyFile, key)
+		if err != nil {
+			return err
+		}
+		clientID := cmd.ClientID
+		if clientID == "" {
+			if hostname, err := os.Hostname(); err == nil {
+				clientID = "rainvector-cache-" + hostname
+			}
+		}
+		subscriber = &notify.Subscriber{Password: notificationKey, ClientID: clientID}
+	}
+
+	logf := cmd.logf
+	if logf == nil {
+		logf = func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "rainvector-cache: "+format+"\n", args...)
+		}
+	}
+	ctx := host.ctx
+	if ctx == nil {
+		notified, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		ctx = notified
+	}
+	fmt.Fprintf(host.stdout, "ingesting into %s\n", cmd.Root)
+	return ingest.Run(ctx, &ingest.Options{
+		Store:        store,
+		Provider:     &opendata.Client{BaseURL: cmd.APIURL, APIKey: key},
+		Subscriber:   subscriber,
+		PollInterval: cmd.PollInterval,
+		Logf:         logf,
+		// An endpoint that is not KNMI's own is the provider somebody
+		// invented for a test: only such a loop may poll below the
+		// minute, because the minute is a promise made to KNMI.
+		TestPace: opendata.IsLoopback(cmd.APIURL),
+	})
+}
+
+// providerKey reads the Open Data key the way rainvector refresh reads it —
+// the file's whitespace is the file's problem, the environment is the
+// fallback — because an operator who configured one machine should find the
+// cache configured by the same act.
+func providerKey(keyFile string) (string, error) {
+	if keyFile == "" {
+		if config, err := os.UserConfigDir(); err == nil {
+			candidate := filepath.Join(config, "rainvector", "knmi-open-data-api-key")
+			if _, err := os.Stat(candidate); err == nil {
+				keyFile = candidate
+			}
+		}
+	}
+	if keyFile != "" {
+		raw, err := readSecretFile(keyFile)
+		if err != nil {
+			return "", err
+		}
+		if key := strings.TrimSpace(raw); key != "" {
+			return key, nil
+		}
+		return "", fmt.Errorf("%s holds no key", keyFile)
+	}
+	if key := strings.TrimSpace(os.Getenv("KNMI_OPEN_DATA_API_KEY")); key != "" {
+		return key, nil
+	}
+	return "", errors.New("no KNMI Open Data API key: set KNMI_OPEN_DATA_API_KEY, write the key to $XDG_CONFIG_HOME/rainvector/knmi-open-data-api-key readable only by you, or pass --key-file")
+}
+
+// notificationKey resolves the broker password: the named file, the
+// environment, or the Open Data key this process already holds.
+func notificationKey(keyFile, fallback string) (string, error) {
+	if keyFile != "" {
+		raw, err := readSecretFile(keyFile)
+		if err != nil {
+			return "", err
+		}
+		if key := strings.TrimSpace(raw); key != "" {
+			return key, nil
+		}
+		return "", fmt.Errorf("%s holds no key", keyFile)
+	}
+	if key := strings.TrimSpace(os.Getenv("KNMI_NOTIFICATION_SERVICE_KEY")); key != "" {
+		return key, nil
+	}
+	return fallback, nil
 }
 
 func main() {

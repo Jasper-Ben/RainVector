@@ -46,7 +46,7 @@
           # Module dependencies fetched from the public Go module proxy, named
           # by go.mod and go.sum. Replace with the hash nix reports after a
           # dependency change.
-          vendorHash = "sha256-Yp4W9pw0D8Ri5tmajbn9j1/GVQURCqcKDg5X8sjoREs=";
+          vendorHash = "sha256-SI6dmlNq0jjIYS0x9orYDgLnz9boSckUsMevfe2BlHE=";
           # The calculation core and the HDF5 reader are pure Go, so no C
           # toolchain takes part in the result.
           env.CGO_ENABLED = 0;

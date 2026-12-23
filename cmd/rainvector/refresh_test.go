@@ -270,57 +270,108 @@ func TestRefreshDeduplicatesUnchangedFiles(t *testing.T) {
 	}
 }
 
-// TestRefreshSkipsCorrectedFiles: KNMI can overwrite a published file, and a
-// corrected record can no longer prove which bytes backed a pairing, so a
-// corrected file is never installed and never re-fetched. The newest sound
-// pair is installed instead; when the installed pair is the one that got
-// corrected afterwards, it is kept — with the reason said out loud.
-func TestRefreshSkipsCorrectedFiles(t *testing.T) {
+// TestRefreshInstallsVerifiedCorrections answers #11's fog item: KNMI can
+// overwrite a published file, and a corrected record can no longer prove a
+// pairing from its history alone — but a retrieval that bracketed the
+// download with unchanged records, against bytes that still pair by content,
+// is independent evidence. A verified correction is therefore installed, the
+// installation records the attestation, and the offline evaluation accepts it.
+// A file whose bytes contradict its name is refused on that evidence,
+// downloaded or not.
+func TestRefreshInstallsVerifiedCorrections(t *testing.T) {
 	const key = "knmi-corrected-key"
 	fmName, rtName, fmBytes, rtBytes, fmCreated, fmModified, rtCreated, rtModified, _, _ := knmiFixturePair(t)
 	fake := newKNMIFake(t, key)
-	fake.set("radar_forecast", "2.0", fmName, &fakeFile{body: fmBytes, created: fmCreated, lastModified: fmModified})
-	fake.set("nl_rdr_data_rtcor_5m", "1.0", rtName, &fakeFile{body: rtBytes, created: rtCreated, lastModified: rtModified})
-	// A newer forecast whose companion was corrected after publication.
-	correctedFM := "RAD_NL25_RAC_FM_202612130605.h5"
-	correctedRT := "RAD_NL25_RAC_RT_202612130605.h5"
-	fake.set("radar_forecast", "2.0", correctedFM, &fakeFile{body: fmBytes, created: fmCreated.Add(5 * time.Minute), lastModified: fmCreated.Add(5 * time.Minute)})
-	fake.set("nl_rdr_data_rtcor_5m", "1.0", correctedRT, &fakeFile{body: rtBytes, created: rtCreated.Add(5 * time.Minute), lastModified: rtModified.Add(10 * time.Minute)})
+	// The product was corrected after publication: forecast and accumulation
+	// re-issued, their bytes KNMI's current answer under those names. (The
+	// accumulation moving alone would be a one-sided mask correction over a
+	// forecast that never saw it — refused by the provider, not installed;
+	// the provider package pins that case.)
+	corrected := rtModified.Add(time.Hour)
+	fake.set("radar_forecast", "2.0", fmName, &fakeFile{body: fmBytes, created: fmCreated, lastModified: fmModified.Add(time.Hour)})
+	fake.set("nl_rdr_data_rtcor_5m", "1.0", rtName, &fakeFile{body: rtBytes, created: rtCreated, lastModified: corrected})
 	t.Setenv("KNMI_OPEN_DATA_API_KEY", key)
 	dir := t.TempDir()
 
 	var stdout strings.Builder
 	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &stdout); err != nil {
-		t.Fatalf("refresh with a corrected newest pair: %v\n%s", err, stdout.String())
+		t.Fatalf("refresh with a corrected companion: %v\n%s", err, stdout.String())
 	}
 	out := stdout.String()
 	if !strings.Contains(out, "refreshed "+fmName) {
-		t.Errorf("the corrected newest file was not stepped past:\n%s", out)
+		t.Errorf("a verified corrected pair was not installed:\n%s", out)
 	}
-	if !strings.Contains(out, correctedRT) || !strings.Contains(out, "corrected") {
-		t.Errorf("the skip of the corrected companion went unmentioned:\n%s", out)
+	if !strings.Contains(out, rtName) || !strings.Contains(out, "corrected") {
+		t.Errorf("the corrected companion went unmentioned:\n%s", out)
 	}
-	if _, err := os.Stat(filepath.Join(dir, correctedFM)); !os.IsNotExist(err) {
-		t.Errorf("the corrected forecast was installed: %v", err)
+	state := readStateFile(t, filepath.Join(dir, "revisions.json"))
+	if !state[rtName].LastModified.Equal(corrected) || !state[rtName].Bracketed {
+		t.Errorf("the corrected file's installation record %+v does not attest the bracketed retrieval", state[rtName])
+	}
+	if !state[fmName].Bracketed {
+		t.Errorf("the corrected forecast's installation record %+v does not attest the bracketed retrieval either", state[fmName])
+	}
+	if digest := sha256File(t, filepath.Join(dir, rtName)); digest != hashOf(rtBytes) {
+		t.Errorf("the corrected companion on disk is not the provider's current bytes")
 	}
 
-	// KNMI now corrects the pair that is installed. There is no sound newer
-	// pair: the installed one is the last usable forecast and stays.
+	// The attestation the installation recorded is what the offline
+	// evaluation runs on: a corrected pair that verified once must evaluate
+	// offline, or installing it would have bought nothing.
+	var tripOut strings.Builder
+	if err := run([]string{
+		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
+		"--depart", "2026-12-13T06:00:00Z", "--now", "2026-12-13T06:00:00Z",
+		filepath.Join(dir, fmName),
+		"--accumulation", filepath.Join(dir, rtName),
+		"--revisions", filepath.Join(dir, "revisions.json"),
+	}, &tripOut); err != nil {
+		t.Fatalf("trip on a verified corrected pair: %v\n%s", err, tripOut.String())
+	}
+	if !strings.Contains(tripOut.String(), "coverage=100.0%") {
+		t.Errorf("the verified corrected snapshot does not evaluate as complete:\n%s", tripOut.String())
+	}
+
+	// KNMI now corrects the forecast file of the installed pair too. The
+	// bytes on disk cannot answer whether they are still current once the
+	// record moved, so the corrected file is fetched, re-verified, and
+	// reinstalled; the snapshot's minutes do not change.
 	fake.datasets["radar_forecast@2.0"][fmName].lastModified = fmModified.Add(2 * time.Hour)
 	downloadsBefore := fake.downloadHits()
-	var kept strings.Builder
-	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &kept); err != nil {
-		t.Fatalf("refresh after the installed pair was corrected: %v\n%s", err, kept.String())
+	var again strings.Builder
+	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &again); err != nil {
+		t.Fatalf("refresh after the installed pair was corrected: %v\n%s", err, again.String())
 	}
-	out = kept.String()
-	if !strings.Contains(out, "keeping") || !strings.Contains(out, fmName) {
-		t.Errorf("the kept snapshot went unmentioned:\n%s", out)
+	if fake.downloadHits() == downloadsBefore {
+		t.Errorf("a corrected installed file was not re-fetched:\n%s", again.String())
 	}
-	if fake.downloadHits() != downloadsBefore {
-		t.Errorf("a corrected file was re-downloaded")
+	if !strings.Contains(again.String(), "refreshed "+fmName) {
+		t.Errorf("the reinstalled correction went unmentioned:\n%s", again.String())
 	}
 	if digest := sha256File(t, filepath.Join(dir, fmName)); digest != hashOf(fmBytes) {
 		t.Errorf("the installed forecast bytes changed")
+	}
+	if state := readStateFile(t, filepath.Join(dir, "revisions.json")); !state[fmName].Bracketed {
+		t.Errorf("the reinstalled forecast's record does not attest the bracketed retrieval")
+	}
+
+	// A newer pair whose bytes contradict its name — the contents of one
+	// five minutes shipped under another's filename — is refused on the
+	// content evidence even though it downloads cleanly. The sound pair
+	// stands; the refusal names both minutes.
+	aliasFM, aliasRT := "RAD_NL25_RAC_FM_202612130605.h5", "RAD_NL25_RAC_RT_202612130605.h5"
+	fake.set("radar_forecast", "2.0", aliasFM, &fakeFile{body: fmBytes, created: fmCreated.Add(5 * time.Minute), lastModified: fmCreated.Add(5 * time.Minute)})
+	fake.set("nl_rdr_data_rtcor_5m", "1.0", aliasRT, &fakeFile{body: rtBytes, created: rtCreated.Add(5 * time.Minute), lastModified: rtModified.Add(10 * time.Minute)})
+	var stepped strings.Builder
+	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &stepped); err != nil {
+		t.Fatalf("refresh with a misnamed pair: %v\n%s", err, stepped.String())
+	}
+	out = stepped.String()
+	if !strings.Contains(out, fmName) {
+		t.Errorf("the sound pair was not kept:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, aliasFM)); !os.IsNotExist(err) {
+		t.Errorf("the misnamed forecast was installed: %v", err)
 	}
 }
 
@@ -427,14 +478,20 @@ func TestRefreshFailuresKeepTheInstalledFiles(t *testing.T) {
 	})
 
 	t.Run("keeping demands the installed files", func(t *testing.T) {
+		// The installed file is gone from disk and the provider no longer
+		// lists the pair, so this run can neither reinstall nor honestly say
+		// it is keeping anything. (A corrected installed file that is merely
+		// missing gets re-fetched instead — see
+		// TestRefreshInstallsVerifiedCorrections.)
 		os.Remove(filepath.Join(dir, fmName))
-		restored := fmModified
-		fake.datasets["radar_forecast@2.0"][fmName].lastModified = fmModified.Add(time.Hour)
+		delete(fake.datasets["radar_forecast@2.0"], fmName)
+		delete(fake.datasets["nl_rdr_data_rtcor_5m@1.0"], rtName)
 		defer func() {
 			if err := os.WriteFile(filepath.Join(dir, fmName), fmBytes, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			fake.datasets["radar_forecast@2.0"][fmName].lastModified = restored
+			fake.set("radar_forecast", "2.0", fmName, &fakeFile{body: fmBytes, created: fmCreated, lastModified: fmModified})
+			fake.set("nl_rdr_data_rtcor_5m", "1.0", rtName, &fakeFile{body: rtBytes, created: rtCreated, lastModified: rtModified})
 		}()
 		err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &strings.Builder{})
 		if err == nil || !strings.Contains(err.Error(), fmName) {
@@ -453,20 +510,24 @@ func TestRefreshFailuresKeepTheInstalledFiles(t *testing.T) {
 			delete(fake.datasets["radar_forecast@2.0"], "RAD_NL25_RAC_FM_202612130555.h5")
 			delete(fake.datasets["nl_rdr_data_rtcor_5m@1.0"], "RAD_NL25_RAC_RT_202612130555.h5")
 		}()
-		downloadsBefore := fake.downloadHits()
 		var stdout strings.Builder
 		if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &stdout); err != nil {
 			t.Fatalf("a corrected installed file with an older sound file listed: %v\n%s", err, stdout.String())
 		}
 		out := stdout.String()
-		if !strings.Contains(out, "keeping "+fmName) {
+		// The correction of the installed file is reinstalled; the older file
+		// never is. The guard is that the snapshot's minutes do not move.
+		if !strings.Contains(out, fmName) || !strings.Contains(out, "reference=2026-12-13T06:00:00Z") {
 			t.Errorf("the snapshot moved despite the guard:\n%s", out)
 		}
-		if fake.downloadHits() != downloadsBefore {
-			t.Errorf("an older candidate was downloaded to move the snapshot back in time")
+		if strings.Contains(out, "202612130555") {
+			t.Errorf("the older candidate entered the answer:\n%s", out)
+		}
+		if digest := sha256File(t, filepath.Join(dir, fmName)); digest != fmDigest {
+			t.Errorf("the installed bytes changed while the correction ran")
 		}
 		if _, err := os.Stat(filepath.Join(dir, "RAD_NL25_RAC_FM_202612130555.h5")); !os.IsNotExist(err) {
-			t.Error("an older forecast was installed over a newer snapshot")
+			t.Errorf("the older candidate was installed over a newer snapshot: %v", err)
 		}
 	})
 
@@ -566,6 +627,7 @@ func readStateFile(t *testing.T, path string) map[string]struct {
 	Created      time.Time `json:"created"`
 	LastModified time.Time `json:"lastModified"`
 	SHA256       string    `json:"sha256"`
+	Bracketed    bool      `json:"bracketed"`
 } {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -577,6 +639,7 @@ func readStateFile(t *testing.T, path string) map[string]struct {
 		Created      time.Time `json:"created"`
 		LastModified time.Time `json:"lastModified"`
 		SHA256       string    `json:"sha256"`
+		Bracketed    bool      `json:"bracketed"`
 	}
 	if err := json.Unmarshal(raw, &state); err != nil {
 		t.Fatalf("revisions.json: %v\n%s", err, raw)
@@ -596,4 +659,187 @@ func sha256File(t *testing.T, path string) string {
 func hashOf(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// TestAFileChangedInPlaceCannotHideBehindItsRecord closes the one thing a
+// size-and-timestamp check cannot see: bytes replaced after installation,
+// byte for byte, under a record whose timestamps still seem to fit them.
+// The installation's own digest is what refuses it (#11).
+func TestAFileChangedInPlaceCannotHideBehindItsRecord(t *testing.T) {
+	const key = "knmi-tampered-key"
+	fmName, rtName, fmBytes, rtBytes, fmCreated, fmModified, rtCreated, rtModified, _, _ := knmiFixturePair(t)
+	fake := newKNMIFake(t, key)
+	fake.set("radar_forecast", "2.0", fmName, &fakeFile{body: fmBytes, created: fmCreated, lastModified: fmModified})
+	fake.set("nl_rdr_data_rtcor_5m", "1.0", rtName, &fakeFile{body: rtBytes, created: rtCreated, lastModified: rtModified})
+	t.Setenv("KNMI_OPEN_DATA_API_KEY", key)
+	dir := t.TempDir()
+	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &strings.Builder{}); err != nil {
+		t.Fatalf("baseline refresh: %v", err)
+	}
+
+	// The accumulation is swapped in place: same name, same size, other
+	// bytes. Nothing the listing says about it has changed.
+	tampered := append([]byte(nil), rtBytes...)
+	tampered[len(tampered)/2] ^= 0x01
+	if err := os.WriteFile(filepath.Join(dir, rtName), tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	err := run([]string{
+		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
+		"--depart", "2026-12-13T06:00:00Z", "--now", "2026-12-13T06:00:00Z",
+		filepath.Join(dir, fmName),
+		"--accumulation", filepath.Join(dir, rtName),
+		"--revisions", filepath.Join(dir, "revisions.json"),
+	}, &out)
+	if err == nil {
+		t.Fatal("bytes replaced in place passed the record they were installed under")
+	} else if !strings.Contains(err.Error(), "replaced after installation") {
+		t.Errorf("the refusal says %q, want it to name the replacement", err)
+	}
+}
+
+// TestACrashedCommitIsSweptBeforeTheNextRefreshLooks: an interrupt between
+// replacing the pair's files and writing their records leaves the live
+// files of one generation and their records of another, with the previous
+// bytes only in staging copies. The next refresh must heal that from the
+// disk alone — a provider call is something an outage can deny, and the
+// last good pair must not depend on winning one.
+func TestACrashedCommitIsSweptBeforeTheNextRefreshLooks(t *testing.T) {
+	const key = "knmi-crash-key"
+	fmName, rtName, fmBytes, rtBytes, fmCreated, fmModified, rtCreated, rtModified, _, _ := knmiFixturePair(t)
+	fake := newKNMIFake(t, key)
+	fake.set("radar_forecast", "2.0", fmName, &fakeFile{body: fmBytes, created: fmCreated, lastModified: fmModified})
+	fake.set("nl_rdr_data_rtcor_5m", "1.0", rtName, &fakeFile{body: rtBytes, created: rtCreated, lastModified: rtModified})
+	t.Setenv("KNMI_OPEN_DATA_API_KEY", key)
+	dir := t.TempDir()
+	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &strings.Builder{}); err != nil {
+		t.Fatalf("baseline refresh: %v", err)
+	}
+
+	// Stage the wreckage: the commit's copies of the previous bytes under
+	// their staging names, and live files rewritten to something else.
+	for _, f := range []struct {
+		name string
+		body []byte
+	}{{fmName, fmBytes}, {rtName, rtBytes}} {
+		copy := filepath.Join(dir, fmt.Sprintf(".%s.previous.%d-1.part", f.name, os.Getpid()))
+		if err := os.WriteFile(copy, f.body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		corrupted := append([]byte(nil), f.body...)
+		corrupted[len(corrupted)/3] ^= 0x01
+		if err := os.WriteFile(filepath.Join(dir, f.name), corrupted, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The provider is now unreachable: if the sweep heals anything, it
+	// heals it from the disk, because nothing else is available.
+	fake.server.Close()
+	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &strings.Builder{}); err == nil {
+		t.Fatal("refresh claimed success with the provider unreachable")
+	}
+	var out strings.Builder
+	if err := run([]string{
+		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
+		"--depart", "2026-12-13T06:00:00Z", "--now", "2026-12-13T06:00:00Z",
+		filepath.Join(dir, fmName),
+		"--accumulation", filepath.Join(dir, rtName),
+		"--revisions", filepath.Join(dir, "revisions.json"),
+	}, &out); err != nil {
+		t.Fatalf("the swept pair does not evaluate: %v", err)
+	}
+}
+
+// TestACommitBackupOutlivedItsCommitIsRemovedNotRestored covers the two
+// shapes of a copy that survives a commit which completed — killed during
+// the backup copy itself, or after the records were written but before
+// cleanup. In both the live pair answers the records and the copy must be
+// removed, never renamed over good bytes: restoring it would turn a
+// working install into a refused one.
+func TestACommitBackupOutlivedItsCommitIsRemovedNotRestored(t *testing.T) {
+	const key = "knmi-stalecopy-key"
+	fmName, rtName, fmBytes, rtBytes, fmCreated, fmModified, rtCreated, rtModified, _, _ := knmiFixturePair(t)
+	fake := newKNMIFake(t, key)
+	fake.set("radar_forecast", "2.0", fmName, &fakeFile{body: fmBytes, created: fmCreated, lastModified: fmModified})
+	fake.set("nl_rdr_data_rtcor_5m", "1.0", rtName, &fakeFile{body: rtBytes, created: rtCreated, lastModified: rtModified})
+	t.Setenv("KNMI_OPEN_DATA_API_KEY", key)
+	dir := t.TempDir()
+	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &strings.Builder{}); err != nil {
+		t.Fatalf("baseline refresh: %v", err)
+	}
+	downloads := fake.downloadHits()
+
+	for _, f := range []struct {
+		name string
+		body []byte
+	}{{fmName, fmBytes}, {rtName, rtBytes}} {
+		stale := append([]byte(nil), f.body...)
+		stale[len(stale)/7] ^= 0x01 // whole-length, wrong bytes: a torn copy looks no different to the sweep
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf(".%s.previous.%d-1.part", f.name, os.Getpid())), stale, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &strings.Builder{}); err != nil {
+		t.Fatalf("refresh beside stale copies: %v", err)
+	}
+	for _, f := range []struct{ name string }{{fmName}, {rtName}} {
+		if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf(".%s.previous.%d-1.part", f.name, os.Getpid()))); !os.IsNotExist(err) {
+			t.Errorf("%s: the stale copy survived the sweep to something else", f.name)
+		}
+	}
+	if got := fake.downloadHits(); got != downloads {
+		t.Errorf("the committed pair was intact, yet the refresh downloaded it again (%d, was %d)", got, downloads)
+	}
+	var out strings.Builder
+	if err := run([]string{
+		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
+		"--depart", "2026-12-13T06:00:00Z", "--now", "2026-12-13T06:00:00Z",
+		filepath.Join(dir, fmName),
+		"--accumulation", filepath.Join(dir, rtName),
+		"--revisions", filepath.Join(dir, "revisions.json"),
+	}, &out); err != nil {
+		t.Fatalf("the committed pair no longer evaluates: %v", err)
+	}
+}
+
+// TestBackupsWithoutRecordsLeftAlone: with no committed digest to decide
+// by — the revisions file gone — a torn copy and a whole one are
+// indistinguishable, and the sweep must resist guessing with them.
+func TestBackupsWithoutRecordsLeftAlone(t *testing.T) {
+	const key = "knmi-estate-key"
+	fmName, rtName, fmBytes, rtBytes, fmCreated, fmModified, rtCreated, rtModified, _, _ := knmiFixturePair(t)
+	fake := newKNMIFake(t, key)
+	fake.set("radar_forecast", "2.0", fmName, &fakeFile{body: fmBytes, created: fmCreated, lastModified: fmModified})
+	fake.set("nl_rdr_data_rtcor_5m", "1.0", rtName, &fakeFile{body: rtBytes, created: rtCreated, lastModified: rtModified})
+	t.Setenv("KNMI_OPEN_DATA_API_KEY", key)
+	dir := t.TempDir()
+	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &strings.Builder{}); err != nil {
+		t.Fatalf("baseline refresh: %v", err)
+	}
+	torn := fmBytes[:len(fmBytes)/8]
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf(".%s.previous.%d-1.part", fmName, os.Getpid())), torn, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "revisions.json")); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := run([]string{"refresh", "--dir", dir, "--api-url", fake.server.URL}, &out); err != nil {
+		t.Fatalf("refresh without records: %v", err)
+	}
+	if !strings.Contains(out.String(), "neither file was touched") {
+		t.Errorf("the sweep passed in silence; it says %q", out.String())
+	}
+	var tripOut strings.Builder
+	if err := run([]string{
+		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
+		"--depart", "2026-12-13T06:00:00Z", "--now", "2026-12-13T06:00:00Z",
+		filepath.Join(dir, fmName),
+		"--accumulation", filepath.Join(dir, rtName),
+		"--revisions", filepath.Join(dir, "revisions.json"),
+	}, &tripOut); err != nil {
+		t.Fatalf("the reinstalled pair does not evaluate: %v", err)
+	}
 }

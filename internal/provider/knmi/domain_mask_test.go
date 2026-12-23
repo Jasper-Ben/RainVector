@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -179,4 +180,95 @@ func openDomainFixture(t testing.TB, filename string) *File {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// TestAPairCorrectedAfterPublicationPairsWhenTheRetrievalWasVerified answers
+// the fog #9 left for this issue: a file KNMI overwrote can no longer prove a
+// pairing from its listing record alone, but a retrieval that read the record
+// both before and after the bytes proves those bytes are the provider's
+// current answer under that name, and the pairing checks then bind the pair to
+// the five minutes both files declare inside themselves. What remains refused
+// is the unverified case the existing tests pin.
+func TestAPairCorrectedAfterPublicationPairsWhenTheRetrievalWasVerified(t *testing.T) {
+	forecast := openDomainFixture(t, outageForecast)
+	observation := openDomainFixture(t, outageObservation)
+	revisions := domainRevisions(t)
+	forecastRevision, observationRevision := revisions[outageForecast], revisions[outageObservation]
+
+	// KNMI corrected the product after publication: both files were
+	// re-issued, and the records now say so. Bracketed around the
+	// downloads, the records are the provider's current word on these
+	// exact bytes.
+	observationRevision.LastModified = observationRevision.Created.Add(time.Hour)
+	forecastRevision.LastModified = forecastRevision.Created.Add(time.Hour)
+	observationRevision.Bracketed = true
+	forecastRevision.Bracketed = true
+	masked, err := forecast.WithDomainMask(observation, forecastRevision, observationRevision)
+	if err != nil {
+		t.Fatalf("a verified retrieval of a corrected pair was refused: %v", err)
+	}
+	// The mask is the accumulation's own verdict, not the record's: the corner
+	// stays unknown, the outage cell stays unknown, and genuinely dry ground
+	// stays covered, exactly as with original records.
+	if masked.Covers(0, 0) || masked.Covers(150, 100) || !masked.Covers(382, 350) {
+		t.Error("the corrected pair's mask disagrees with the original pair's")
+	}
+}
+
+// TestAMaskCorrectedBesideAnUnchangedForecastIsRefused pins the direction of
+// the fog's residue: it is the accumulation's coverage that can move under a
+// forecast, and a rewritten mask record with a still-standing forecast record
+// beside it is the one arrangement no retrieval bracket can fix — the
+// agreement the pairing would check is exactly the agreement the trap fakes
+// at the newly covered cells (#11; docs/feasibility/knmi-domain-mask.md).
+func TestAMaskCorrectedBesideAnUnchangedForecastIsRefused(t *testing.T) {
+	forecast := openDomainFixture(t, outageForecast)
+	observation := openDomainFixture(t, outageObservation)
+	revisions := domainRevisions(t)
+	forecastRevision, observationRevision := revisions[outageForecast], revisions[outageObservation]
+	observationRevision.LastModified = observationRevision.Created.Add(time.Hour)
+	observationRevision.Bracketed = true
+	forecastRevision.Bracketed = true
+	if _, err := forecast.WithDomainMask(observation, forecastRevision, observationRevision); err == nil {
+		t.Fatal("a corrected accumulation paired an untouched forecast")
+	} else if !strings.Contains(err.Error(), "one-sided") {
+		t.Errorf("the refusal says %q, want it to name the one-sidedness", err)
+	}
+
+	// The other asymmetry is the harmless one: a re-issued forecast over a
+	// mask nobody touched is still bound by the content check to the
+	// minutes that mask measured.
+	forecastRevision, observationRevision = revisions[outageForecast], revisions[outageObservation]
+	forecastRevision.LastModified = forecastRevision.Created.Add(time.Hour)
+	forecastRevision.Bracketed = true
+	observationRevision.Bracketed = true
+	if _, err := forecast.WithDomainMask(observation, forecastRevision, observationRevision); err != nil {
+		t.Errorf("a re-issued forecast over the unchanged accumulation was refused: %v", err)
+	}
+
+	// A bracket cannot vouch for a record that contradicts itself: no
+	// file's modification predates its appearance, and an attestation
+	// wrapped around such a record attests the retrieval, not the bytes.
+	forecastRevision, observationRevision = revisions[outageForecast], revisions[outageObservation]
+	forecastRevision.LastModified = forecastRevision.Created.Add(-time.Hour)
+	forecastRevision.Bracketed = true
+	observationRevision.Bracketed = true
+	if _, err := forecast.WithDomainMask(observation, forecastRevision, observationRevision); err == nil {
+		t.Error("a bracketed record dating its file's modification before the file appeared was accepted")
+	}
+
+	// And the third arrangement is the first one again by a different
+	// calendar: both files corrected, but the mask's rewrite after the
+	// forecast's. The forecast's zeros answer the coverage that stood
+	// before the move, not the one after it.
+	forecastRevision, observationRevision = revisions[outageForecast], revisions[outageObservation]
+	forecastRevision.LastModified = forecastRevision.Created.Add(time.Hour)
+	observationRevision.LastModified = forecastRevision.LastModified.Add(time.Minute)
+	forecastRevision.Bracketed = true
+	observationRevision.Bracketed = true
+	if _, err := forecast.WithDomainMask(observation, forecastRevision, observationRevision); err == nil {
+		t.Error("a mask corrected after the forecast's own correction was accepted")
+	} else if !strings.Contains(err.Error(), "one-sided") {
+		t.Errorf("the refusal says %q, want it to name the one-sidedness", err)
+	}
 }

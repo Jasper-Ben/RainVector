@@ -352,7 +352,8 @@ func TestServedCacheHoldsItsPeace(t *testing.T) {
 		{method: http.MethodGet, path: "/api/v1/forecasts/knmi/de/latest.json", wants: http.StatusNotFound},
 		{method: http.MethodGet, path: "/api/v1/objects/0000000000000000000000000000000000000000000000000000000000000000" +
 			protocol.ObjectExt, wants: http.StatusNotFound},
-		{method: http.MethodGet, path: "/healthz", wants: http.StatusNotFound},
+		{method: http.MethodGet, path: "/healthz?probe=now", wants: http.StatusBadRequest},
+		{method: http.MethodGet, path: "/api/v1/healthz", wants: http.StatusNotFound},
 		{method: http.MethodGet, path: "/api/v1/", wants: http.StatusNotFound},
 		{method: http.MethodGet, path: "/api/v1/objects/", wants: http.StatusNotFound},
 	} {

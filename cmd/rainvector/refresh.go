@@ -115,6 +115,23 @@ func (cmd *refreshCmd) refresh(ctx context.Context, client *opendata.Client, dir
 	}
 	defer unlock()
 	state, note := readInstalled(dir)
+	// A commit interrupted between replacing the pair's files and writing
+	// their records leaves its staging copies behind — a finished install
+	// removes them. Before this run reads or trusts anything in the
+	// directory, the sweep below decides from the committed records
+	// whether each survivor heals the pair or is the debris of a commit
+	// that already completed (#11).
+	// Recovery news is told when it is learned, before anything is
+	// returned: a provider outage, or a sweep that died halfway, must not
+	// bury what already changed on disk — including which copies this run
+	// restored and which it left standing (#11).
+	sweepNotes, sweepErr := recoverInterruptedCommit(dir, state)
+	for _, s := range sweepNotes {
+		fmt.Fprintln(out, s)
+	}
+	if sweepErr != nil {
+		return sweepErr
+	}
 	var notes []string
 	if note != "" {
 		notes = append(notes, note)
@@ -160,10 +177,14 @@ func (cmd *refreshCmd) refresh(ctx context.Context, client *opendata.Client, dir
 			return nil
 		}
 		if !candidate.Original() || !mask.Original() {
+			// A corrected file proves nothing from its record's history, so
+			// the install below has to prove the pairing from what it can
+			// see: records that do not move across the download, and bytes
+			// whose own times and cells bind the pair to the minutes their
+			// names claim (#11, the fog #9 left).
 			for _, name := range correctedNames(candidate, mask) {
-				notes = append(notes, fmt.Sprintf("%s: KNMI corrected this file after publication; a corrected file can no longer prove a pairing", name))
+				notes = append(notes, fmt.Sprintf("%s: KNMI corrected this file after publication; installing it on this retrieval's bracketed records", name))
 			}
-			continue
 		}
 		err = installPair(ctx, client, dir, state, candidate, mask)
 		if err == nil {
@@ -262,21 +283,202 @@ func installPair(ctx context.Context, client *opendata.Client, dir string, state
 		}
 	}
 
-	if err := os.Rename(stagedMask, filepath.Join(dir, mask.Name)); err != nil {
-		return err
-	}
-	if err := os.Rename(staged, filepath.Join(dir, forecast.Name)); err != nil {
-		return err
-	}
+	// The install commits as one act. What the pair replaces is first
+	// moved aside under a staging name, so any failure below can put the
+	// previous pair back exactly as it was — ADR 0005's promise that a
+	// failed refresh preserves what worked, honoured for same-name
+	// corrections too. A crash (rather than a returned error) between the
+	// moves leaves a named file simply missing, which every check refuses
+	// and the next refresh heals: the window pays for the promise in a
+	// gap, never in a silently mismatched pair.
 	installed := map[string]installedFile{
 		forecast.Name: newInstalledFile(forecast, forecastBytes),
 		mask.Name:     newInstalledFile(mask, maskBytes),
 	}
-	if err := writeInstalled(dir, installed); err != nil {
+	if err := commitPair(dir, []pairSwap{{mask.Name, stagedMask}, {forecast.Name, staged}}, func() error {
+		return writeInstalled(dir, installed)
+	}); err != nil {
 		return err
 	}
 	pruneReplaced(dir, state, installed)
 	return nil
+}
+
+// pairSwap names one file the commit moves into place and the staged bytes
+// that carry it.
+type pairSwap struct {
+	name, staged string
+}
+
+// commitPair copies whatever each swap replaces into a staging copy,
+// moves the staged bytes into place over the live file — an atomic
+// replace, so a reader never sees the file missing — runs the commit
+// step, and on any failure renames the copies back over the new bytes.
+// The live pair is therefore always readable: briefly of two generations
+// during the commit, fully old again after a returned error, and mixed
+// only across a crash — which the next refresh sweeps back at its start
+// (recoverInterruptedCommit), needing no provider, because the copies a
+// completed install removes are exactly what an interrupted one leaves.
+// An evaluation that happens to straddle the rename pair may refuse once
+// and succeed on its next read.
+func commitPair(dir string, swaps []pairSwap, commit func() error) error {
+	type kept struct {
+		live, copy string
+		added      bool // no previous file: rollback removes, not restores
+	}
+	var done []kept
+	fail := func(problem error) error {
+		var lost []string
+		for i := len(done) - 1; i >= 0; i-- {
+			k := done[i]
+			if k.added {
+				if err := os.Remove(k.live); err != nil && !errors.Is(err, os.ErrNotExist) {
+					lost = append(lost, k.live)
+				}
+				continue
+			}
+			if err := os.Rename(k.copy, k.live); err != nil {
+				lost = append(lost, k.copy)
+			}
+		}
+		if len(lost) > 0 {
+			return fmt.Errorf("%w; and the previous bytes did not go back: they remain at %s, where a copy of this directory can restore them by hand", problem, strings.Join(lost, ", "))
+		}
+		return problem
+	}
+	for _, f := range swaps {
+		live := filepath.Join(dir, f.name)
+		k := kept{live: live, added: true}
+		if _, err := os.Stat(live); err == nil {
+			k.copy = stagingName(dir, f.name+".previous")
+			k.added = false
+			if err := copyFile(live, k.copy); err != nil {
+				return fail(err)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fail(err)
+		}
+		if err := os.Rename(f.staged, live); err != nil {
+			if k.copy != "" {
+				// Nothing was replaced, so the copy guards
+				// bytes still in place; it is not a rollback
+				// subject and must not linger.
+				_ = os.Remove(k.copy)
+			}
+			return fail(err)
+		}
+		done = append(done, k)
+	}
+	if err := commit(); err != nil {
+		return fail(err)
+	}
+	for _, k := range done {
+		if k.copy != "" {
+			_ = os.Remove(k.copy)
+		}
+	}
+	return nil
+}
+
+// copyFile duplicates a file under a new name, for a commit that must be
+// able to put the old bytes back.
+func copyFile(from, to string) error {
+	source, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	// O_EXCL is safe because the name is unique per attempt, and it is
+	// what keeps a recovery-preserved backup of another process from
+	// being truncated here, symlink tricks included.
+	destination, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NONBLOCK, installedPermissions)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(destination, source)
+	closeErr := destination.Close()
+	if copyErr != nil {
+		os.Remove(to)
+		return copyErr
+	}
+	return closeErr
+}
+
+// stagedCommitName matches the staging copies commitPair writes while an
+// install is in flight.
+var stagedCommitName = regexp.MustCompile(`^\.(.+\.h5)\.previous\.\d+(?:-\d+)?\.part$`)
+
+// recoverInterruptedCommit decides what each surviving staging copy means
+// against the committed records, before this run trusts any file in the
+// directory. A completed install removes its copies, so a survivor is
+// residue of a crash — but which crash decides the treatment:
+//
+//   - The live file already answers the records: the commit completed and
+//     only cleanup died, so the copy is stale, whatever bytes it holds,
+//     and is removed rather than restored over good content.
+//   - The live file does not answer the records but the copy does: the
+//     commit died between the file replacement and the record write (or
+//     left the file corrupted), and the copy — the bytes the records
+//     describe as this installation's predecessor — is renamed back,
+//     atomically, needing no provider.
+//   - Neither answers the records: a torn copy beside bytes the records
+//     already disown. Nothing local can be trusted; the copy is removed
+//     and the provider re-download, if one can be had, is the healer.
+//
+// Nothing is deleted or renamed that a digest comparison has not
+// positively established, and a directory whose records state no digests
+// at all is left entirely as found: an unattested copy cannot be told
+// from a torn one, and a wrong guess could replace complete bytes with
+// half ones.
+//
+// A copy from a directory other than this one cannot appear, because the
+// sweep lists this directory literally rather than through a pattern that
+// a --dir containing glob metacharacters could widen (#11).
+func recoverInterruptedCommit(dir string, state installedState) ([]string, error) {
+	var notes []string
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		match := stagedCommitName.FindStringSubmatch(entry.Name())
+		if match == nil || !entry.Type().IsRegular() {
+			continue
+		}
+		name, piece := match[1], filepath.Join(dir, entry.Name())
+		live := filepath.Join(dir, name)
+		record, known := state[name]
+		if !known || record.SHA256 == "" {
+			// No committed digest to decide by — the state file is
+			// absent or predates local attestation. A torn copy and a
+			// whole one are indistinguishable from here, and restoring
+			// the wrong guess could replace complete bytes with half
+			// ones, so the sweep leaves everything as found and says
+			// what it left.
+			notes = append(notes, fmt.Sprintf("%s: a previous install left %s behind, and no recorded digest can tell its bytes from a torn copy; neither file was touched", name, entry.Name()))
+			continue
+		}
+		liveDigest, liveErr := fileDigest(live)
+		pieceDigest, pieceErr := fileDigest(piece)
+		switch {
+		case liveErr == nil && liveDigest == record.SHA256:
+			_ = os.Remove(piece) // the commit completed; the copy is debris
+		case pieceErr == nil && pieceDigest == record.SHA256:
+			if err := os.Rename(piece, live); err != nil {
+				return notes, fmt.Errorf("recovering the interrupted install of %s: %w", name, err)
+			}
+			notes = append(notes, fmt.Sprintf("%s: an interrupted install was rolled back from its backup", name))
+		case liveErr == nil && pieceErr == nil:
+			_ = os.Remove(piece) // neither answers the records: a torn write
+		default:
+			// A file that could not be read is not established stale:
+			// a transient error must not destroy the one copy that
+			// might still heal this pair.
+			notes = append(notes, fmt.Sprintf("%s: a previous install left %s behind and its bytes could not be read to decide; nothing was removed, and a later refresh will compare them again", name, entry.Name()))
+			continue
+		}
+	}
+	return notes, nil
 }
 
 var providerFileName = regexp.MustCompile(`^RAD_NL25_RAC_(FM|RT)_\d{12}\.h5$`)
@@ -303,6 +505,11 @@ type installedFile struct {
 	Created      time.Time `json:"created"`
 	LastModified time.Time `json:"lastModified"`
 	SHA256       string    `json:"sha256"`
+
+	// Bracketed attests that this file's bytes were fetched between two
+	// unchanged record reads — the fact a corrected file's offline evaluation
+	// runs on, because its record alone can no longer speak for its bytes.
+	Bracketed bool `json:"bracketed,omitempty"`
 }
 
 type installedState = map[string]installedFile
@@ -314,6 +521,7 @@ func newInstalledFile(file opendata.File, bytes []byte) installedFile {
 		Created:      file.Created,
 		LastModified: file.LastModified,
 		SHA256:       hex.EncodeToString(digest[:]),
+		Bracketed:    !file.Original(),
 	}
 }
 
@@ -373,7 +581,11 @@ func writeInstalled(dir string, state installedState) error {
 // stagingName keeps two refreshes sharing a directory from publishing
 // through each other's half-written files.
 func stagingName(dir, name string) string {
-	return filepath.Join(dir, "."+name+"."+strconv.Itoa(os.Getpid())+".part")
+	// The instant names each attempt uniquely: a later process that
+	// reuses a crashed one's PID can neither collide with nor truncate
+	// a backup the recovery sweep deliberately left standing.
+	return filepath.Join(dir, "."+name+"."+strconv.Itoa(os.Getpid())+
+		"-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".part")
 }
 
 // lockDir holds one exclusive lock so concurrent refreshes cannot commit in
@@ -435,8 +647,13 @@ func fileDigest(path string) (string, error) {
 // real product cannot describe a snapshot whatever its record claims.
 const maxProductBytesForState = 64 << 20
 
+// providerRevision states a provider record as the pairing check reads it,
+// attested by the bracket installPair just completed: installPair re-reads
+// every record after every download and refuses the pair unless the records
+// never moved, so the bytes at hand are what the provider served under these
+// names throughout, original or corrected.
 func providerRevision(file opendata.File) knmi.FileRevision {
-	return knmi.FileRevision{Size: file.Size, Created: file.Created, LastModified: file.LastModified}
+	return knmi.FileRevision{Size: file.Size, Created: file.Created, LastModified: file.LastModified, Bracketed: true}
 }
 
 // evidenceFailure marks a candidate that is refused on evidence, as opposed

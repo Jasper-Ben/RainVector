@@ -55,10 +55,57 @@ type FileRevision struct {
 	Size         int64     `json:"size"`
 	Created      time.Time `json:"created"`
 	LastModified time.Time `json:"lastModified"`
+
+	// Bracketed says the writer of this record read it, fetched the file's
+	// bytes, and read it again without it changing — so those bytes are the
+	// provider's current answer under this name, whatever the file's history.
+	// Retrieval code sets it after completing the two lookups, and install
+	// logs carry it so the offline pairing check sees the same attestation the
+	// install ran on; a record of a mere listing (created equal to
+	// lastModified or absent) needs nothing here.
+	Bracketed bool `json:"bracketed,omitempty"`
+
+	// SHA256 is the digest of the bytes an installer actually wrote to
+	// disk — a local attestation, not a provider fact, because the Open
+	// Data listing states none. Offline checks honour it, so bytes
+	// silently replaced after installation cannot hide behind a record
+	// whose timestamps still seem to fit them (#11: same-size corruption
+	// is invisible to a size-and-timestamp check).
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+// digestMismatch names a file whose bytes no longer answer the digest its
+// record attests — bytes replaced after installation. Records from a
+// listing or written by hand state no digest and cannot complain.
+func digestMismatch(r FileRevision, decodedSHA256, name string) error {
+	if r.SHA256 == "" || r.SHA256 == decodedSHA256 {
+		return nil
+	}
+	return fmt.Errorf("knmi: %s no longer holds the bytes its record attests: they were replaced after installation", name)
 }
 
 func (r FileRevision) original(size int64) bool {
 	return r.Size == size && !r.Created.IsZero() && r.Created.Equal(r.LastModified)
+}
+
+// verified reports whether this record says something checkable about the
+// bytes at hand. An original publication proves itself; a rewritten file is
+// trusted only through a bracketed retrieval, and only at the size that
+// retrieval saw.
+func (r FileRevision) verified(size int64) bool {
+	// The bracketed branch also refuses the impossible record: no file's
+	// modification predates its appearance, and a bracket around bytes
+	// whose record says otherwise is a fabricated attestation, not a
+	// verified one — the same rule the payload reader enforces at
+	// snapshot check time, stated once for every path (#11).
+	return r.original(size) ||
+		(r.Bracketed && r.Size == size && !r.Created.IsZero() && !r.LastModified.Before(r.Created))
+}
+
+// rewritten says the file was overwritten after it appeared — the event the
+// records' two timestamps exist to notice.
+func (r FileRevision) rewritten() bool {
+	return !r.Created.IsZero() && !r.Created.Equal(r.LastModified)
 }
 
 // WithDomainMask pairs a forecast with its exact-time precipitation observation.
@@ -83,9 +130,42 @@ func (f *File) WithDomainMask(observation *File, forecastRevision, observationRe
 	if !slices.Equal(f.Radars, observation.Radars) {
 		return nil, fmt.Errorf("knmi: forecast and accumulation list different radar metadata")
 	}
-	if !forecastRevision.original(f.Source.Bytes) || !observationRevision.original(observation.Source.Bytes) ||
+	// The ordering below reads Created, which a correction never changes, so
+	// it holds for a corrected file exactly as for an original one. What a
+	// correction changes is LastModified — and that is why a corrected file is
+	// accepted only with a bracketed retrieval behind its record: the bracket,
+	// not the record's history, is what says these bytes are what the provider
+	// now serves under this name (#11, resolving the fog #9 left).
+	if !forecastRevision.verified(f.Source.Bytes) || !observationRevision.verified(observation.Source.Bytes) ||
 		observationRevision.Created.Before(f.ReferenceTime) || !observationRevision.Created.Before(forecastRevision.Created) {
-		return nil, fmt.Errorf("knmi: cannot verify original accumulation %s was published before its original forecast", name)
+		return nil, fmt.Errorf("knmi: cannot verify accumulation %s was published before its forecast, as an original or by a retrieval bracketed around the bytes", name)
+	}
+	// A record that names a digest speaks for specific bytes, and the
+	// digest that counts is the one taken of the bytes actually decoded
+	// into this product — not a re-read of a path, which a concurrent
+	// refresh could have replaced in the meantime. This is the shared
+	// statement of that rule: refresh, ingest, manual publication and the
+	// offline evaluation all pass through here (#11).
+	if err := digestMismatch(forecastRevision, f.Source.SHA256, f.Source.Name); err != nil {
+		return nil, err
+	}
+	if err := digestMismatch(observationRevision, observation.Source.SHA256, name); err != nil {
+		return nil, err
+	}
+	// A corrected accumulation is accepted only beside a forecast
+	// re-issued afterwards. A mask that moved while its forecast stood
+	// still is the exact arrangement the measurements doc named
+	// unresolvable: the corrected accumulation's newly covered dry zero,
+	// corroborated only by the old forecast's zero at that cell — a zero
+	// that was never a measurement of it (#11;
+	// docs/feasibility/knmi-domain-mask.md). A forecast corrected *before*
+	// the mask moved is the same arrangement by a different calendar: its
+	// zeros were written against the coverage the mask no longer claims.
+	// A forecast re-issued after the mask is the harmless case: whatever
+	// the correction found, the answer to it is in the composite, and
+	// content pairing binds the pair to the minutes the mask measured.
+	if observationRevision.rewritten() && !observationRevision.LastModified.Before(forecastRevision.LastModified) {
+		return nil, fmt.Errorf("knmi: accumulation %s was rewritten after publication at %s while forecast %s was last re-issued at %s, and a one-sided mask correction cannot be paired by content alone", name, observationRevision.LastModified.UTC().Format(time.RFC3339), f.Source.Name, forecastRevision.LastModified.UTC().Format(time.RFC3339))
 	}
 
 	analysis, measured := &f.Steps[0], &observation.Steps[0]

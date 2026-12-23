@@ -56,6 +56,16 @@ func EndpointAllowed(raw string) error {
 	return fmt.Errorf("%s is neither the KNMI Open Data endpoint nor a loopback test server; the key is only ever sent to %s", parsed.Scheme+"://"+parsed.Host, DefaultAPIHost)
 }
 
+// IsLoopback reports whether an endpoint names a machine of one's own —
+// the shape every test server has and no real deployment does.
+func IsLoopback(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return isLoopback(parsed.Hostname())
+}
+
 // maxResponseBytes bounds one API JSON response: listings are name-and-size
 // records, and anything past the limit is not the answer to the question.
 const maxResponseBytes = 1 << 20

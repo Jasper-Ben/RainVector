@@ -115,9 +115,19 @@ func (d Domain) checkRecords(provenance Provenance, reference time.Time) error {
 		// to notice — and a payload whose records were not copied from a listing
 		// cannot be re-checked against one, which is all a reader has to go on
 		// (ADR 0008).
-		if !one.Created.Equal(one.LastModified) {
+		// A rewritten record is readable in exactly one way: the payload
+		// attests that it fetched the bytes between two agreeing provider
+		// listings, so the record and the bytes were compared by the only
+		// party that can say so (issue #11). A rewritten file with no such
+		// attestation is what this check was written for — a payload asking
+		// to be believed about an overwrite — and stays refused.
+		if !one.Created.Equal(one.LastModified) && !one.Bracketed {
 			return fmt.Errorf("snapshot: the source %s states it was published at %s and last modified at %s, which is a file that was overwritten after it appeared, and the payload asks to be believed about that",
 				one.File, one.Created.UTC().Format(time.RFC3339), one.LastModified.UTC().Format(time.RFC3339))
+		}
+		if one.Bracketed && one.LastModified.Before(one.Created) {
+			return fmt.Errorf("snapshot: the source %s was fetched under a bracket yet dates its modification %s before its publication %s, which no listing ever stated",
+				one.File, one.LastModified.UTC().Format(time.RFC3339), one.Created.UTC().Format(time.RFC3339))
 		}
 		switch one.Role {
 		case RoleForecast:
@@ -158,8 +168,21 @@ func (d Domain) checkRecords(provenance Provenance, reference time.Time) error {
 		return fmt.Errorf("snapshot: the accumulation %s states it was published at %s, no earlier than the forecast %s at %s, and a forecast is written after the accumulation it was compared to",
 			maskFile.File, maskFile.Created.UTC().Format(time.RFC3339), forecastFile.File, forecastFile.Created.UTC().Format(time.RFC3339))
 	}
+	// And a corrected accumulation is believable only beside a forecast
+	// re-issued afterwards: a mask that moved after the forecast's last
+	// word — moved while it stood still, or moved over a correction older
+	// than the move — is the one-sided pairing whose zeros no check can
+	// corroborate, and a payload may not attest its way past that either
+	// (issue #11, docs/feasibility/knmi-domain-mask.md).
+	if maskFile.rewritten() && !maskFile.LastModified.Before(forecastFile.LastModified) {
+		return fmt.Errorf("snapshot: the accumulation %s was rewritten at %s while the forecast %s was last re-issued at %s, and a one-sided mask correction states a pairing whose ambiguity the bracket does not resolve",
+			maskFile.File, maskFile.LastModified.UTC().Format(time.RFC3339), forecastFile.File, forecastFile.LastModified.UTC().Format(time.RFC3339))
+	}
 	return nil
 }
+
+// rewritten says the record itself dates an overwrite.
+func (s Source) rewritten() bool { return !s.Created.Equal(s.LastModified) }
 
 // empty gives a missing statement a name, so a refusal says which field is absent
 // rather than quoting two empty quotes at an operator.

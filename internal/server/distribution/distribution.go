@@ -35,8 +35,14 @@ type Handler struct {
 	Prefix string
 	// Logf, when set, receives what went wrong on the server's side: the path
 	// and the failure. Never a client's identity, and never a restatement of
-	// what the response already says (DESIGN.md 4.3).
+	// what the response already says (DESIGN.md 4.3). Ordinary, successful
+	// requests are never logged at all — the operator learns what this cache
+	// is doing from the aggregates at /metrics instead of from a diary of
+	// strangers (story 56), and that silence is also what keeps client
+	// identities out of every log line this process writes.
 	Logf func(format string, args ...any)
+
+	tally counts
 }
 
 // New returns a handler for a store under protocol.Prefix.
@@ -59,6 +65,21 @@ func (h *Handler) ServeHTTP(response http.ResponseWriter, request *http.Request)
 		// be guessing what a stranger meant, which is how a fixed-path protocol
 		// turns into a weather query about somebody's trip (DESIGN.md 4.3).
 		http.Error(response, "a RainVector cache serves fixed paths, not queries", http.StatusBadRequest)
+		return
+	}
+	// The operational paths answer at the root, outside the protocol's
+	// prefix: probes and scrapers are not protocol clients, and a proxy
+	// that forwards only the mounted prefix reaches them at the upstream's
+	// root without rewriting probe URLs.
+	switch request.URL.Path {
+	case pathHealth:
+		h.health(response, request)
+		return
+	case pathReady:
+		h.ready(response, request)
+		return
+	case pathMetrics:
+		h.metrics(response, request)
 		return
 	}
 	path, ok := h.relative(request.URL.Path)
@@ -118,8 +139,10 @@ func (h *Handler) catalog(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 	if h.document(response, request, token) {
+		h.tally.add("catalog", "notmodified")
 		return
 	}
+	h.tally.add("catalog", "served")
 	h.json(response, catalog)
 }
 
@@ -134,16 +157,20 @@ func (h *Handler) manifest(response http.ResponseWriter, request *http.Request, 
 	}
 	manifest, token, err := h.Store.Manifest(provider, region)
 	if errors.Is(err, storage.ErrNothingPublished) {
+		h.tally.add("manifest", "notfound")
 		http.NotFound(response, request)
 		return
 	}
 	if err != nil {
+		h.tally.add("manifest", "unavailable")
 		h.unavailable(response, request, err)
 		return
 	}
 	if h.document(response, request, token) {
+		h.tally.add("manifest", "notmodified")
 		return
 	}
+	h.tally.add("manifest", "served")
 	h.json(response, manifest)
 }
 
@@ -165,22 +192,31 @@ func (h *Handler) object(response http.ResponseWriter, request *http.Request, re
 	file, size, err := h.Store.Object(digest)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
+			h.tally.add("object", "notfound")
 			http.NotFound(response, request)
 			return
 		}
+		h.tally.add("object", "unavailable")
 		h.unavailable(response, request, err)
 		return
 	}
 	defer file.Close()
 	if h.document(response, request, digest) {
+		h.tally.add("object", "notmodified")
 		return
 	}
+	h.tally.add("object", "served")
 	response.Header().Set("Content-Type", "application/octet-stream")
 	response.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	response.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	response.WriteHeader(http.StatusOK)
 	if request.Method != http.MethodHead {
-		_, _ = io.Copy(response, file)
+		written, _ := io.Copy(response, file)
+		// A counter of bytes the cache put on the wire, not of bytes the
+		// shelf holds: a HEAD asks the question and pays nothing, and an
+		// interrupted download reports what it carried, not what it meant
+		// to (story 56 asks for metrics that say what this cache did).
+		h.tally.addBytes(written)
 	}
 }
 

@@ -69,6 +69,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
@@ -109,6 +111,47 @@ const (
 	// enough to be a header a device wants to send on every refresh.
 	documentETagBytes = 16
 )
+
+// ErrLeaseHeld says another process already holds the named lease. It is not
+// retried here: a lease is how a deployment says "one of you" — an ingestion
+// publisher, say (DESIGN.md 4.2) — and whoever is second should say so and
+// stop, not queue unseen.
+var ErrLeaseHeld = errors.New("storage: another process holds that lease")
+
+// Lease takes an exclusive, non-blocking advisory lock under one name for as
+// long as the returned function is not called. Unlike the publication lock —
+// which publishers take and release seconds apart, hundreds of times a day —
+// a lease spans a whole run of a long-lived process, and a holder that dies
+// releases it with the kernel's help.
+func (s *Store) Lease(name string) (func(), error) {
+	directory := filepath.Join(s.root, stateDir, locksDir)
+	if err := os.MkdirAll(directory, directoryPermissions); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(filepath.Join(directory, name+".lock"), os.O_CREATE|os.O_RDWR, documentPermissions)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			// The one answer that means "someone else is here": contention,
+			// stated as contention. Anything else — a read-only mount, a
+			// filesystem that cannot do locks — is an error about this
+			// store, and an operator needs to hear it as that rather than
+			// being pointed at a competitor who does not exist.
+			return nil, fmt.Errorf("%w: %s", ErrLeaseHeld, name)
+		}
+		return nil, fmt.Errorf("storage: the %s lease could not be taken: %w", name, err)
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+			file.Close()
+		})
+	}, nil
+}
 
 // ErrNothingPublished says a store holds no current forecast for what was
 // asked. It is not a fault: a cache nobody has published to is a working cache,

@@ -168,6 +168,13 @@ type Provenance struct {
 // the file but cannot recover it; the record says whether it was overwritten
 // after publication, which is what pairing a domain mask needs.
 type Source struct {
+	// Bracketed attests that the writer of this payload fetched these bytes
+	// between two agreeing provider listings, which is what lets a rewritten
+	// file's record state lastModified after created without the payload
+	// asking to be believed (#11). Absent means the record is an original
+	// publication, which is what every payload stated until corrections
+	// arrived.
+	Bracketed      bool      `json:"bracketed,omitempty"`
 	Bytes          int64     `json:"bytes"`
 	Created        time.Time `json:"created"`
 	Dataset        string    `json:"dataset"`

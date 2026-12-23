@@ -215,6 +215,9 @@ func (flags snapshotFlags) open() (*decoded, error) {
 	if err := json.Unmarshal(raw, &revisions); err != nil {
 		return nil, fmt.Errorf("read KNMI file revisions: %w", err)
 	}
+	// The digest rule lives in the pairing check itself, against the
+	// bytes actually decoded — not a re-read of a path an intervening
+	// refresh could have replaced (issue #11).
 	masked, err := product.WithDomainMask(observation,
 		revisions[product.Source.Name], revisions[observation.Source.Name])
 	if err != nil {

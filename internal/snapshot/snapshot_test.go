@@ -1065,6 +1065,43 @@ func TestCheckNamesTheFilesItsProvenanceClaims(t *testing.T) {
 		t.Errorf("the failure does not name the event it is refusing: %v", err)
 	}
 
+	// Issue #11: a rewritten record becomes statement rather than request
+	// when the payload attests a bracketed retrieval — both files re-issued
+	// under brackets, the whole product corrected. The attestation buys the
+	// rewrite no credibility it could not otherwise have, so the mask
+	// moving alone, with the forecast's record still original, stays the
+	// refusal it was.
+	bracketed := func(s Source) Source {
+		s.LastModified = s.Created.Add(time.Hour)
+		s.Bracketed = true
+		return s
+	}
+	if err := KNMIRadarDomain.checkRecords(pair(bracketed(forecastRecord), bracketed(maskRecord)), reference); err != nil {
+		t.Errorf("a corrected pair, attested by brackets on both records, was refused: %v", err)
+	}
+	if err := KNMIRadarDomain.checkRecords(pair(forecastRecord, bracketed(maskRecord)), reference); err == nil {
+		t.Error("a mask corrected under its forecast's silence was attested into acceptance")
+	} else if !strings.Contains(err.Error(), "one-sided") {
+		t.Errorf("the failure hides the one-sidedness: %v", err)
+	}
+	if err := KNMIRadarDomain.checkRecords(pair(bracketed(forecastRecord), maskRecord), reference); err != nil {
+		t.Errorf("a re-issued forecast over the unchanged accumulation was refused: %v", err)
+	}
+	laterMask := bracketed(maskRecord)
+	laterMask.LastModified = forecastRecord.Created.Add(2 * time.Hour)
+	alreadyCorrected := bracketed(forecastRecord)
+	if err := KNMIRadarDomain.checkRecords(pair(alreadyCorrected, laterMask), reference); err == nil {
+		t.Error("a mask corrected after the forecast's own correction was attested into acceptance")
+	} else if !strings.Contains(err.Error(), "one-sided") {
+		t.Errorf("the refusal hides the one-sidedness: %v", err)
+	}
+	impossible := bracketed(forecastRecord)
+	impossible.LastModified = impossible.Created.Add(-time.Hour)
+	if err := KNMIRadarDomain.checkRecords(pair(impossible, maskRecord), reference); err == nil ||
+		!strings.Contains(err.Error(), "before its publication") {
+		t.Errorf("an attestation dating modification before publication: %v", err)
+	}
+
 	tooEarly := maskRecord
 	tooEarly.Created, tooEarly.LastModified = reference.Add(-time.Hour), reference.Add(-time.Hour)
 	if err := KNMIRadarDomain.checkRecords(pair(forecastRecord, tooEarly), reference); err == nil {
