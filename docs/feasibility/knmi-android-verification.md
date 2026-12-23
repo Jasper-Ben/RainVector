@@ -103,6 +103,18 @@ and [NDK toolchain conventions](https://developer.android.com/ndk/guides/other_b
    snapshot reader, the other the provider decoder, and the decoder blocks of
    this run are unchanged so the older records stay comparable.
 
+   `rvfeas measure-snapshot --memory` adds one thing the harness never asks for: a
+   live-heap curve — what the process still holds after a collection, once at
+   `Open` and once per assembled step. It answers a question these timings cannot,
+   because `Open` inflates the whole body and every step is then assembled out of
+   it, so a sweep that walks the horizon holds the same weather twice and peaks at
+   about twice the provider decoder's RSS
+   ([#26](https://github.com/Jasper-Ben/RainVector/issues/26)). The flag stays out
+   of this harness for two reasons: the readings cost a collection inside the very
+   span `sweep-ms` times, and no two machines agree on a heap, so a curve belongs
+   to an investigation and not to a diff. It is printed after the timings line,
+   where nothing this harness compares can see it.
+
 Save the PASS/failure and raw samples for each platform, then report their
 median and range separately for time and RSS. Keep the printed source and
 toolchain info and target API/ABI, build ID, model and operator label. For an

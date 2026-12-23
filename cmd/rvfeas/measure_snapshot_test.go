@@ -233,6 +233,104 @@ func measurePayload(t *testing.T, path string) *measurement {
 	return run
 }
 
+// The live-heap curve exists to make one claim about a snapshot read reproducible
+// away from the machine that first measured it: `Open` inflates the whole body, and
+// the samples assembled from it are retained step by step, so an evaluation that
+// walks a horizon holds the same weather twice at once (#26). For the flag to be
+// worth having, two things are true: it adds a stage for everything the sweep
+// reaches, and it adds nothing to what the harness compares, because a heap is the
+// one number on which two machines never agree (#24).
+func TestMeasureSnapshotMemoryCurveAddsOnlyItsOwnLines(t *testing.T) {
+	path := protocolFixture(t)
+	want := protocolFixtureValues(t)
+	withMemory := measurePayloadWithMemory(t, path)
+	plain := measurePayload(t, path)
+
+	// Every line a plain run prints before its timings has to appear, in order, in
+	// a run that also reports memory: the diff the harness runs is over exactly
+	// those lines.
+	memoryLines := strings.Split(strings.TrimSuffix(withMemory, "\n"), "\n")
+	next := 0
+	for _, line := range strings.Split(strings.TrimSuffix(plain.evidence, "\n"), "\n") {
+		for next < len(memoryLines) && memoryLines[next] != line {
+			next++
+		}
+		if next == len(memoryLines) {
+			t.Fatalf("--memory moved or lost a line the harness diffs, %q:\n%s", line, withMemory)
+		}
+		next++
+	}
+
+	stages := heapStages(t, withMemory)
+	if len(stages) != len(want.Steps)+1 {
+		t.Fatalf("the curve reports %d stages, want the opening one plus one for each of the %d steps",
+			len(stages), len(want.Steps))
+	}
+	if stages[0].stage != "open" {
+		t.Errorf("the curve opens at %q, want the reading taken once the payload is open", stages[0].stage)
+	}
+	for index, stage := range stages[1:] {
+		if name := "step-" + strconv.Itoa(index+1); stage.stage != name {
+			t.Errorf("stage %d is named %q, want %q", index+1, stage.stage, name)
+		}
+	}
+
+	// A stage that counted the heap without collecting first, or printed some
+	// counter beside it, would still print a number. What makes these lines
+	// evidence is that the reader has to hold what they claim it holds: the whole
+	// inflated body once `Open` returns, and the assembled samples of every step
+	// once the sweep has walked them. Ten percent of slack is for the framing and
+	// metadata the same heap also carries.
+	const slack = 0.9
+	if held := stages[0].mebibytes * (1 << 20); held < slack*float64(want.Body.Bytes) {
+		t.Errorf("after Open the reader holds %.2f MiB, less than the %d byte body it inflated",
+			stages[0].mebibytes, want.Body.Bytes)
+	}
+	codes := 2 * int64(len(want.Steps)) * int64(want.Grid.Rows*want.Grid.Columns)
+	if last := stages[len(stages)-1]; last.mebibytes*(1<<20) < slack*float64(codes) {
+		t.Errorf("after the sweep the reader holds %.2f MiB, less than the %d bytes of step samples it retains",
+			last.mebibytes, codes)
+	}
+}
+
+// measurePayloadWithMemory runs the measurement with its memory curve on and
+// returns the whole output as text: the curve is the one part of this command the
+// harness never parses, so there is nothing to split it into.
+func measurePayloadWithMemory(t *testing.T, path string) string {
+	t.Helper()
+	var stdout bytes.Buffer
+	if err := (&measureSnapshotCmd{Payload: path, Memory: true}).report(&stdout); err != nil {
+		t.Fatalf("measure the published payload with its memory curve: %v\n%s", err, stdout.String())
+	}
+	return stdout.String()
+}
+
+// heapStages reads the curve back out of that output, in the order it was written.
+func heapStages(t *testing.T, output string) []heapStage {
+	t.Helper()
+	var stages []heapStage
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 3 || fields[0] != "heap" {
+			continue
+		}
+		stage, namesStage := strings.CutPrefix(fields[1], "stage=")
+		value, counts := strings.CutPrefix(fields[2], "mib=")
+		if !namesStage || !counts {
+			t.Fatalf("a heap stage does not spell itself stage=... mib=...: %q", line)
+		}
+		mebibytes, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			t.Fatalf("heap stage %q reports %q MiB: %v", stage, value, err)
+		}
+		stages = append(stages, heapStage{stage: stage, mebibytes: mebibytes})
+	}
+	if stages == nil {
+		t.Fatalf("--memory printed no heap stages at all:\n%s", output)
+	}
+	return stages
+}
+
 // cell is a grid cell the sweep visits.
 type cell struct{ row, column int }
 
@@ -294,6 +392,7 @@ func protocolFixture(t *testing.T) string {
 
 type fixtureValues struct {
 	Body struct {
+		Bytes  int64  `json:"bytes"`
 		SHA256 string `json:"sha256"`
 	} `json:"body"`
 	Grid struct {

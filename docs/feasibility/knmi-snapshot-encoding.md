@@ -101,20 +101,52 @@ DEFLATE-9 with the chosen layout, as the file a cache actually serves
 
 | Pair | Payload | Against the provider file | Encode | Open + first sample | Whole horizon sampled |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| wet | 830,331 B | 0.72× | 1.17 s | 98 ms | 137 ms |
-| outage | 33,773 B | 0.15× | 0.41 s | 64 ms | 124 ms |
-| archived | 89,733 B | 0.33× | 0.47 s | 60 ms | 113 ms |
+| wet | 830,464 B | 0.72× | 1.17 s | 98 ms | 137 ms |
+| outage | 33,906 B | 0.15× | 0.41 s | 64 ms | 124 ms |
+| archived | 89,877 B | 0.33× | 0.47 s | 60 ms | 113 ms |
 
-Encoding is the publisher's cost, once per forecast; a client only decodes. The
-Go heap of a client that opens one snapshot is 28.1 MiB while the compressed
-planes are held, and 25.9 MiB once every step has been decoded into samples and
-the planes are released — the same order as the 25.5 MiB the raw decoder already
-retains for a comparison, and inside the 48 MiB
-[`weather.Grid`](../../internal/weather/grid.go) is willing to cache.
+A payload is 12 bytes of framing, the metadata header and one compressed body,
+and the three bodies here are exactly the 824,801, 28,245 and 84,216 bytes the
+layout table above chose. What the header grew by since this table was first
+written is 133 bytes on all three, which is one change to what every payload
+says about itself and nothing to the codec.
+
+Encoding is the publisher's cost, once per forecast; a client only decodes, and
+what a client holds is a curve rather than a number. `rvfeas measure-snapshot
+--memory` prints that curve: `Open` inflates the whole body, so the wet payload
+stands at 26.7 MiB before a single sample is read; assembling each step's samples
+out of those planes adds 1.02 MiB apiece, and the planes are worth nothing until
+the *last* step is assembled — [`stepCodes`](../../internal/snapshot/open.go)
+lets them go there — so an evaluation that walks the horizon holds the same
+weather twice, reaching 50.5 MiB one step before the release and 25.9 MiB after
+it. A trip that reaches three steps never walks that far: it pays the body and
+three steps, which is the laziness the reader is built for. The kernel's account
+of the same run is its RSS high-water mark, ~70 MiB for the curve above against
+the ~31 MiB the provider's own pair peaks at on the same hardware: twice the raw
+decoder, on the same data, because the raw decoder holds one representation of a
+step and this holds two while they change hands. It is the same order as the 25.5
+MiB the raw decoder retains for a comparison, and inside the 48 MiB
+[`weather.Grid`](../../internal/weather/grid.go) is willing to cache — true at
+rest on either side of that peak, and not in transit.
 
 A refresh of the whole country therefore transfers 0.03–0.83 MB where the
 provider's own file is 0.22–1.15 MB, and a client evaluating a trip decodes no
 HDF5 at all.
+
+## On a phone
+
+The same binary, one published payload, four fresh processes per platform, run
+by the ADB harness on a physical arm64 phone and its host:
+[#25](https://github.com/Jasper-Ben/RainVector/issues/25) closed PASS with 830,464
+bytes of payload opening in 128 ms and its whole horizon sampled in 54 ms, at
+~68 MiB of peak process RSS — against ~31 MiB for decoding the provider's HDF5
+pair on that same phone, which is the curve above doubling. Nothing in those
+numbers asks for a different codec, a different layout or a format version: the
+body is the same 824,801 bytes, `Open` and the sweep are both far inside what a
+departure decision can wait for, and the whole path ran as Go's internal PIE with
+cgo disabled, no NDK and no external DEFLATE
+([the Android verification](knmi-android-verification.md)). What the run bought is
+the memory curve being worth printing at all.
 
 ## Limits that came out of this
 
@@ -136,13 +168,6 @@ and [the reader](../../internal/snapshot/open.go).
 - Payload size on a convective day with rates above 30 mm/h: the fixtures reach
   13.8 mm/h. The 16-bit code covers 7,864 mm/h, so the encoding is safe, but the
   transfer figure is an extrapolation until such a file is measured.
-- Decode cost on representative Android hardware, which is
-  [#25](https://github.com/Jasper-Ben/RainVector/issues/25)'s, not this one's.
-  `rvfeas measure-snapshot` now measures it — payload bytes, `Open` latency, every
-  step sampled, and peak RSS — and the ADB harness runs it on desktop and
-  device over one published payload, so the phone's number arrives beside a host
-  number for the very same bytes
-  ([the Android verification](knmi-android-verification.md)).
 - Region reduction inside RainVector's own encoding. It cannot be done by
   cropping the provider's file, whose chunk layout makes any cell cost a whole
   step; doing it in this format would need a second region, not a smaller one.

@@ -25,6 +25,7 @@ import (
 // is the whole input, which is what lets the same binary run it on a phone.
 type measureSnapshotCmd struct {
 	Payload string `arg:"" type:"existingfile" help:"A published snapshot payload, byte for byte what a cache hands out."`
+	Memory  bool   `name:"memory" help:"Also print the live heap at each stage of the sweep, which is how the peak a snapshot read reaches becomes reproducible rather than an inference (issue #26). Taking those readings costs a collection the timed sweep would never do, so the sweep-ms of such a run is not the number the harness reports."`
 }
 
 func (cmd *measureSnapshotCmd) Run() error { return cmd.report(os.Stdout) }
@@ -33,16 +34,19 @@ func (cmd *measureSnapshotCmd) Run() error { return cmd.report(os.Stdout) }
 // that answered zero reads differently from one that answered nothing.
 const unknownRate = "-"
 
-// report prints the measurement in two parts: what the payload is and what it
-// said at every position of the sweep, which has to come out identical on every
-// platform, and how long reading it took, which is the only part that differs by
-// machine. The harness diffs the first before it repeats the second, because a
-// device timing for bytes nobody checked is not a measurement (issue #24).
+// report prints the measurement in two parts, and a third on request: what the
+// payload is and what it said at every position of the sweep, which has to come out
+// identical on every platform, and how long reading it took, which is the only part
+// that differs by machine. The harness diffs the first before it repeats the second,
+// because a device timing for bytes nobody checked is not a measurement (issue #24).
+// The third part, the live-heap curve of --memory, differs by machine too and is
+// printed after the timings so that it falls outside that diff.
 func (cmd *measureSnapshotCmd) report(out io.Writer) error {
 	payload, err := readPayload(cmd.Payload)
 	if err != nil {
 		return err
 	}
+	curve := &heapCurve{wanted: cmd.Memory}
 
 	start := time.Now()
 	opened, err := snapshot.Open(payload)
@@ -50,6 +54,7 @@ func (cmd *measureSnapshotCmd) report(out io.Writer) error {
 		return fmt.Errorf("open %s: %w", cmd.Payload, err)
 	}
 	openedAt := time.Since(start)
+	curve.note("open")
 
 	// The probe positions are the same nine places every run asks about, and
 	// they are worked out before the sweep is timed: the sweep is meant to say
@@ -66,7 +71,9 @@ func (cmd *measureSnapshotCmd) report(out io.Writer) error {
 	}
 
 	start = time.Now()
-	sweeps, err := sweepSteps(opened, probes)
+	sweeps, err := sweepSteps(opened, probes, func(index int) {
+		curve.note(fmt.Sprintf("step-%d", index+1))
+	})
 	swept := time.Since(start)
 	if err != nil {
 		return err
@@ -83,9 +90,67 @@ func (cmd *measureSnapshotCmd) report(out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "open-ms=%.3f sweep-ms=%.3f peak-rss-kib=%d gomaxprocs=%d\n",
-		openedAt.Seconds()*1e3, swept.Seconds()*1e3, rss, runtime.GOMAXPROCS(0))
-	return err
+	if _, err = fmt.Fprintf(out, "open-ms=%.3f sweep-ms=%.3f peak-rss-kib=%d gomaxprocs=%d\n",
+		openedAt.Seconds()*1e3, swept.Seconds()*1e3, rss, runtime.GOMAXPROCS(0)); err != nil {
+		return err
+	}
+	return curve.write(out)
+}
+
+// heapCurve collects what the process still holds at each stage of a measurement,
+// for the one question the timings cannot answer: a payload of 0.83 MB inflates to
+// a whole body, which is then assembled into the samples of every step, so how much
+// is resident at the worst moment? It collects rather than prints because its
+// stages fall inside the sweep — lines written there would land in the middle of the
+// evidence a harness diffs between machines, and no two machines agree on a heap.
+// So the curve is written after the timings line, which keeps every line before it
+// the diffable evidence of issue #24 and keeps this run's own timings out of anyone's
+// report.
+type heapCurve struct {
+	wanted bool
+	stages []heapStage
+}
+
+// heapStage is one point on that curve, named for what had just happened to the
+// payload. The second-to-last stage of a whole-horizon sweep is the one to read
+// against the peak: its step was assembled while the planes it came from were still
+// held, and the next one lets them go, so between them the horizon stood in the
+// reader twice (issue #26).
+type heapStage struct {
+	stage     string
+	mebibytes float64
+}
+
+// note takes one reading, or does nothing at all when no curve was asked for: the
+// timed path must not pay a collection for numbers nobody prints. The collection is
+// part of the reading — a heap count without one would report what is merely waiting
+// to be collected as though it were retained.
+func (c *heapCurve) note(stage string) {
+	if !c.wanted {
+		return
+	}
+	runtime.GC()
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	c.stages = append(c.stages, heapStage{stage: stage, mebibytes: float64(stats.HeapAlloc) / (1 << 20)})
+}
+
+// write puts the curve below the line a reader who wants the kernel's answer already
+// stands at: `peak-rss-kib` above is the high-water mark of the whole process, and
+// these stages say what was resident when each part of the read finished.
+func (c *heapCurve) write(out io.Writer) error {
+	if !c.wanted {
+		return nil
+	}
+	if _, err := fmt.Fprintf(out, "heap-live %d stages, MiB still held after a collection:\n", len(c.stages)); err != nil {
+		return err
+	}
+	for _, one := range c.stages {
+		if _, err := fmt.Fprintf(out, "heap stage=%s mib=%.2f\n", one.stage, one.mebibytes); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // readPayload reads a whole payload, refusing one a snapshot reader could not
@@ -146,8 +211,11 @@ func (s stepSweep) line() string {
 // which is the work an evaluation cannot avoid: each step it reaches has to be
 // inflated and assembled once. What each step answered is reported in visit
 // order, so a plane that arrived differently on two machines shows up in that
-// step's own line rather than somewhere inside an aggregate.
-func sweepSteps(opened *snapshot.Snapshot, probes []probe) ([]stepSweep, error) {
+// step's own line rather than somewhere inside an aggregate. `afterStep`, when the
+// caller gave one, is called once the step's answers are in hand, which is where
+// the memory curve takes its reading — inside the timed span, because the moment it
+// wants to describe is inside that span.
+func sweepSteps(opened *snapshot.Snapshot, probes []probe, afterStep func(index int)) ([]stepSweep, error) {
 	steps := opened.Metadata().Steps
 	sweeps := make([]stepSweep, 0, len(steps))
 	for index, step := range steps {
@@ -166,6 +234,9 @@ func sweepSteps(opened *snapshot.Snapshot, probes []probe) ([]stepSweep, error) 
 				sampledRate{rateMMPerHour: sample.RateMMPerHour, available: sample.Available})
 		}
 		sweeps = append(sweeps, one)
+		if afterStep != nil {
+			afterStep(index)
+		}
 	}
 	return sweeps, nil
 }
