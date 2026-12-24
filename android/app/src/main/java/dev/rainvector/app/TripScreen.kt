@@ -34,7 +34,6 @@ import java.io.File
 import java.io.InputStream
 import java.time.Duration
 import java.time.Instant
-import java.time.ZoneOffset
 import kotlin.math.floor
 
 
@@ -580,9 +579,10 @@ fun coveragePhrase(metrics: TripMetrics): String {
     val share = String.format("%.1f", floor(metrics.coveragePercent * 10.0) / 10.0)
     val covered = formatDuration(metrics.coveredSeconds)
     val total = formatDuration(metrics.totalSeconds)
-    // Two durations that have come to read the same at whole-second
-    // resolution cannot be set beside each other as proof of a gap; the
-    // share is what still says how much of the trip was answered.
-    val where = if (covered == total) "$share% of the trip" else "$covered of $total"
-    return "$where covered — the numbers describe that part only"
+    // The share is the claim, because the durations arrive in whole seconds
+    // and two of them can read alike, or read as nothing at all, while a real
+    // portion of the trip was answered. Where they do differ they are worth
+    // showing, and named as approximate for exactly that rounding.
+    val where = if (covered == total) "" else " (about $covered of $total, to the nearest second)"
+    return "$share% of the trip covered$where — the numbers describe that part only"
 }

@@ -57,7 +57,9 @@ class ComparisonTextTest {
     @Test
     fun `a partial row qualifies every number on it`() {
         val line = candidateLine(candidate("2026-12-13T06:10:00Z", complete = false, rainMM = 0.2, coveragePercent = 45.8))
-        assertTrue(line, line.contains("5 min of 10 min 55 s covered"))
+        assertTrue(line, line.contains("45.8% of the trip covered"))
+        assertTrue("the durations are whole seconds, and are named as such: $line",
+            line.contains("about 5 min of 10 min 55 s, to the nearest second"))
         assertTrue("a partial depth must not read as a whole trip's: $line", line.contains("only"))
     }
 
@@ -69,7 +71,9 @@ class ComparisonTextTest {
         )
         assertFalse("a partial answer cannot claim a covered trip: $line",
             line.contains("all of the trip covered"))
-        assertTrue(line, line.contains("10 min 54 s of 10 min 55 s covered"))
+        assertFalse("rounding a partial up to a whole trip is the one mistake: $line", line.contains("100"))
+        assertTrue("the share is floored, whatever the locale writes after it: $line",
+            Regex("99[.,]9%").containsMatchIn(line))
     }
 
     @Test
@@ -98,10 +102,11 @@ class ComparisonTextTest {
     fun `a partial answer whose durations read alike still says how little it covers`() {
         val line = candidateLine(
             candidate("2026-12-13T06:10:00Z", complete = false, rainMM = 0.2, coveredSeconds = 600,
-                totalSeconds = 600, coveragePercent = 99.9),
+                totalSeconds = 600, coveragePercent = 99.96),
         )
-        assertFalse("10 min of 10 min proves nothing: $line", line.contains("min of"))
-        assertTrue(line, line.contains("99.9% of the trip covered"))
+        assertFalse("0 s of 1 s, or 10 min of 10 min, proves nothing: $line", line.contains("min of"))
+        assertFalse(line, line.contains("100"))
+        assertTrue("the share alone must carry the claim: $line", Regex("99[.,]9% of the trip").containsMatchIn(line))
     }
 
     @Test

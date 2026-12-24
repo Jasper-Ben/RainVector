@@ -368,12 +368,12 @@ func TestCompareDeparturesRefusesBadAsks(t *testing.T) {
 			"spacingSeconds": float64(30), "timedRoute": json.RawMessage(route),
 		}, "spacing"},
 		// Naming no interval is not the same ask as naming none: the first
-		// takes the proposed default (below), the second is the core's refusal,
+		// takes the proposed default (below), the second is refused outright,
 		// so the binding ranks no window the CLI would decline to rank.
 		{"an interval named as none", map[string]any{
 			"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-13T06:20:00Z",
 			"spacingSeconds": float64(0), "timedRoute": json.RawMessage(route),
-		}, "1m0s"},
+		}, "not a duration"},
 		{"a window wider than the work limit", map[string]any{
 			"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-16T06:00:00Z",
 			"spacingSeconds": float64(60), "timedRoute": json.RawMessage(route),
@@ -394,9 +394,31 @@ func TestCompareDeparturesRefusesBadAsks(t *testing.T) {
 	}
 }
 
-// TestCompareDeparturesSaysThereIsNothingInstalled yet: an empty directory is
-// an absence, and the answer says so instead of comparing an hour of departures
-// against nothing.
+// TestCompareDeparturesRefusesAnIntervalWithNothingInstalled keeps that refusal
+// independent of the cache: an ask no snapshot could rank is refused as the bad
+// ask it is, rather than answered as nothing being installed.
+func TestCompareDeparturesRefusesAnIntervalWithNothingInstalled(t *testing.T) {
+	dir := t.TempDir()
+	route, err := BuildTimedRoute([]byte(straightGPX), 1, 15, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, err := CompareDepartures(requestJSON(t, map[string]any{
+		"timedRoute":     json.RawMessage(route),
+		"dir":            dir,
+		"earliest":       "2026-12-13T06:00:00Z",
+		"latest":         "2026-12-13T07:00:00Z",
+		"spacingSeconds": float64(0),
+		"now":            "2026-12-13T06:00:00Z",
+	}))
+	if err == nil {
+		t.Fatalf("an unrankable ask was answered instead of refused: %v", answer)
+	}
+	if !strings.Contains(err.Error(), "spacing") {
+		t.Fatalf("refused for the wrong reason: %v", err)
+	}
+}
+
 // TestCompareDeparturesDefaultsAnIntervalNobodyNamed is the other half of that
 // distinction: nobody named an interval, so the proposed five minutes is what
 // the answer states it compared, and the candidates are the ones that interval
@@ -417,6 +439,9 @@ func TestCompareDeparturesDefaultsAnIntervalNobodyNamed(t *testing.T) {
 	}
 }
 
+// TestCompareDeparturesSaysThereIsNothingInstalled says what an empty directory
+// means yet: an absence, and the answer says so instead of comparing an hour of
+// departures against nothing.
 func TestCompareDeparturesSaysThereIsNothingInstalled(t *testing.T) {
 	answer := compareOf(t, map[string]any{
 		"dir":      t.TempDir(),

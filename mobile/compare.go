@@ -91,7 +91,11 @@ func CompareDepartures(request string) (string, error) {
 	options.Now = now
 	spacing := defaultSpacing
 	if req.SpacingSeconds != nil {
-		if *req.SpacingSeconds < 0 {
+		// Refused here rather than at the ranking so that the answer does not
+		// depend on whether a snapshot happens to be installed: a request
+		// nobody would rank is refused the same way with an empty cache as
+		// with a full one, not answered as "nothing installed".
+		if *req.SpacingSeconds <= 0 {
 			return "", fmt.Errorf("spacingSeconds %d is not a duration", *req.SpacingSeconds)
 		}
 		spacing = time.Duration(*req.SpacingSeconds) * time.Second
