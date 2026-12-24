@@ -46,6 +46,11 @@ data class UiState(
     val selectedSegment: Long = 0,
     val speedKMH: Double = 15.0,
     val useRecorded: Boolean = false,
+    // Has the traveler laid a hand on the clock at all? The screen shows a
+    // speed to anyone, but a screen nobody touched states no preference,
+    // and a saved route keeps a preference only if it was ever one
+    // (issue #16 story 10, "optionally with travel-time preferences").
+    val timingChosen: Boolean = false,
     val snapshot: SnapshotInfo? = null,
     val refresh: RefreshState = RefreshState.Idle,
     val result: TripResult? = null,
@@ -69,6 +74,11 @@ data class UiState(
     // departures (GLOSSARY "Saved route").
     val saved: List<SavedRouteInfo> = emptyList(),
     val savedName: String = "",
+    // Counted inside the state, like inputGeneration, so a listing's
+    // publication cannot pass its check and land after a save or a delete
+    // it knew nothing about: the check and the shelf ride the same
+    // compare-and-set.
+    val shelfGeneration: Long = 0,
 )
 
 /** One kept route as the store states it: a name, a segment and a clock. */
@@ -215,6 +225,13 @@ class TripViewModel(
     // different answers to tell a rendered row by.
     private val stamps = java.util.concurrent.atomic.AtomicLong()
 
+    /** What starting to read another file — picked or reopened — does to the state. */
+    private fun UiState.openingAnotherFile() = copy(
+        gpxBytes = null, segments = null, selectedSegment = 0, useRecorded = false, timingChosen = false,
+        timedRoute = null, error = null,
+        inputGeneration = inputGeneration + 1,
+    ).superseded()
+
     private val _state = MutableStateFlow(UiState(confirmed = gate.hostedConfirmed))
     val state: StateFlow<UiState> = _state
 
@@ -228,13 +245,7 @@ class TripViewModel(
      * when its bytes arrive, so two quick picks cannot finish out of order.
      * The returned token hands the read result back to exactly this pick.
      */
-    fun importStarted(): Long = _state.updateAndGet {
-        it.copy(
-            gpxBytes = null, segments = null, selectedSegment = 0, useRecorded = false,
-            timedRoute = null, error = null,
-            inputGeneration = it.inputGeneration + 1,
-        ).superseded()
-    }.inputGeneration
+    fun importStarted(): Long = _state.updateAndGet { it.openingAnotherFile() }.inputGeneration
 
     /** Import reads the picked bytes through the binding — no network. */
     fun imported(bytes: ByteArray, generation: Long) {
@@ -269,16 +280,26 @@ class TripViewModel(
     fun selectSegment(index: Long) {
         // Recorded timings belong to one segment; choosing another starts
         // from speed again rather than silently timing by timestamps the
-        // new segment may not carry (issue #14 criterion 2).
-        mutate { it.copy(selectedSegment = index, useRecorded = false, timedRoute = null).superseded() }
+        // new segment may not carry (issue #14 criterion 2) — and the
+        // abandoned recorded choice takes the saved preference with it.
+        // A speed the traveler typed still stands over any segment; the
+        // default speed on an untouched screen never was one to begin with.
+        mutate {
+            it.copy(
+                selectedSegment = index,
+                useRecorded = false,
+                timingChosen = it.timingChosen && !it.useRecorded,
+                timedRoute = null,
+            ).superseded()
+        }
     }
 
     fun setSpeed(kmh: Double) {
-        mutate { it.copy(speedKMH = kmh, useRecorded = false, timedRoute = null).superseded() }
+        mutate { it.copy(speedKMH = kmh, useRecorded = false, timingChosen = true, timedRoute = null).superseded() }
     }
 
     fun setUseRecorded(use: Boolean) {
-        mutate { it.copy(useRecorded = use, timedRoute = null).superseded() }
+        mutate { it.copy(useRecorded = use, timingChosen = true, timedRoute = null).superseded() }
     }
 
     fun setDeparture(at: String) {
@@ -538,12 +559,17 @@ class TripViewModel(
     /** Read the shelf. Like the weather status, a purely local listing. */
     fun refreshSaved() {
         scope.launch(io) {
+            // Counted on this thread, as late as it can be and still
+            // precede the disk read: the store may change between the
+            // listing's answer and its publication, and a change counted
+            // into the state retires the answer.
+            val shelf = _state.value.shelfGeneration
             try {
                 val answer = JSONObject(backend.listSavedRoutes(JSONObject().put("dir", routesDir).toString()))
                 val list = answer.optJSONArray("routes")
                 val saved = if (list == null) emptyList()
                     else (0 until list.length()).map { one -> savedRouteOf(list.getJSONObject(one)) }
-                _state.update { it.copy(saved = saved) }
+                _state.update { if (it.shelfGeneration != shelf) it else it.copy(saved = saved) }
             } catch (e: Exception) {
                 fail(e)
             }
@@ -576,15 +602,31 @@ class TripViewModel(
                     .put("name", name)
                     .put("gpxBase64", java.util.Base64.getEncoder().encodeToString(bytes))
                     .put("segment", current.selectedSegment)
-                if (current.useRecorded) request.put("recorded", true) else request.put("speedKMH", current.speedKMH)
+                // The preference is saved if there was one. A screen nobody
+                // touched has the default speed showing and no preference
+                // held: the route comes back with the clock still to be
+                // chosen, not with a preference the traveler never made.
+                if (current.timingChosen) {
+                    if (current.useRecorded) request.put("recorded", true) else request.put("speedKMH", current.speedKMH)
+                }
                 val saved = savedRouteOf(JSONObject(backend.saveRoute(request.toString())))
                 _state.update {
                     it.copy(
+                        shelfGeneration = it.shelfGeneration + 1,
                         saved = listOf(saved) + it.saved.filterNot { one -> one.id == saved.id },
-                        savedName = "",
+                        // The draft is cleared only if it is still the one
+                        // this save was made from: a name typed while the
+                        // save was on its way is a newer intent, not a copy
+                        // this save may overwrite.
+                        savedName = if (it.savedName.trim() == name) "" else it.savedName,
                         error = null,
                     )
                 }
+                // Then the whole shelf as the store now holds it: the merge
+                // above shows this save immediately, and this read is what
+                // makes the shelf say everything again rather than only
+                // what one action touched.
+                refreshSaved()
             } catch (e: Exception) {
                 fail(e)
             }
@@ -603,13 +645,7 @@ class TripViewModel(
         // The same opening an import gets: everything the screen was
         // answering for retires first, so a stale answer cannot publish
         // onto the reopened route.
-        val mine = _state.updateAndGet {
-            it.copy(
-                gpxBytes = null, segments = null, selectedSegment = 0, useRecorded = false,
-                timedRoute = null, error = null,
-                inputGeneration = it.inputGeneration + 1,
-            ).superseded()
-        }.inputGeneration
+        val mine = _state.updateAndGet { it.openingAnotherFile() }.inputGeneration
         scope.launch(io) {
             try {
                 val answer = JSONObject(
@@ -618,7 +654,7 @@ class TripViewModel(
                 val bytes = java.util.Base64.getDecoder().decode(answer.getString("gpxBase64"))
                 val segments = inspectSegments(backend.inspectGPX(bytes))
                 val segment = answer.getLong("segment")
-                val travel = answer.getString("travel")
+                val travel = answer.optString("travel")
                 val speed = answer.optDoubleOrNull("speedKMH")
                 _state.update {
                     if (it.inputGeneration != mine) it
@@ -628,6 +664,7 @@ class TripViewModel(
                         selectedSegment = if (segments.any { one -> one.index == segment }) segment else 0,
                         useRecorded = travel == "recorded",
                         speedKMH = if (travel == "speed" && speed != null) speed else it.speedKMH,
+                        timingChosen = travel.isNotEmpty(),
                     )
                 }
             } catch (e: Exception) {
@@ -646,7 +683,16 @@ class TripViewModel(
         scope.launch(io) {
             try {
                 backend.deleteSavedRoute(JSONObject().put("dir", routesDir).put("id", id).toString())
-                _state.update { it.copy(saved = it.saved.filterNot { one -> one.id == id }) }
+                // Counted into the state with the row taken away, so a
+                // listing still on its way from before this deletion
+                // cannot publish afterwards and put the row back.
+                _state.update {
+                    it.copy(
+                        shelfGeneration = it.shelfGeneration + 1,
+                        saved = it.saved.filterNot { one -> one.id == id },
+                    )
+                }
+                refreshSaved()
             } catch (e: Exception) {
                 fail(e)
             }
@@ -692,7 +738,7 @@ fun savedRouteOf(record: JSONObject) = SavedRouteInfo(
     name = record.getString("name"),
     savedAt = record.optString("savedAt"),
     segment = record.getLong("segment"),
-    travel = record.getString("travel"),
+    travel = record.optString("travel"),
     // A recorded route's record names no speed: absent, never zero.
     speedKMH = record.optDoubleOrNull("speedKMH"),
     summary = record.optString("summary"),

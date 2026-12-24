@@ -68,21 +68,7 @@ func TestImportEvaluateAndCompareMakeNoRequests(t *testing.T) {
 // have left.
 func workWithoutANetwork(t *testing.T, dir, gpxPath, address string) {
 	t.Helper()
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		t.Fatalf("this process cannot see which network interfaces it has, so it cannot claim to have none: %v", err)
-	}
-	for _, one := range interfaces {
-		if one.Flags&net.FlagLoopback == 0 {
-			t.Fatalf("a process meant to have no network holds the interface %s", one.Name)
-		}
-	}
-	// The one statement that bites: a listener the parent bound on every
-	// address, dialed at the closest address there is. Reaching it needs a
-	// route, and this namespace has none.
-	if _, err := net.DialTimeout("tcp", strings.TrimPrefix(strings.TrimPrefix(address, "https://"), "http://"), 2*time.Second); err == nil {
-		t.Fatalf("the cache at %s was reachable from a process meant to have no network", address)
-	}
+	assertNoWayOut(t, address)
 
 	gpx, err := os.ReadFile(gpxPath)
 	if err != nil {
@@ -129,5 +115,25 @@ func workWithoutANetwork(t *testing.T, dir, gpxPath, address string) {
 	}
 	if _, covered := answer["recommendation"]; !covered {
 		t.Fatalf("the offline comparison recommended nothing: %v", answer)
+	}
+}
+
+// assertNoWayOut is the proof every networkless re-exec runs on: no
+// interface beyond loopback, and a listener the parent bound on every
+// address unreachable when dialed at the closest address there is. Reaching
+// it would need a route, and this namespace has none.
+func assertNoWayOut(t *testing.T, address string) {
+	t.Helper()
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatalf("this process cannot see which network interfaces it has, so it cannot claim to have none: %v", err)
+	}
+	for _, one := range interfaces {
+		if one.Flags&net.FlagLoopback == 0 {
+			t.Fatalf("a process meant to have no network holds the interface %s", one.Name)
+		}
+	}
+	if _, err := net.DialTimeout("tcp", strings.TrimPrefix(strings.TrimPrefix(address, "https://"), "http://"), 2*time.Second); err == nil {
+		t.Fatalf("the cache at %s was reachable from a process meant to have no network", address)
 	}
 }

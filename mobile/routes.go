@@ -46,12 +46,11 @@ func InspectGPX(gpx []byte) (string, error) {
 		Segments []segmentReport `json:"segments"`
 	}{Segments: make([]segmentReport, 0, len(segments))}
 	for index, segment := range segments {
-		_, speedErr := segment.AtSpeed(1)
 		_, recordedErr := segment.AtRecordedTimes()
 		report.Segments = append(report.Segments, segmentReport{
 			Index:          int64(index + 1),
 			Summary:        segment.Summary(),
-			SpeedUsable:    speedErr == nil,
+			SpeedUsable:    segment.Length() > 0,
 			RecordedUsable: recordedErr == nil,
 		})
 	}
@@ -99,6 +98,25 @@ func BuildTimedRoute(gpx []byte, segment int64, speedKMH float64, recorded bool)
 	return string(raw), nil
 }
 
+// chosenSegment returns the segment whose 1-based number the traveler
+// named, and tells why there is no such segment if there is none.
+func chosenSegment(gpx []byte, segment int64) (route.Segment, error) {
+	if len(gpx) > maxGPXBytes {
+		return route.Segment{}, fmt.Errorf("the GPX file is %d bytes, larger than the %d byte limit", len(gpx), maxGPXBytes)
+	}
+	segments, err := route.FromGPX(gpx)
+	if err != nil {
+		return route.Segment{}, err
+	}
+	if segment < 1 {
+		return route.Segment{}, fmt.Errorf("segment %d: segments are numbered from 1", segment)
+	}
+	if int(segment) > len(segments) {
+		return route.Segment{}, fmt.Errorf("segment %d names a segment the file does not hold: it has %d", segment, len(segments))
+	}
+	return segments[segment-1], nil
+}
+
 // timeSegment is BuildTimedRoute's rule in one place: the picked file, one
 // chosen segment, and exactly one named clock, answered with the timed route
 // it builds and the summary of the segment it was read from. Saving a route
@@ -107,26 +125,16 @@ func BuildTimedRoute(gpx []byte, segment int64, speedKMH float64, recorded bool)
 // segment in words different from the listing it came from (issue #7's rule,
 // that nothing chooses or repairs for the traveler).
 func timeSegment(gpx []byte, segment int64, speedKMH float64, recorded bool) (timedRouteJSON, string, error) {
-	if len(gpx) > maxGPXBytes {
-		return timedRouteJSON{}, "", fmt.Errorf("the GPX file is %d bytes, larger than the %d byte limit", len(gpx), maxGPXBytes)
-	}
 	if speedKMH > 0 && recorded {
 		return timedRouteJSON{}, "", fmt.Errorf("speed and recorded timings are one timing each: name one, not both")
 	}
 	if speedKMH <= 0 && !recorded {
 		return timedRouteJSON{}, "", fmt.Errorf("name one timing: a speed in km/h, or recorded=true to reuse the travel times the file records")
 	}
-	segments, err := route.FromGPX(gpx)
+	one, err := chosenSegment(gpx, segment)
 	if err != nil {
 		return timedRouteJSON{}, "", err
 	}
-	if segment < 1 {
-		return timedRouteJSON{}, "", fmt.Errorf("segment %d: segments are numbered from 1", segment)
-	}
-	if int(segment) > len(segments) {
-		return timedRouteJSON{}, "", fmt.Errorf("segment %d names a segment the file does not hold: it has %d", segment, len(segments))
-	}
-	one := segments[segment-1]
 	var (
 		timed  forecast.TimedRoute
 		travel string

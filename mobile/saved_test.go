@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,22 +52,27 @@ func listTheSaved(t *testing.T, dir string) []map[string]any {
 	return routes
 }
 
-// recordFields is what a saved route states about itself: an identity, the
-// name the traveler chose, when it was put away, and the segment with the
-// clock that times it. Nothing else belongs to a saved route — above all no
-// departure, which is the promise that saving a route records no trip
-// (issue #1 stories 10 and 11, GLOSSARY "Saved route").
+// recordFields is what a saved route saved with a speed states about itself:
+// an identity, the name the traveler chose, when it was put away, and the
+// segment with the clock that times it. Nothing else belongs to a saved
+// route — above all no departure, which is the promise that saving a route
+// records no trip (issue #1 stories 10 and 11, GLOSSARY "Saved route"). A
+// route saved without a preference states the same list without the clock:
+// "optionally" means absent, not defaulted (issue #16 story 10).
 var recordFields = []string{"id", "name", "savedAt", "segment", "speedKMH", "summary", "travel"}
 
-func assertRecordFields(t *testing.T, record map[string]any, where string) {
+func assertRecordFields(t *testing.T, record map[string]any, where string, want ...string) {
 	t.Helper()
+	if want == nil {
+		want = recordFields
+	}
 	keys := make([]string, 0, len(record))
 	for key := range record {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	if got := strings.Join(keys, ","); got != strings.Join(recordFields, ",") {
-		t.Errorf("the %s states [%s], not [%s]: %v", where, got, strings.Join(recordFields, ","), record)
+	if got := strings.Join(keys, ","); got != strings.Join(want, ",") {
+		t.Errorf("the %s states [%s], not [%s]: %v", where, got, strings.Join(want, ","), record)
 	}
 }
 
@@ -200,18 +204,7 @@ func TestSavedRoutesMakeNoRequests(t *testing.T) {
 // was for.
 func saveAndDeleteWithoutANetwork(t *testing.T, store, gpxPath, weather, address string) {
 	t.Helper()
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		t.Fatalf("this process cannot see which network interfaces it has, so it cannot claim to have none: %v", err)
-	}
-	for _, one := range interfaces {
-		if one.Flags&net.FlagLoopback == 0 {
-			t.Fatalf("a process meant to have no network holds the interface %s", one.Name)
-		}
-	}
-	if _, err := net.DialTimeout("tcp", strings.TrimPrefix(strings.TrimPrefix(address, "https://"), "http://"), 2*time.Second); err == nil {
-		t.Fatalf("the cache at %s was reachable from a process meant to have no network", address)
-	}
+	assertNoWayOut(t, address)
 
 	gpx, err := os.ReadFile(gpxPath)
 	if err != nil {
@@ -226,6 +219,9 @@ func saveAndDeleteWithoutANetwork(t *testing.T, store, gpxPath, weather, address
 	id, _ := answerJSON(t, out)["id"].(string)
 	if id == "" {
 		t.Fatalf("the save answered without an identity: %s", out)
+	}
+	if listed := listTheSaved(t, store); len(listed) != 1 || listed[0]["id"] != id {
+		t.Fatalf("listing the shelf with no network saw %v", listed)
 	}
 	out, err = OpenSavedRoute(requestJSON(t, map[string]any{"dir": store, "id": id}))
 	if err != nil {
@@ -253,6 +249,36 @@ func saveAndDeleteWithoutANetwork(t *testing.T, store, gpxPath, weather, address
 	}
 	if _, err := DeleteSavedRoute(requestJSON(t, map[string]any{"dir": store, "id": id})); err != nil {
 		t.Fatalf("deleting a saved route with no network: %v", err)
+	}
+	if listed := listTheSaved(t, store); len(listed) != 0 {
+		t.Fatalf("after deleting, the shelf still listed %v", listed)
+	}
+}
+
+// TestSavedRoutesSweepInterruptedSaves is the deleting promise kept whole:
+// a save interrupted by a process killed mid-write leaves only the staging
+// name it was published from, and the next save or listing removes it. A
+// route copy the shelf cannot show would otherwise be one the traveler can
+// neither open nor delete (DESIGN.md 7.1).
+func TestSavedRoutesSweepInterruptedSaves(t *testing.T) {
+	routes := t.TempDir()
+	staging := filepath.Join(routes, ".0123456789abcdef.part")
+	if err := os.Mkdir(staging, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staging, "route.gpx"), []byte(straightGPX), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if listed := listTheSaved(t, routes); len(listed) != 0 {
+		t.Errorf("staging was listed as a saved route: %v", listed)
+	}
+	saveTheFixture(t, routes, "Real save")
+	if _, err := os.Stat(staging); !os.IsNotExist(err) {
+		t.Errorf("the next save left the interrupted one's copy behind: %v", err)
+	}
+	if listed := listTheSaved(t, routes); len(listed) != 1 || listed[0]["name"] != "Real save" {
+		t.Errorf("the shelf after the sweep reads %v", listed)
 	}
 }
 
@@ -403,4 +429,176 @@ func TestSaveRouteRoundTripsThroughTheStore(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(routes, id)); !os.IsNotExist(err) {
 		t.Errorf("the deleted route's copy is still on disk: %v", err)
 	}
+}
+
+// TestSaveRouteKeepsARouteWithoutAPreference: story 10's "optionally". A
+// save that names no clock stores the route alone — the record carries no
+// timing that could read as a preference the traveler never made — and
+// reopening returns the very bytes to be timed by whichever clock is named
+// when the route is finally used.
+func TestSaveRouteKeepsARouteWithoutAPreference(t *testing.T) {
+	routes := t.TempDir()
+	bareFields := []string{"id", "name", "savedAt", "segment", "summary"}
+
+	out, err := SaveRoute(requestJSON(t, map[string]any{
+		"dir":       routes,
+		"name":      "Someday",
+		"gpxBase64": base64.StdEncoding.EncodeToString([]byte(straightGPX)),
+		"segment":   1,
+	}))
+	if err != nil {
+		t.Fatalf("SaveRoute naming no timing: %v", err)
+	}
+	saved := answerJSON(t, out)
+	assertRecordFields(t, saved, "save naming no timing", bareFields...)
+	if saved["travel"] != nil || saved["speedKMH"] != nil {
+		t.Errorf("a save naming no timing stored a clock anyway: %v", saved)
+	}
+	// A screen showing its default speed and a recording toggle nobody
+	// touched is the same case when the explicit false arrives: nothing was
+	// chosen, and nothing was chosen is stored as absence, not as "false".
+	if out, err = SaveRoute(requestJSON(t, map[string]any{
+		"dir":       routes,
+		"name":      "Also someday",
+		"gpxBase64": base64.StdEncoding.EncodeToString([]byte(straightGPX)),
+		"segment":   1,
+		"recorded":  false,
+	})); err != nil {
+		t.Fatalf("SaveRoute with recorded=false: %v", err)
+	} else {
+		assertRecordFields(t, answerJSON(t, out), "save with recorded=false", bareFields...)
+	}
+
+	opened, err := OpenSavedRoute(requestJSON(t, map[string]any{"dir": routes, "id": saved["id"]}))
+	if err != nil {
+		t.Fatalf("OpenSavedRoute: %v", err)
+	}
+	open := answerJSON(t, opened)
+	raw, err := base64.StdEncoding.DecodeString(open["gpxBase64"].(string))
+	if err != nil || string(raw) != straightGPX {
+		t.Errorf("reopening returned GPX other than what was saved (err %v):\n%s", err, raw)
+	}
+	assertRecordFields(t, withoutKey(open, "gpxBase64"), "opening", bareFields...)
+
+	// The clock the route never had is named at the timing call instead —
+	// the ordinary BuildTimedRoute over the reopened bytes.
+	timed, err := BuildTimedRoute(raw, 1, 30, false)
+	if err != nil {
+		t.Fatalf("timing the reopened route at the clock chosen at use: %v", err)
+	}
+	if !strings.Contains(timed, `"travel":"speed"`) {
+		t.Errorf("the reopened route timed as something other than a speed: %s", timed)
+	}
+
+	// What must still be refused is what was always refused: a segment the
+	// file does not hold, a name that is not a name, a speed that is not a
+	// speed.
+	if _, err := SaveRoute(requestJSON(t, map[string]any{
+		"dir":       routes,
+		"name":      "Nowhere",
+		"gpxBase64": base64.StdEncoding.EncodeToString([]byte(straightGPX)),
+		"segment":   9,
+	})); err == nil || !strings.Contains(err.Error(), "segment 9") {
+		t.Errorf("a clockless save of segment 9 answered %v", err)
+	}
+	if _, err := SaveRoute(requestJSON(t, map[string]any{
+		"dir":       routes,
+		"name":      "Nothing",
+		"gpxBase64": base64.StdEncoding.EncodeToString([]byte(straightGPX)),
+		"segment":   1,
+		"speedKMH":  0.0,
+	})); err == nil || !strings.Contains(err.Error(), "not a speed") {
+		t.Errorf("a save naming speedKMH 0 answered %v", err)
+	}
+	// A segment no clock could ever run is not kept "for reuse" without a
+	// named clock: the keep would promise a trip that can never happen.
+	// (With a clock named, the ordinary timing rule already refuses it.)
+	if _, err := SaveRoute(requestJSON(t, map[string]any{
+		"dir":       routes,
+		"name":      "Dot",
+		"gpxBase64": base64.StdEncoding.EncodeToString([]byte(singlePointGPX)),
+		"segment":   1,
+	})); err == nil || !strings.Contains(err.Error(), "can time this segment") {
+		t.Errorf("a clockless save of a segment no clock can run answered %v", err)
+	}
+	// A journey is a journey however fine the step: a step one ten
+	// trillionth of a degree wide is 4ns of travel at 0.1 km/h and a
+	// rounding to nothing at 1, and the clockless keep must not turn on
+	// what one probe speed rounds to.
+	if timed, err := BuildTimedRoute([]byte(hairStepGPX), 1, 1, false); err == nil {
+		t.Fatalf("the probe speed stopped rounding the hair step to nothing, so the case below proves nothing: %s", timed)
+	}
+	if _, err := SaveRoute(requestJSON(t, map[string]any{
+		"dir":       routes,
+		"name":      "Hair",
+		"gpxBase64": base64.StdEncoding.EncodeToString([]byte(hairStepGPX)),
+		"segment":   1,
+	})); err != nil {
+		t.Errorf("a clockless save of a journey by a hair answered %v", err)
+	}
+	// And the listing says the same thing the keep acted on: usable, the
+	// way it has always been usable, rounding be damned.
+	listed, err := InspectGPX([]byte(hairStepGPX))
+	if err != nil {
+		t.Fatalf("InspectGPX: %v", err)
+	}
+	if !strings.Contains(listed, `"speedUsable":true`) {
+		t.Errorf("the listing asked a probe speed instead of the geometry: %s", listed)
+	}
+	// The far edge of the same line: positions distinguishable to a
+	// float64 whose distance underflows to nothing are not a journey. The
+	// listing says unusable and the clockless keep refuses — both asking
+	// the distance, neither guessing from the positions.
+	if listed, err := InspectGPX([]byte(underflowGPX)); err != nil {
+		t.Fatalf("InspectGPX: %v", err)
+	} else if strings.Contains(listed, `"speedUsable":true`) {
+		t.Errorf("the listing called an underflowing step usable: %s", listed)
+	}
+	if _, err := SaveRoute(requestJSON(t, map[string]any{
+		"dir":       routes,
+		"name":      "Mirage",
+		"gpxBase64": base64.StdEncoding.EncodeToString([]byte(underflowGPX)),
+		"segment":   1,
+	})); err == nil || !strings.Contains(err.Error(), "can time this segment") {
+		t.Errorf("a clockless keep of an underflowing step answered %v", err)
+	}
+}
+
+// hairStepGPX is a journey two float steps wide: real, positive, and gone
+// to a zero duration at 1 km/h.
+const hairStepGPX = `<?xml version="1.0"?>
+<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk><trkseg>
+    <trkpt lat="0" lon="5.18"/>
+    <trkpt lat="0.000000000000001" lon="5.18"/>
+  </trkseg></trk>
+</gpx>`
+
+// underflowGPX is a route whose step is too fine for the sphere's
+// arithmetic: distinguishable positions, zero distance.
+const underflowGPX = `<?xml version="1.0"?>
+<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk><trkseg>
+    <trkpt lat="0" lon="5.18"/>
+    <trkpt lat="1e-200" lon="5.18"/>
+  </trkseg></trk>
+</gpx>`
+
+// singlePointGPX is a route that goes nowhere: one point, so no clock,
+// recorded or steady, has anything to time.
+const singlePointGPX = `<?xml version="1.0"?>
+<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk><trkseg>
+    <trkpt lat="52.10" lon="5.18"/>
+  </trkseg></trk>
+</gpx>`
+
+func withoutKey(record map[string]any, key string) map[string]any {
+	rest := make(map[string]any, len(record)-1)
+	for k, v := range record {
+		if k != key {
+			rest[k] = v
+		}
+	}
+	return rest
 }

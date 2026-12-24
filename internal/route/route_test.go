@@ -65,6 +65,33 @@ const equatorGPX = `<?xml version="1.0"?>
   </trkseg></trk>
 </gpx>`
 
+// TestLengthIsTheStepsSpeedTimes pins that Length and AtSpeed measure the
+// same journey: a degree of equator has the sphere's length, positions
+// written a float64 apart but a great circle short of any metre underflow
+// to nothing — and no speed, however slow, moves along nothing.
+func TestLengthIsTheStepsSpeedTimes(t *testing.T) {
+	segments, err := route.FromGPX([]byte(equatorGPX))
+	if err != nil {
+		t.Fatalf("FromGPX: %v", err)
+	}
+	if got := segments[0].Length(); got < 111194 || got > 111196 {
+		t.Errorf("one degree of equator measured %v metres, not the sphere's 111 195", got)
+	}
+	underflow := route.Segment{Points: []route.Point{
+		{Position: forecast.Coordinate{Latitude: 0, Longitude: 5.18}},
+		{Position: forecast.Coordinate{Latitude: 1e-200, Longitude: 5.18}},
+	}}
+	if got := underflow.Length(); got != 0 {
+		t.Errorf("a step no distance can see measured %v metres", got)
+	}
+	if _, err := underflow.AtSpeed(0.0000001); err == nil {
+		t.Errorf("a speed moved along a segment Length calls nothing")
+	}
+	if got := (route.Segment{Points: nil}).Length(); got != 0 {
+		t.Errorf("an empty segment measured %v metres", got)
+	}
+}
+
 // TestSpeedTimingFromGPX times one degree of equator at a steady 10 m/s
 // against the literal great-circle distance, so the expectation is the
 // sphere's geometry, not a second copy of the implementation.

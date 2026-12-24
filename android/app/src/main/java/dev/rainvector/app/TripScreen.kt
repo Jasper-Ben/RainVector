@@ -328,7 +328,13 @@ fun SavedRoutesCard(
                         Text(route.name, fontWeight = FontWeight.Bold)
                         Text(
                             route.summary + " — segment ${route.segment}, " +
-                                if (route.travel == "recorded") "recorded timings" else "${route.speedKMH} km/h",
+                                when (route.travel) {
+                                    "recorded" -> "recorded timings"
+                                    "speed" -> "${route.speedKMH} km/h"
+                                    // A route saved without a preference says so,
+                                    // rather than wearing the screen's default.
+                                    else -> "clock chosen when used"
+                                },
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -351,7 +357,7 @@ fun SavedRoutesCard(
             }
             Text(
                 "Saving, opening and deleting contact nothing: they read and write " +
-                    "this device's own store, outside any backup.",
+                    "this device's own store, excluded from cloud backup.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }

@@ -210,6 +210,20 @@ func refuseTrailingContent(decoder *xml.Decoder) error {
 	}
 }
 
+// Length is the segment's ground distance in metres: the very steps AtSpeed
+// accumulates, so a segment of no length is one no speed moves along, however
+// its positions are written — even positions whose difference a float64
+// cannot see.
+func (s Segment) Length() float64 {
+	var travelled float64
+	for i := range s.Points {
+		if i > 0 {
+			travelled += metresFrom(s.Points[i-1], s.Points[i])
+		}
+	}
+	return travelled
+}
+
 // AtSpeed times the segment at a steady ground speed in km/h: every position is
 // reached when the cumulative great-circle distance says so. This is the
 // timing for a file whose own timestamps are missing or unusable, and the one

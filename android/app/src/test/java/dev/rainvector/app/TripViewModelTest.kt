@@ -5,6 +5,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.StandardTestDispatcher
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -59,7 +61,11 @@ class TripViewModelTest {
         // reading was replaced underneath it.
         var failCompare = false
         // The store's shelf, one record, and an opening whose bytes are the
-        // bytes an import would have carried ("gpx", base64'd).
+        // bytes an import would have carried ("gpx", base64'd). The hooks
+        // fire while a call is on its way, which is how the shelf races the
+        // screen: the store changes after the read, before the publication.
+        var onList: (() -> Unit)? = null
+        var onSave: (() -> Unit)? = null
         var savedList = """{"routes":[]}"""
         var savedRecord = """{"id":"0123456789abcdef","name":"Commute","savedAt":"2026-12-24T00:00:00Z",
             "segment":2,"travel":"recorded","summary":"2 points, recorded 11m0s"}"""
@@ -77,11 +83,54 @@ class TripViewModelTest {
         }
         override fun snapshotStatus(request: String): String { calls += "status"; return status }
         override fun refreshFromCache(request: String): String { calls += "refresh($request)"; return refresh }
-        override fun saveRoute(request: String): String { calls += "save($request)"; return savedRecord }
-        override fun listSavedRoutes(request: String): String { calls += "listSaved"; return savedList }
+        override fun saveRoute(request: String): String {
+            calls += "save($request)"; onSave?.invoke()
+            // The fake is a store, not a script: the record it answers
+            // with says what the save asked to keep — including no clock —
+            // and a delete takes the row off, so a listing that reads
+            // "after" an action says what really holds then.
+            val asked = JSONObject(request)
+            val reply = JSONObject()
+                .put("id", "0123456789abcdef")
+                .put("name", asked.getString("name"))
+                .put("savedAt", "2026-12-24T00:00:00Z")
+                .put("segment", asked.getLong("segment"))
+                .put("summary", "2 points, 2.73 km")
+            if (asked.has("speedKMH")) reply.put("travel", "speed").put("speedKMH", asked.get("speedKMH"))
+            if (asked.optBoolean("recorded")) reply.put("travel", "recorded")
+            savedRecord = reply.toString()
+            editListed { next, kept -> next.put(JSONObject(savedRecord)); kept.forEach { if (it.getString("id") != "0123456789abcdef") next.put(it) } }
+            return savedRecord
+        }
+        override fun listSavedRoutes(request: String): String {
+            calls += "listSaved"
+            // What the store held when the read began — the hook that
+            // races the read must not silently improve the answer it
+            // carries back.
+            val read = savedList
+            onList?.invoke()
+            return read
+        }
         override fun openSavedRoute(request: String): String { calls += "openSaved($request)"; return openResult }
         override fun deleteSavedRoute(request: String): String {
-            calls += "deleteSaved($request)"; return """{"id":"0123456789abcdef","name":"Commute"}""" }
+            calls += "deleteSaved($request)"
+            val id = JSONObject(request).getString("id")
+            var removed = ""
+            editListed { next, kept ->
+                kept.forEach { row ->
+                    if (row.getString("id") != id) next.put(row) else removed = row.getString("name")
+                }
+            }
+            return JSONObject().put("id", id).put("name", removed).toString()
+        }
+
+        private fun editListed(edit: (JSONArray, List<JSONObject>) -> Unit) {
+            val held = (0 until JSONObject(savedList).getJSONArray("routes").length())
+                .map { JSONObject(savedList).getJSONArray("routes").getJSONObject(it) }
+            val next = JSONArray()
+            edit(next, held)
+            savedList = JSONObject().put("routes", next).toString()
+        }
     }
 
     class Gate(override var hostedConfirmed: Boolean = false) : ConfirmationGate
@@ -561,6 +610,73 @@ class TripViewModelTest {
     }
 
     @Test
+    fun `a save with a clock nobody touched keeps the route without a preference`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            // The speed field and the recorded switch stand as the screen
+            // left them. A preference that was never made cannot be one the
+            // route comes back wearing (issue #16 story 10, "optionally").
+            model.setSavedName("Someday")
+            model.saveRoute()
+            runCurrent()
+            val saved = fake.calls.filter { it.startsWith("save(") }
+            assertEquals(1, saved.size)
+            assertFalse("a screen nobody touched names no speed", saved[0].contains("speedKMH"))
+            assertFalse("a screen nobody touched names no recorded clock", saved[0].contains("recorded"))
+            assertEquals(listOf("Someday"), model.state.value.saved.map { it.name })
+            assertNull(model.state.value.error)
+        }
+    }
+
+    @Test
+    fun `a reopened route without a preference leaves the screen clock alone`() {
+        val fake = Fake()
+        fake.openResult = """{"id":"0123456789abcdef","name":"Someday","savedAt":"2026-12-24T00:00:00Z",
+            "segment":1,"summary":"2 points, 2.73 km","gpxBase64":"Z3B4"}"""
+        viewModel(fake, Gate()) { model, _ ->
+            model.setSpeed(9.0)
+            model.openSaved("0123456789abcdef")
+            runCurrent()
+            assertNull(model.state.value.error)
+            assertEquals(9.0, model.state.value.speedKMH, 0.0)
+            assertFalse("a route with no stored preference chooses no clock for the traveler",
+                model.state.value.useRecorded)
+            // Saving from that screen is again a save without a preference.
+            model.setSavedName("Someday")
+            model.saveRoute()
+            runCurrent()
+            val second = fake.calls.filter { it.startsWith("save(") }.last()
+            assertFalse("reopening a preference-less route made the shown speed a preference",
+                second.contains("speedKMH"))
+        }
+    }
+
+    @Test
+    fun `choosing recorded and then another segment saves neither clock`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.setUseRecorded(true)
+            model.selectSegment(2)
+            model.setSavedName("Shifted")
+            model.saveRoute()
+            runCurrent()
+            val saved = fake.calls.filter { it.startsWith("save(") }
+            assertEquals(1, saved.size)
+            assertFalse("the abandoned recorded choice is not a preference",
+                saved[0].contains("recorded"))
+            assertFalse("the speed the screen still shows was never typed as one",
+                saved[0].contains("speedKMH"))
+            assertEquals(listOf("Shifted"), model.state.value.saved.map { it.name })
+        }
+    }
+
+    @Test
     fun `an unsaved import is never written to the store`() {
         val fake = Fake()
         viewModel(fake, Gate()) { model, _ ->
@@ -615,6 +731,59 @@ class TripViewModelTest {
                 model.state.value.result)
             assertFalse("a deletion contacts nothing", fake.calls.any { it.startsWith("refresh") })
             assertFalse(fake.calls.any { it.startsWith("save(") })
+        }
+    }
+
+    @Test
+    fun `a stale shelf read cannot resurrect a deleted route`() {
+        val fake = Fake()
+        fake.savedList = """{"routes":[{"id":"0123456789abcdef","name":"Commute","savedAt":"2026-12-24T00:00:00Z",
+            "segment":1,"travel":"speed","speedKMH":15.0,"summary":"2 points, 2.73 km"}]}"""
+        viewModel(fake, Gate()) { model, _ ->
+            var fired = false
+            fake.onList = {
+                // The deletion lands after the listing's bytes were read
+                // and before they publish — the ordering the shelf cannot
+                // see coming, on a shelf that has no snapshot counter.
+                if (!fired) {
+                    fired = true
+                    model.deleteSaved("0123456789abcdef")
+                    // Running the deletion to its end here leaves the
+                    // stale read holding a row the store no longer has,
+                    // free to publish last — after the delete's answer
+                    // and after the corrective read it queued. Without
+                    // the version check the final shelf would carry that
+                    // row, which is exactly what this test is for.
+                    runCurrent()
+                }
+            }
+            model.refreshSaved()
+            runCurrent()
+            assertEquals("a stale listing must not leave a deleted row on the shelf",
+                0, model.state.value.saved.size)
+        }
+    }
+
+    @Test
+    fun `a completed save clears only the name it was made from`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.setSavedName("First")
+            var fired = false
+            fake.onSave = {
+                if (!fired) {
+                    fired = true
+                    model.setSavedName("Second")
+                }
+            }
+            model.saveRoute()
+            runCurrent()
+            assertEquals(1, model.state.value.saved.size)
+            assertEquals("a name typed while the save was on its way is the traveler's, not this save's to clear",
+                "Second", model.state.value.savedName)
         }
     }
 

@@ -26,9 +26,9 @@
 // the file's raw bytes, and BuildTimedRoute primitives plus the file; their
 // answers are JSON strings for the app to round-trip. The saved-route calls
 // are the binding's only file writes, and they touch one directory they are
-// handed — the app's private store, where a kept route's segment, clock and
-// bytes wait for reopening with no departure and no weather source among
-// them (issue #16). gomobile hands no
+// handed — the app's private store, where a kept route's segment, its bytes,
+// and any clock it was saved with wait for reopening, with no departure and
+// no weather source among them (issue #16). gomobile hands no
 // cancellable context across this boundary: every call runs synchronously to
 // completion on the caller's thread (the app calls from a worker), and no
 // call waits on anything slower than local disk — RefreshFromCache alone
