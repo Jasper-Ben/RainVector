@@ -22,15 +22,16 @@ const (
 	offlineAddressEnv   = "RAINVECTOR_MOBILE_OFFLINE_ADDRESS"
 )
 
-// TestImportAndEvaluateMakeNoRequests is issue #14 criterion 4 in the shape
-// Go can prove on this machine: after an explicit refresh, importing the GPX,
-// choosing its segment and timing, and evaluating the trip all run to a full
-// answer in a process with no route to anywhere — the same claim that will
-// later be repeated on a Google-free device with the network switched off
-// (#21), verified here where no device can be blamed for a failure.
-func TestImportAndEvaluateMakeNoRequests(t *testing.T) {
+// TestImportEvaluateAndCompareMakeNoRequests is issue #14 criterion 4 and
+// issue #15 criterion 4 in the shape Go can prove on this machine: after an
+// explicit refresh, importing the GPX, choosing its segment and timing,
+// evaluating one trip and comparing a whole departure window all run to a
+// full answer in a process with no route to anywhere — the same claim that
+// will later be repeated on a Google-free device with the network switched
+// off (#21), verified here where no device can be blamed for a failure.
+func TestImportEvaluateAndCompareMakeNoRequests(t *testing.T) {
 	if dir := os.Getenv(offlineDirectoryEnv); dir != "" {
-		evaluateWithoutANetwork(t, dir, os.Getenv(offlineGPXEnv), os.Getenv(offlineAddressEnv))
+		workWithoutANetwork(t, dir, os.Getenv(offlineGPXEnv), os.Getenv(offlineAddressEnv))
 		return
 	}
 	if out, err := exec.Command("unshare", "--map-root-user", "--net", "--", "true").CombinedOutput(); err != nil {
@@ -61,10 +62,11 @@ func TestImportAndEvaluateMakeNoRequests(t *testing.T) {
 	}
 }
 
-// evaluateWithoutANetwork is what the child does: prove it really has no way
-// out, then pick the file, time it and evaluate the trip — an answer, not an
-// error, and no request that could have left.
-func evaluateWithoutANetwork(t *testing.T, dir, gpxPath, address string) {
+// workWithoutANetwork is what the child does: prove it really has no way out,
+// then pick the file, time it, evaluate the trip and compare a window of
+// departures — an answer each time, never an error, and no request that could
+// have left.
+func workWithoutANetwork(t *testing.T, dir, gpxPath, address string) {
 	t.Helper()
 	interfaces, err := net.Interfaces()
 	if err != nil {
@@ -104,5 +106,28 @@ func evaluateWithoutANetwork(t *testing.T, dir, gpxPath, address string) {
 	}
 	if answer := answerJSON(t, out); answer["estimate"] != true || answer["complete"] != true {
 		t.Fatalf("the offline answer is not the online answer: %v", answer)
+	}
+	// A comparison is the same claim times many: every candidate of a window
+	// is answered from the bytes already on the disk, and the ranking is
+	// computed, not fetched.
+	comparison, err := CompareDepartures(requestJSON(t, map[string]any{
+		"timedRoute": json.RawMessage(route),
+		"dir":        dir,
+		"earliest":   "2026-12-13T06:00:00Z",
+		"latest":     "2026-12-13T06:20:00Z",
+		"now":        "2026-12-13T06:00:00Z",
+	}))
+	if err != nil {
+		t.Fatalf("comparing departures with no network: %v\n%s", err, comparison)
+	}
+	answer := answerJSON(t, comparison)
+	if answer["installed"] != true {
+		t.Fatalf("the offline comparison denies there is a snapshot: %v", answer)
+	}
+	if candidates, ok := answer["candidates"].([]any); !ok || len(candidates) != 5 {
+		t.Fatalf("the offline comparison listed %v candidates, want 5: %v", answer["candidates"], answer)
+	}
+	if _, covered := answer["recommendation"]; !covered {
+		t.Fatalf("the offline comparison recommended nothing: %v", answer)
 	}
 }

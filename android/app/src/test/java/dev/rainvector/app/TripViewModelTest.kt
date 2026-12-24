@@ -8,6 +8,37 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.Assert.*
 import org.junit.Test
 
+    // One comparison as the binding states it: two wholly covered
+// candidates, one whose trip outlived the forecast, one the forecast
+// never spoke for, and the second of the covered pair as the winner —
+// so a test can tell a row apart from its neighbour by the numbers a
+// traveler would decide on, not by position.
+private val comparisonAnswer = """
+    {"installed":true,"earliest":"2026-12-13T06:00:00Z","latest":"2026-12-13T06:20:00Z",
+     "spacingSeconds":300,"travelSeconds":655,"travel":"speed","covered":2,
+     "reference":"2026-12-13T06:00:00Z","ageSeconds":0,"stale":false,"staleAfterSeconds":900,
+     "validFrom":"2026-12-13T06:00:00Z","validTo":"2026-12-13T08:00:00Z",
+     "measuredFrom":"2026-12-13T05:55:00Z","measuredTo":"2026-12-13T06:00:00Z",
+     "provenance":["forecast: KNMI"],
+     "candidates":[
+        {"departure":"2026-12-13T06:00:00Z","estimate":true,"complete":true,"rainMM":0.4,
+         "wetSeconds":120,"peakMMPerHour":2.5,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0},
+        {"departure":"2026-12-13T06:05:00Z","estimate":true,"complete":true,"rainMM":0.1,
+         "wetSeconds":60,"peakMMPerHour":1.0,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0},
+        {"departure":"2026-12-13T06:10:00Z","estimate":true,"complete":false,"rainMM":0.2,
+         "wetSeconds":30,"peakMMPerHour":0.8,"coveredSeconds":300,"totalSeconds":655,"coveragePercent":45.8},
+        {"departure":"2026-12-13T06:15:00Z","estimate":false,"complete":false,
+         "coveredSeconds":0,"totalSeconds":655,"coveragePercent":0.0,
+         "noEstimateReason":"the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride"}],
+     "recommendation":{"departure":"2026-12-13T06:05:00Z","estimate":true,"complete":true,"rainMM":0.1,
+         "wetSeconds":60,"peakMMPerHour":1.0,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0,
+         "timeline":[
+            {"fromNanos":0,"toNanos":600000000000,"fromMetres":0.0,"toMetres":2500.0,
+             "state":"dry","rainMM":0.0,"peakMMPerHour":0.0},
+            {"fromNanos":600000000000,"toNanos":655000000000,"fromMetres":2500.0,"toMetres":2732.0,
+             "state":"wet","rainMM":0.1,"peakMMPerHour":1.0}]}}
+""".trimIndent()
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class TripViewModelTest {
     class Fake : RainvectorBackend {
@@ -23,17 +54,27 @@ class TripViewModelTest {
             "measuredFrom":"2026-12-13T05:55:00Z","measuredTo":"2026-12-13T06:00:00Z","provenance":["forecast: KNMI"]}"""
         var status = """{"installed":false}"""
         var refresh = """{"status":"refreshed"}"""
+        var compare = comparisonAnswer
+        // Makes a comparison call fail the way one does when the cache it was
+        // reading was replaced underneath it.
+        var failCompare = false
 
         override fun inspectGPX(gpx: ByteArray): String { calls += "inspect"; return inspect }
         override fun buildTimedRoute(gpx: ByteArray, segment: Long, speedKMH: Double, recorded: Boolean): String {
             calls += "timed(segment=$segment,speed=$speedKMH,recorded=$recorded)"; return timed
         }
         override fun evaluateTrip(request: String): String { calls += "evaluate($request)"; return evaluate }
+        override fun compareDepartures(request: String): String {
+            calls += "compare($request)"
+            if (failCompare) throw IllegalStateException("the cache was replaced while the answer was on its way")
+            return compare
+        }
         override fun snapshotStatus(request: String): String { calls += "status"; return status }
         override fun refreshFromCache(request: String): String { calls += "refresh($request)"; return refresh }
     }
 
     class Gate(override var hostedConfirmed: Boolean = false) : ConfirmationGate
+
 
     private fun viewModel(fake: Fake, gate: Gate, body: suspend kotlinx.coroutines.test.TestScope.(TripViewModel, Fake) -> Unit) {
         val dispatcher = StandardTestDispatcher()
@@ -152,15 +193,348 @@ class TripViewModelTest {
             model.evaluate()
             runCurrent()
             val result = model.state.value.result!!
-            assertFalse(result.estimate)
-            assertNull(result.rainMM)
-            assertTrue(result.noEstimateReason!!.contains("dry"))
+            assertFalse(result.metrics.estimate)
+            assertNull(result.metrics.rainMM)
+            assertTrue(result.metrics.noEstimateReason!!.contains("dry"))
 
             fake.evaluate = """{"installed":false}"""
             model.evaluate()
             runCurrent()
             assertNull(model.state.value.result)
             assertTrue(model.state.value.error!!.contains("Refresh"))
+        }
+    }
+
+    /** Import, choose the segment and name a window, in that order. */
+    private suspend fun kotlinx.coroutines.test.TestScope.withWindow(model: TripViewModel) {
+        model.imported("gpx".toByteArray(), model.importStarted())
+        runCurrent()
+        model.selectSegment(1)
+        model.setEarliest("2026-12-13T06:00:00Z")
+        model.setLatest("2026-12-13T06:20:00Z")
+    }
+
+    @Test
+    fun `the window and its spacing are what the comparison is asked about`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.setSpacing(15)
+            model.compare()
+            runCurrent()
+            val asked = fake.calls.filter { it.startsWith("compare") }
+            assertEquals(1, asked.size)
+            assertTrue("both endpoints must reach the comparison",
+                asked[0].contains("2026-12-13T06:00:00Z") && asked[0].contains("2026-12-13T06:20:00Z"))
+            assertTrue("the spacing the traveler named must be the spacing asked for",
+                asked[0].contains("\"spacingSeconds\":900"))
+            assertFalse("a comparison must not name a cache", asked[0].contains("base"))
+            assertFalse("comparing departures never refreshes", fake.calls.any { it.startsWith("refresh") })
+        }
+    }
+
+    @Test
+    fun `a comparison lists every candidate with its own coverage`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            val comparison = model.state.value.comparison!!
+            assertEquals(4, comparison.candidates.size)
+            assertEquals(2, comparison.covered)
+            assertEquals("2026-12-13T06:05:00Z", comparison.recommendation?.departure)
+            assertTrue(comparison.candidates[0].metrics.complete)
+            assertFalse("a candidate whose trip outlived the forecast is not fully covered",
+                comparison.candidates[2].metrics.complete)
+            assertTrue(comparison.candidates[2].metrics.coveragePercent < 100.0)
+            assertFalse("a candidate the forecast never spoke for has no estimate",
+                comparison.candidates[3].metrics.estimate)
+            assertNull("missing weather is not zero rain", comparison.candidates[3].metrics.rainMM)
+            assertEquals("2026-12-13T06:00:00Z", comparison.earliest)
+            assertEquals("2026-12-13T06:20:00Z", comparison.latest)
+            assertEquals(655L, comparison.travelSeconds)
+        }
+    }
+
+    @Test
+    fun `the recommendation says where its trip is wet`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            val timeline = model.state.value.comparison!!.recommendation!!.timeline
+            assertEquals(listOf("dry", "wet"), timeline.map { it.state })
+            assertEquals(655_000_000_000L, timeline.last().toNanos)
+            assertEquals(0L, timeline.first().fromNanos)
+            assertTrue(timeline[1].toMetres > timeline[1].fromMetres)
+        }
+    }
+
+    @Test
+    fun `nothing fully covered is explained rather than ranked`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            fake.compare = fake.compare
+                .replace("\"covered\":2", "\"covered\":0")
+                .replace("\"recommendation\":", "\"noRecommendationReason\":\"every candidate has travel time the forecast cannot speak for, which is not evidence of a dry ride\",\"unused\":")
+            model.compare()
+            runCurrent()
+            val comparison = model.state.value.comparison!!
+            assertNull("a window with no covered candidate recommended one", comparison.recommendation)
+            assertTrue(comparison.noRecommendationReason!!.contains("dry"))
+            assertEquals(0, comparison.covered)
+        }
+    }
+
+    @Test
+    fun `a stale comparison keeps its recommendation and shows its age`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            fake.compare = fake.compare
+                .replace("\"ageSeconds\":0", "\"ageSeconds\":7200")
+                .replace("\"stale\":false", "\"stale\":true")
+            model.compare()
+            runCurrent()
+            val comparison = model.state.value.comparison!!
+            assertEquals(7200L, comparison.snapshot!!.ageSeconds)
+            assertTrue(comparison.snapshot!!.stale == true)
+            assertNotNull("a stale snapshot that covers the trip keeps its recommendation",
+                comparison.recommendation)
+        }
+    }
+
+    @Test
+    fun `a comparison for superseded inputs never publishes`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            // The traveler edits the window while the call is in flight.
+            model.setLatest("2026-12-13T07:00:00Z")
+            runCurrent()
+            assertNull("an answer for the window that was replaced must not appear",
+                model.state.value.comparison)
+            assertTrue(fake.calls.any { it.startsWith("compare") })
+        }
+    }
+
+    @Test
+    fun `blank window endpoints are one instant, not two`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.compare()
+            runCurrent()
+            val asked = fake.calls.first { it.startsWith("compare") }
+            val earliest = Regex("\"earliest\":\"([^\"]+)\"").find(asked)!!.groupValues[1]
+            val latest = Regex("\"latest\":\"([^\"]+)\"").find(asked)!!.groupValues[1]
+            assertEquals("two clock readings opened the window by a hair", earliest, latest)
+        }
+    }
+
+    @Test
+    fun `a candidate row can be asked for its own timeline`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            fake.evaluate = """{"installed":true,"estimate":true,"complete":false,"rainMM":0.2,"wetSeconds":30,
+                "peakMMPerHour":0.8,"coveredSeconds":300,"totalSeconds":655,"coveragePercent":45.8,
+                "departure":"2026-12-13T06:10:00Z","ageSeconds":0,"stale":false,
+                "timeline":[{"fromNanos":0,"toNanos":300000000000,"fromMetres":0.0,"toMetres":1250.0,
+                    "state":"wet","rainMM":0.2,"peakMMPerHour":0.8},
+                    {"fromNanos":300000000000,"toNanos":655000000000,"fromMetres":1250.0,"toMetres":2732.0,
+                     "state":"unknown"}]}"""
+            model.inspectCandidate("2026-12-13T06:10:00Z", model.state.value.comparison!!.stamp)
+            runCurrent()
+            val asked = fake.calls.last { it.startsWith("evaluate") }
+            assertTrue("the timeline must be asked for, not assumed", asked.contains("\"timeline\":true"))
+            assertTrue(asked.contains("2026-12-13T06:10:00Z"))
+            val result = model.state.value.result!!
+            assertEquals(listOf("wet", "unknown"), result.timeline.map { it.state })
+            assertNull(result.timeline[1].rainMM)
+        }
+    }
+
+    @Test
+    fun `an absent forecast is an absence in a comparison too`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            fake.compare = """{"installed":false}"""
+            model.compare()
+            runCurrent()
+            assertNull(model.state.value.comparison)
+            assertTrue(model.state.value.error!!.contains("Refresh"))
+        }
+    }
+
+    @Test
+    fun `only a newer forecast supersedes the comparison it was made against`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            assertNotNull(model.state.value.comparison)
+            model.confirmHosted()
+            fake.refresh = """{"status":"current"}"""
+            model.refresh()
+            runCurrent()
+            assertNotNull("a refresh that installed nothing new changes no answer",
+                model.state.value.comparison)
+            val weather = model.state.value.snapshotGeneration
+            fake.refresh = """{"status":"refreshed"}"""
+            model.refresh()
+            runCurrent()
+            assertNull("a row of that comparison would be answered from the newer forecast",
+                model.state.value.comparison)
+            assertTrue(
+                "a comparison still in flight against the superseded snapshot would otherwise publish after it",
+                model.state.value.snapshotGeneration > weather,
+            )
+        }
+    }
+
+    @Test
+    fun `a newer forecast supersedes answers without discarding a file being picked`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            // The picker named a file; its bytes have not been read yet.
+            val token = model.importStarted()
+            model.confirmHosted()
+            fake.refresh = """{"status":"refreshed"}"""
+            model.refresh()
+            runCurrent()
+            assertNull(model.state.value.comparison)
+            model.imported("gpx".toByteArray(), token)
+            runCurrent()
+            assertEquals("weather is no reason to drop the file the traveler picked",
+                2, model.state.value.segments?.size)
+        }
+    }
+
+    @Test
+    fun `a row answered from another forecast than its comparison never publishes`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            fake.compare = fake.compare.replaceFirst("\"installed\":true,", "\"installed\":true,\"digest\":\"aaaa\",")
+            model.compare()
+            runCurrent()
+            assertNotNull(model.state.value.comparison)
+            fake.evaluate = """{"installed":true,"estimate":true,"complete":true,"rainMM":0.1,"wetSeconds":60,
+                "peakMMPerHour":1.0,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0,
+                "departure":"2026-12-13T06:05:00Z","digest":"bbbb","ageSeconds":0,"stale":false,
+                "timeline":[{"fromNanos":0,"toNanos":655000000000,"fromMetres":0.0,"toMetres":2732.0,
+                    "state":"dry","rainMM":0.0,"peakMMPerHour":0.0}]}"""
+            model.inspectCandidate("2026-12-13T06:05:00Z", model.state.value.comparison!!.stamp)
+            runCurrent()
+            assertNull("the timeline came from a snapshot the comparison never described",
+                model.state.value.result)
+            assertTrue(model.state.value.error!!.contains("Compare"))
+        }
+    }
+
+    @Test
+    fun `a click on a comparison the state no longer holds never publishes`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            val rendered = model.state.value.comparison!!.stamp
+            model.confirmHosted()
+            fake.refresh = """{"status":"refreshed"}"""
+            model.refresh()
+            runCurrent()
+            assertNull(model.state.value.comparison)
+            // The screen a click came from still had the old rows on it.
+            fake.evaluate = """{"installed":true,"estimate":true,"complete":true,"rainMM":0.1,"wetSeconds":60,
+                "peakMMPerHour":1.0,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0,
+                "departure":"2026-12-13T06:05:00Z","digest":"bbbb","ageSeconds":0,"stale":false,
+                "timeline":[{"fromNanos":0,"toNanos":655000000000,"fromMetres":0.0,"toMetres":2732.0,
+                    "state":"dry","rainMM":0.0,"peakMMPerHour":0.0}]}"""
+            model.inspectCandidate("2026-12-13T06:05:00Z", rendered)
+            runCurrent()
+            assertNull("rows that were superseded cannot put a timeline on the screen",
+                model.state.value.result)
+        }
+    }
+
+    // The refresh is queued ahead of the comparison, which is the ordering the
+    // comparison cannot see coming: its answer is read from the forecast the
+    // refresh has already replaced.
+    @Test
+    fun `a row is only answered in the comparison that rendered it`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            val rendered = model.state.value.comparison!!.stamp
+            model.inspectCandidate("2026-12-13T06:05:00Z", rendered)
+            runCurrent()
+            assertNotNull("a row answers in its own comparison", model.state.value.result)
+            // The traveler compares the window again; the screen now shows the
+            // newer list, and the row it drew for 06:05 is gone with it.
+            model.compare()
+            runCurrent()
+            val replaced = model.state.value.comparison!!.stamp
+            assertNotEquals("a new comparison must be tellable from the one it replaced", rendered, replaced)
+            val asked = fake.calls.count { it.startsWith("evaluate") }
+            model.inspectCandidate("2026-12-13T06:05:00Z", rendered)
+            runCurrent()
+            assertEquals("a stale row is refused before anything is read", asked,
+                fake.calls.count { it.startsWith("evaluate") })
+            assertTrue(model.state.value.error!!.contains("replaced"))
+        }
+    }
+
+    @Test
+    fun `an absence or a failure for a replaced snapshot says nothing`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.confirmHosted()
+            fake.refresh = """{"status":"refreshed"}"""
+            model.refresh()
+            fake.compare = """{"installed":false}"""
+            model.compare()
+            runCurrent()
+            assertNull(model.state.value.comparison)
+            assertNull("the forecast it read was replaced, so its absence is not news",
+                model.state.value.error)
+            fake.failCompare = true
+            model.refresh()
+            model.compare()
+            runCurrent()
+            assertNull("nor is a failure of a call into the replaced cache", model.state.value.error)
+        }
+    }
+
+    @Test
+    fun `a new file supersedes the comparison of the old one`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            assertNotNull(model.state.value.comparison)
+            model.imported("other".toByteArray(), model.importStarted())
+            runCurrent()
+            assertNull("a row of the old window must not end up evaluating the new route",
+                model.state.value.comparison)
         }
     }
 }

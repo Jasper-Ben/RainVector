@@ -16,9 +16,9 @@ import java.time.Instant
 
 /**
  * The screen's whole world: an imported file's segments, the traveler's
- * timing choice, what the machine holds of weather, and one trip's answer.
- * The rules of what any of it means live in the Go core; this class only
- * moves state and names the five binding calls.
+ * timing choice, what the machine holds of weather, one trip's answer, and
+ * one window's comparison of it. The rules of what any of it means live in
+ * the Go core; this class only moves state and names the six binding calls.
  */
 sealed class RefreshState {
     data object Idle : RefreshState()
@@ -34,6 +34,12 @@ data class UiState(
     // dropped rather than published, even when the inputs moved while the
     // answer was already on its way back.
     val inputGeneration: Long = 0,
+    // Which snapshot comparisons were answered from, counted apart from
+    // inputGeneration: has the traveler changed an input, and has the weather
+    // changed underneath them, are two questions, and one counter for both
+    // would let a refresh discard a file the picker is still handing over. A
+    // comparison publishes only while both stand where it left them.
+    val snapshotGeneration: Long = 0,
     val hostedBase: String = SettingsStore.HOSTED_BASE,
     val segments: List<SegmentInfo>? = null,
     val selectedSegment: Long = 0,
@@ -44,6 +50,13 @@ data class UiState(
     val result: TripResult? = null,
     val timedRoute: String? = null,
     val departure: String = "",
+    // A departure window, named by its two endpoints and the interval between
+    // the candidates: blank endpoints mean the one instant the comparison is
+    // asked at, never the two clock readings a screen would otherwise take.
+    val earliest: String = "",
+    val latest: String = "",
+    val spacingMinutes: Int = 5,
+    val comparison: Comparison? = null,
     val error: String? = null,
     // The bytes of the imported file travel inside the state and under the
     // same generation as the segments published for them, so an evaluation
@@ -64,12 +77,22 @@ data class SnapshotInfo(
     val measuredFrom: String?,
     val measuredTo: String?,
     val provenance: List<String>,
+    // The digest names the payload the answer was read from, so an answer can
+    // be said to be the same weather as another one or not.
+    val digest: String?,
     val base: String?,
     val reason: String?,
     val staleAfterSeconds: Long?,
 )
 
-data class TripResult(
+/**
+ * What one trip measured. One trip can be evaluated on its own or weighed as
+ * one candidate of a window, and the numbers mean the same thing either way,
+ * so they are read and shown in one place: an answer about a trip cannot be
+ * allowed two vocabularies. Metrics are absent, never zero, when the forecast
+ * gave no rate anywhere along the trip.
+ */
+data class TripMetrics(
     val estimate: Boolean,
     val complete: Boolean,
     val rainMM: Double?,
@@ -78,8 +101,65 @@ data class TripResult(
     val coveredSeconds: Long,
     val totalSeconds: Long,
     val coveragePercent: Double,
+    val noEstimateReason: String?,
+)
+
+/**
+ * One run of a trip in one weather state: when along it and how far along the
+ * route, with the depth and peak of those minutes only. The whole nanosecond
+ * durations are what the binding states, so a timeline adds up to the trip it
+ * describes. A state of "unknown" carries no depth and no peak, because a
+ * forecast silent for those minutes cannot report what fell through it — which
+ * is the difference between a short answer and a wrong one.
+ */
+data class Stretch(
+    val fromNanos: Long,
+    val toNanos: Long,
+    val fromMetres: Double,
+    val toMetres: Double,
+    val state: String,
+    val rainMM: Double?,
+    val peakMMPerHour: Double?,
+)
+
+/** One candidate departure and what the one snapshot said about its trip. */
+data class Candidate(
+    val departure: String,
+    val metrics: TripMetrics,
+    val timeline: List<Stretch>,
+    val timelineTruncated: Boolean,
+)
+
+/**
+ * One window compared against one snapshot. The snapshot sits on the
+ * comparison and not on the candidates because it is what they have in
+ * common: one reference time, one age, one provenance. `covered` counts the
+ * candidates the ranking could choose among, which is how a traveler sees a
+ * recommendation for what it is — the best of that many, not of every instant.
+ */
+data class Comparison(
+    // The comparison this row was rendered from, so a tap can name it (see
+    // TripViewModel.inspectCandidate). Nothing on the wire states it: it is
+    // the ViewModel's, stamped when the answer is published.
+    val stamp: Long,
+    val earliest: String,
+    val latest: String,
+    val spacingSeconds: Long,
+    val travelSeconds: Long,
+    val travel: String?,
+    val covered: Int,
+    val candidates: List<Candidate>,
+    val recommendation: Candidate?,
+    val noRecommendationReason: String?,
+    val snapshot: SnapshotInfo?,
+)
+
+data class TripResult(
     val departure: String,
     val travel: String?,
+    val metrics: TripMetrics,
+    val timeline: List<Stretch>,
+    val timelineTruncated: Boolean,
     val reference: String?,
     val ageSeconds: Long?,
     val stale: Boolean,
@@ -88,7 +168,7 @@ data class TripResult(
     val measuredFrom: String?,
     val measuredTo: String?,
     val provenance: List<String>,
-    val noEstimateReason: String?,
+    val digest: String?,
 )
 
 class TripViewModel(
@@ -103,6 +183,18 @@ class TripViewModel(
         block(it).copy(inputGeneration = it.inputGeneration + 1)
     }
 
+    /**
+     * Drop the answers one change of inputs made stale: the trip that was
+     * evaluated and the window that was compared both belong to the route and
+     * the timings that produced them, not to the screen.
+     */
+    private fun UiState.superseded() = copy(result = null, comparison = null)
+
+
+    // Counted apart from the state so that two comparisons of the same
+    // snapshot — one after the other, both endpoints blank — are still two
+    // different answers to tell a rendered row by.
+    private val stamps = java.util.concurrent.atomic.AtomicLong()
 
     private val _state = MutableStateFlow(UiState(confirmed = gate.hostedConfirmed))
     val state: StateFlow<UiState> = _state
@@ -119,9 +211,9 @@ class TripViewModel(
     fun importStarted(): Long = _state.updateAndGet {
         it.copy(
             gpxBytes = null, segments = null, selectedSegment = 0, useRecorded = false,
-            timedRoute = null, result = null, error = null,
+            timedRoute = null, error = null,
             inputGeneration = it.inputGeneration + 1,
-        )
+        ).superseded()
     }.inputGeneration
 
     /** Import reads the picked bytes through the binding — no network. */
@@ -158,21 +250,37 @@ class TripViewModel(
         // Recorded timings belong to one segment; choosing another starts
         // from speed again rather than silently timing by timestamps the
         // new segment may not carry (issue #14 criterion 2).
-        mutate { it.copy(selectedSegment = index, useRecorded = false, timedRoute = null, result = null) }
+        mutate { it.copy(selectedSegment = index, useRecorded = false, timedRoute = null).superseded() }
     }
 
     fun setSpeed(kmh: Double) {
-        mutate { it.copy(speedKMH = kmh, useRecorded = false, timedRoute = null, result = null) }
+        mutate { it.copy(speedKMH = kmh, useRecorded = false, timedRoute = null).superseded() }
     }
 
     fun setUseRecorded(use: Boolean) {
-        mutate { it.copy(useRecorded = use, timedRoute = null, result = null) }
+        mutate { it.copy(useRecorded = use, timedRoute = null).superseded() }
     }
 
     fun setDeparture(at: String) {
         // A result belongs to the departure it was evaluated for; editing
         // the instant supersedes it like any other input.
         mutate { it.copy(departure = at, result = null) }
+    }
+
+    fun setEarliest(at: String) {
+        mutate { it.copy(earliest = at, comparison = null) }
+    }
+
+    fun setLatest(at: String) {
+        mutate { it.copy(latest = at, comparison = null) }
+    }
+
+    fun setSpacing(minutes: Int) {
+        // One minute is as fine an interval as the forecast resolves, and the
+        // comparison would refuse anything under it: the field states the
+        // interval that will actually be asked for rather than one that would
+        // be turned into something else.
+        mutate { it.copy(spacingMinutes = minutes.coerceAtLeast(1), comparison = null) }
     }
 
     /** Confirming is the only thing that makes a network call possible. */
@@ -202,14 +310,28 @@ class TripViewModel(
             try {
                 val answer = JSONObject(backend.refreshFromCache(request))
                 val notes = answer.optJSONArray("notes").stringList()
+                val status = answer.optString("status")
+                val replaced = status == "refreshed"
                 _state.update {
                     it.copy(
                         refresh = RefreshState.Done(
-                            status = answer.optString("status"),
+                            status = status,
                             kind = answer.optString("kind").ifEmpty { null },
                             message = answer.optString("message").ifEmpty { null },
                             notes = notes,
                         ),
+                        // A comparison belongs to the snapshot it was made
+                        // against (GLOSSARY.md, Forecast snapshot). Asking a
+                        // row of it what its trip is wet in would answer from
+                        // the forecast that has just replaced that snapshot,
+                        // so a refresh that installed a newer forecast
+                        // supersedes the comparison — and counts the snapshot
+                        // as changed, so a comparison still in flight against
+                        // the superseded snapshot cannot publish afterwards.
+                        // A refresh that found nothing newer changes no
+                        // answer at all, and supersedes no file being read.
+                        comparison = if (replaced) null else it.comparison,
+                        snapshotGeneration = if (replaced) it.snapshotGeneration + 1 else it.snapshotGeneration,
                     )
                 }
                 refreshStatusNow()
@@ -219,8 +341,46 @@ class TripViewModel(
         }
     }
 
-    /** Evaluate times the chosen segment if that has not been done yet. */
-    fun evaluate() {
+    /**
+     * The timed route for the choice in force, built once and reused until
+     * the choices that made it — the segment and its clock — change.
+     */
+    private fun timedRoute(current: UiState, bytes: ByteArray): String =
+        current.timedRoute ?: backend.buildTimedRoute(
+            bytes, current.selectedSegment,
+            if (current.useRecorded) 0.0 else current.speedKMH, current.useRecorded,
+        )
+
+    fun evaluate() = evaluateAt(_state.value.departure)
+
+    /**
+     * Ask one candidate row for the trip's own timeline. It is the same call
+     * the trip panel makes, at the departure the row names, with the stretches
+     * asked for: one more read of the one snapshot, and no new rule anywhere.
+     *
+     * [from] is the comparison the row was drawn in, and a row is only ever
+     * answered in the comparison that rendered it. A click from a screen the
+     * state has already replaced would otherwise add a departure to a list it
+     * is not part of — a candidate the traveler never compared, wearing the
+     * snapshot's authority. Refused here, before any input moves.
+     */
+    fun inspectCandidate(at: String, from: Long) {
+        if (_state.value.comparison?.stamp != from) {
+            _state.update {
+                it.copy(error = "That comparison was replaced. Compare the window again.")
+            }
+            return
+        }
+        evaluateAt(departure = at, fromComparison = from)
+    }
+
+    /**
+     * Place the chosen segment at one instant, timing it first if that has not
+     * been done. Asked for a comparison row ([fromComparison] is its stamp),
+     * the call also states the trip's stretches — which is why a trip panel's
+     * own evaluation and a row's inspection are one function and not two.
+     */
+    private fun evaluateAt(departure: String, fromComparison: Long? = null) {
         val current = _state.value
         val bytes = current.gpxBytes
         if (bytes == null || current.selectedSegment < 1) {
@@ -228,35 +388,117 @@ class TripViewModel(
             return
         }
         val mine = _state.updateAndGet { it.copy(inputGeneration = it.inputGeneration + 1) }.inputGeneration
+        val weather = _state.value.snapshotGeneration
+        // The one test every publication of this call makes, answered or not.
+        // An answer that arrived after its inputs moved says nothing; and an
+        // answer standing for a comparison row says nothing once that
+        // comparison is gone, replaced, or aged into other weather — it would
+        // otherwise arrive as a member of a list it was never compared in.
+        val superseded = { state: UiState ->
+            state.inputGeneration != mine ||
+                (fromComparison != null &&
+                    (state.snapshotGeneration != weather || state.comparison?.stamp != fromComparison))
+        }
         scope.launch(io) {
             try {
-                val timed = backend.buildTimedRoute(
-                    bytes, current.selectedSegment,
-                    if (current.useRecorded) 0.0 else current.speedKMH, current.useRecorded,
-                )
+                val timed = timedRoute(current, bytes)
                 val request = JSONObject()
                     .put("timedRoute", JSONObject(timed))
                     .put("dir", weatherDir)
                     // Blank means now, resolved here: the binding takes only
                     // instants, never words (mobile.EvaluateTrip).
-                    .put("departure", current.departure.ifBlank { Instant.now().toString() })
-                    .toString()
-                val answer = JSONObject(backend.evaluateTrip(request))
+                    .put("departure", departure.ifBlank { Instant.now().toString() })
+                if (fromComparison != null) request.put("timeline", true)
+                val answer = JSONObject(backend.evaluateTrip(request.toString()))
                 if (!answer.optBoolean("installed", true)) {
                     _state.update {
-                        if (it.inputGeneration != mine) it else it.copy(
+                        if (superseded(it)) it else it.copy(
                             result = null,
                             error = "No forecast is installed yet. Use Refresh — nothing else contacts the weather source.",
                         )
                     }
                     return@launch
                 }
+                val result = parseResult(answer)
                 _state.update {
-                    if (it.inputGeneration != mine) it
-                    else it.copy(result = parseResult(answer), timedRoute = timed, error = null)
+                    // The trip panel's own answer states which snapshot it
+                    // came from, so it stands on its own. A candidate row's
+                    // timeline does not: it belongs to a comparison, and the
+                    // digest is what the binding read the answer from. A row
+                    // whose comparison is gone, or whose answer came from a
+                    // payload that comparison never described, is a click on
+                    // an old screen rather than a fact about the trip.
+                    val fromAnotherForecast = it.comparison?.snapshot?.digest != null &&
+                        result.digest != null && it.comparison.snapshot.digest != result.digest
+                    when {
+                        superseded(it) -> it
+                        fromComparison != null && fromAnotherForecast -> it.copy(
+                            error = "The weather changed while that departure was being read. " +
+                                "Compare the window again.",
+                        )
+
+                        else -> it.copy(result = result, timedRoute = timed, error = null)
+                    }
                 }
             } catch (e: Exception) {
-                _state.update { if (it.inputGeneration == mine) it.copy(error = e.message ?: e.javaClass.simpleName) else it }
+                _state.update { if (superseded(it)) it else it.copy(error = e.message ?: e.javaClass.simpleName) }
+            }
+        }
+    }
+
+    /**
+     * Compare the window: every candidate of it, both endpoints included,
+     * against the one snapshot already on the machine. Like an evaluation this
+     * contacts nothing — the binding reads the installed forecast and ranks
+     * the candidates it could cover (issue #15 criterion 1 and 4) — and an
+     * endpoint left blank is the one instant this call was asked at, so the
+     * window cannot open a hairline between two readings of the clock.
+     */
+    fun compare() {
+        val current = _state.value
+        val bytes = current.gpxBytes
+        if (bytes == null || current.selectedSegment < 1) {
+            _state.update { it.copy(error = "Import a GPX and select one continuous segment first.") }
+            return
+        }
+        val mine = _state.updateAndGet { it.copy(inputGeneration = it.inputGeneration + 1) }.inputGeneration
+        val weather = _state.value.snapshotGeneration
+        // One comparison answers from one snapshot, so both of its answers —
+        // the list and its absence — and any failure of the call belong to the
+        // inputs and the snapshot they were read from, and not to the screen
+        // they would otherwise be published onto.
+        val superseded = { state: UiState -> state.inputGeneration != mine || state.snapshotGeneration != weather }
+        scope.launch(io) {
+            try {
+                val now = Instant.now().toString()
+                val timed = timedRoute(current, bytes)
+                val request = JSONObject()
+                    .put("timedRoute", JSONObject(timed))
+                    .put("dir", weatherDir)
+                    .put("earliest", current.earliest.ifBlank { now })
+                    .put("latest", current.latest.ifBlank { now })
+                    .put("spacingSeconds", current.spacingMinutes * 60L)
+                    .toString()
+                val answer = JSONObject(backend.compareDepartures(request))
+                if (!answer.optBoolean("installed", true)) {
+                    _state.update {
+                        if (superseded(it)) it else it.copy(
+                            comparison = null,
+                            error = "No forecast is installed yet. Use Refresh — nothing else contacts the weather source.",
+                        )
+                    }
+                    return@launch
+                }
+                _state.update {
+                    if (superseded(it)) it
+                    else it.copy(
+                        comparison = comparisonOf(answer).copy(stamp = stamps.incrementAndGet()),
+                        timedRoute = timed,
+                        error = null,
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { if (superseded(it)) it else it.copy(error = e.message ?: e.javaClass.simpleName) }
             }
         }
     }
@@ -306,12 +548,13 @@ fun parseSnapshot(answer: JSONObject): SnapshotInfo = SnapshotInfo(
     measuredFrom = answer.optStringOrNull("measuredFrom"),
     measuredTo = answer.optStringOrNull("measuredTo"),
     provenance = answer.optJSONArray("provenance").stringList(),
+    digest = answer.optStringOrNull("digest"),
     base = answer.optStringOrNull("base"),
     reason = answer.optStringOrNull("reason"),
     staleAfterSeconds = answer.optLongOrNull("staleAfterSeconds"),
 )
 
-fun parseResult(answer: JSONObject): TripResult = TripResult(
+fun metricsOf(answer: JSONObject) = TripMetrics(
     estimate = answer.optBoolean("estimate", false),
     complete = answer.optBoolean("complete", false),
     rainMM = answer.optDoubleOrNull("rainMM"),
@@ -320,8 +563,36 @@ fun parseResult(answer: JSONObject): TripResult = TripResult(
     coveredSeconds = answer.optLong("coveredSeconds"),
     totalSeconds = answer.optLong("totalSeconds"),
     coveragePercent = answer.optDouble("coveragePercent"),
+    noEstimateReason = answer.optStringOrNull("noEstimateReason"),
+)
+
+fun candidateOf(answer: JSONObject) = Candidate(
+    departure = answer.optString("departure"),
+    metrics = metricsOf(answer),
+    timeline = answer.optJSONArray("timeline").stretches(),
+    timelineTruncated = answer.optBoolean("timelineTruncated", false),
+)
+
+fun comparisonOf(answer: JSONObject) = Comparison(
+    stamp = 0,
+    earliest = answer.optString("earliest"),
+    latest = answer.optString("latest"),
+    spacingSeconds = answer.optLong("spacingSeconds"),
+    travelSeconds = answer.optLong("travelSeconds"),
+    travel = answer.optStringOrNull("travel"),
+    covered = answer.optInt("covered"),
+    candidates = answer.optJSONArray("candidates").candidateList(),
+    recommendation = answer.optJSONObject("recommendation")?.let { candidateOf(it) },
+    noRecommendationReason = answer.optStringOrNull("noRecommendationReason"),
+    snapshot = parseSnapshot(answer),
+)
+
+fun parseResult(answer: JSONObject): TripResult = TripResult(
     departure = answer.optString("departure"),
     travel = answer.optStringOrNull("travel"),
+    metrics = metricsOf(answer),
+    timeline = answer.optJSONArray("timeline").stretches(),
+    timelineTruncated = answer.optBoolean("timelineTruncated", false),
     reference = answer.optStringOrNull("reference"),
     ageSeconds = answer.optLongOrNull("ageSeconds"),
     stale = answer.optBoolean("stale"),
@@ -330,8 +601,25 @@ fun parseResult(answer: JSONObject): TripResult = TripResult(
     measuredFrom = answer.optStringOrNull("measuredFrom"),
     measuredTo = answer.optStringOrNull("measuredTo"),
     provenance = answer.optJSONArray("provenance").stringList(),
-    noEstimateReason = answer.optStringOrNull("noEstimateReason"),
+    digest = answer.optStringOrNull("digest"),
 )
+
+private fun JSONArray?.candidateList(): List<Candidate> =
+    if (this == null) emptyList() else (0 until length()).map { index -> candidateOf(getJSONObject(index)) }
+
+private fun JSONArray?.stretches(): List<Stretch> =
+    if (this == null) emptyList() else (0 until length()).map { index ->
+        val one = getJSONObject(index)
+        Stretch(
+            fromNanos = one.optLong("fromNanos"),
+            toNanos = one.optLong("toNanos"),
+            fromMetres = one.optDouble("fromMetres"),
+            toMetres = one.optDouble("toMetres"),
+            state = one.optString("state"),
+            rainMM = one.optDoubleOrNull("rainMM"),
+            peakMMPerHour = one.optDoubleOrNull("peakMMPerHour"),
+        )
+    }
 
 private fun JSONArray?.stringList(): List<String> =
     if (this == null) emptyList() else (0 until length()).map { get(it).toString() }

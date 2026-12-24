@@ -327,6 +327,8 @@ Coverage        = sum(covered dt_i) / total journey duration
 
 This rain depth is a comparative meteorological exposure metric, not the physical amount of water collected by the cyclist or clothing. Wind, clothing, shelter and speed affect actual wetness. When coverage is incomplete, all rain metrics describe only the covered portion; the UI labels them accordingly.
 
+An evaluation can also state the trip as a timeline: the maximal runs of sampled minutes it can answer for, each in exactly one state — dry, wet, below the wet threshold, or unanswered — carrying the depth, peak and distance range of those minutes. It is the output of the same sampling pass as the metrics, and the time it answers for is the covered time the metrics divide by, so a trip's timeline and its summary cannot disagree. A run the forecast cannot answer for states an absence of evidence, never dry weather. The timeline is asked for rather than assumed, because comparing a thousand departures has no reason to build a thousand lists.
+
 ### 6.4 Departure optimization
 
 For each candidate departure in `[earliest, latest]`, run the same evaluation against one immutable weather snapshot. Proposed default spacing: five minutes, configurable down to one minute. Rank fully covered candidates by accumulated rain depth, then wet duration and delay. Expose a configurable delay penalty later, rather than hard-coding a trade-off between minutes and millimeters.

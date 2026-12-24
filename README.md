@@ -183,13 +183,17 @@ the whole contract, and `nix develop` adds the Python reference readers the
 The Android app evaluates trips with the same Go module the CLI uses: the
 bindings in [`mobile/`](mobile/) are generated into an AAR by `gomobile` from
 this checkout, never shipped as a prebuilt binary, and the Kotlin UI in
-[`android/`](android/) is a thin adapter over five binding calls. The preview
+[`android/`](android/) is a thin adapter over six binding calls. The preview
 talks to a hosted-style cache only, and only when you press Refresh —
-importing a GPX, choosing its segment and timing, and evaluating a trip make
-no network requests at all, and a self-test in the binding suite repeats that
-claim in a process with no route to anywhere. Confirming the weather source
-on first launch is what makes the refresh path possible at all; before that
-the app contacts nothing.
+importing a GPX, choosing its segment and timing, evaluating a trip, and
+comparing a departure window make no network requests at all, and a self-test
+in the binding suite repeats that claim in a process with no route to
+anywhere. Comparing departures on the phone is the ranking the CLI does over
+the same one snapshot: every candidate listed with its own numbers and how
+much of its trip those numbers describe, the recommended one marked, and that
+trip split into the stretches where it is wet, dry, or left unanswered.
+Confirming the weather source on first launch is what makes the refresh path
+possible at all; before that the app contacts nothing.
 
 ```sh
 bash tools/android-build.sh debug   # AAR from this checkout, then the APK

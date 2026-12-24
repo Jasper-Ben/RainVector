@@ -5,9 +5,10 @@
 // (DESIGN.md 6.1, 7.1). Every function here is an adapter into the same
 // packages the CLI drives — route timing, the forecast core and the cache
 // client — so an answer on a phone is computed by exactly the code that is
-// tested on a desktop, and nothing in a route-and-evaluate path opens a
-// socket: weather arrives only through RefreshFromCache, an action the
-// traveler takes deliberately (DESIGN.md 4.3; issue #1 stories 29 to 31).
+// tested on a desktop, and nothing in a route-and-evaluate path — including a
+// comparison of a whole departure window — opens a socket: weather arrives
+// only through RefreshFromCache, an action the traveler takes deliberately
+// (DESIGN.md 4.3; issue #1 stories 29 to 31, issue #15 criterion 4).
 //
 // Values that are richer than a primitive travel as JSON strings, which the
 // app round-trips through the boundary unexamined. Times are RFC 3339 with
@@ -15,9 +16,10 @@
 // number that crosses this boundary never comes back differently from what it
 // was.
 //
-// The three calls whose inputs are richer than primitives — EvaluateTrip,
-// SnapshotStatus and RefreshFromCache — take one JSON request and return one
-// whole JSON answer; a request name the function does not know is an
+// The four calls whose inputs are richer than primitives — EvaluateTrip,
+// CompareDepartures, SnapshotStatus and RefreshFromCache — take one JSON
+// request and return one whole JSON answer; a request name the function does
+// not know is an
 // immediate error, so a UI and a binding that drift apart fail at the call
 // rather than evaluating with a silently defaulted field. InspectGPX takes
 // the file's raw bytes, and BuildTimedRoute primitives plus the file; their

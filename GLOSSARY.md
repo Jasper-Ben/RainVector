@@ -75,6 +75,10 @@ The highest predicted precipitation rate encountered on the covered portion of a
 **Departure recommendation**:
 A candidate departure selected from a comparison for which the forecast covers the entire trip. It is not a promise of a dry trip.
 
+**Trip timeline**:
+The trip split into the longest runs of travel time one evaluation can answer for, each run in one state — dry, wet, below the wet threshold, or unanswered — naming the rain depth, peak rate and distance range of those minutes. The time it answers for is the trip's coverage, so a timeline and a summary of the same trip cannot disagree; an unanswered run states an absence of evidence, not dry weather.
+_Avoid_: Track, trace, weather profile.
+
 ### Weather access
 
 **Weather source**:

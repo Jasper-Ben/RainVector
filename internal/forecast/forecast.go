@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/geo"
@@ -66,6 +67,13 @@ type Options struct {
 	WetThresholdMMPerHour float64
 	SampleInterval        time.Duration
 	Now                   time.Time // the time the answer is given at, for age
+
+	// Timeline asks for the trip's stretches as well as its totals: where and
+	// when along the trip rain is predicted, and which minutes no forecast
+	// could speak for. It is opt-in because it is per-trip work a comparison
+	// of a thousand departures has no reason to pay for a thousand times; the
+	// metrics do not depend on it.
+	Timeline bool
 }
 
 // Exposure holds the measured metrics. They describe the covered portion of
@@ -88,7 +96,73 @@ type Result struct {
 	ForecastAge   time.Duration
 	ReferenceTime time.Time
 	Provenance    []string
+
+	// Timeline lists the trip's stretches in the order the traveler meets
+	// them, when Options.Timeline asked for them; otherwise it is empty.
+	// TimelineTruncated says the list ran out of room, which is a statement
+	// about the list alone: the totals above counted every minute anyway.
+	Timeline          []Stretch
+	TimelineTruncated bool
 }
+
+// A stretch is one run of travel time in one weather state. Splitting a trip
+// into stretches is what keeps a summary honest: an hour at 0.2 mm/h and an
+// hour that is dry for fifty minutes and pouring for ten have the same depth,
+// and the traveler deciding between them is deciding about the ten minutes.
+type Stretch struct {
+	// From and To are elapsed times from departure, and FromMetres and
+	// ToMetres how far along the route the traveler is at each of them, so
+	// the same run can be named by when or by where. A stop moves neither.
+	From       time.Duration
+	To         time.Duration
+	FromMetres float64
+	ToMetres   float64
+
+	State StretchState
+
+	// RainMM and PeakRateMMPerHour describe these minutes only. An unknown
+	// stretch carries neither, because a forecast that cannot speak for the
+	// time also cannot say how much fell during it.
+	RainMM            float64
+	PeakRateMMPerHour float64
+}
+
+// StretchState is what the forecast can say about a run of travel time.
+type StretchState uint8
+
+const (
+	// StretchUnknown is travel time the forecast cannot speak for: no value,
+	// a masked cell, or a time outside the snapshot. It is never dry.
+	StretchUnknown StretchState = iota
+	// StretchDry is covered travel time with no rain predicted at all.
+	StretchDry
+	// StretchBelowWetThreshold is covered travel time with rain predicted,
+	// short of the wet threshold: wetter than dry, and not counted wet.
+	StretchBelowWetThreshold
+	// StretchWet is covered travel time at or above the wet threshold.
+	StretchWet
+)
+
+// String names a state the way an answer states it, so no surface has to keep
+// its own vocabulary for the same four facts.
+func (s StretchState) String() string {
+	switch s {
+	case StretchDry:
+		return "dry"
+	case StretchBelowWetThreshold:
+		return "below-wet-threshold"
+	case StretchWet:
+		return "wet"
+	default:
+		return "unknown"
+	}
+}
+
+// maxTimelineStretches bounds the list one answer may carry. The bound is
+// generous next to real weather, which changes state at forecast-interval
+// boundaries and not every thirty seconds; a trip that does exceed it says so
+// rather than growing the list without limit or losing its totals.
+const maxTimelineStretches = 512
 
 // maxWeatherLookups bounds the total number of weather lookups of one
 // evaluation, including all subdivisions, so pathological trips end in an
@@ -130,8 +204,19 @@ func Evaluate(ctx context.Context, route TimedRoute, departure time.Time,
 
 	sum, compensation, lookups := 0.0, 0.0, 0
 
-	// apply adds one subinterval's rate to the metrics.
+	var timeline *timelineRecorder
+	if opts.Timeline {
+		timeline = newTimelineRecorder(route, opts.WetThresholdMMPerHour)
+	}
+
+	// apply adds one subinterval's rate to the metrics, and its state to the
+	// timeline if one is being kept. Every minute of the trip reaches apply
+	// exactly once, so the stretches describe the whole trip and not just the
+	// part of it a forecast spoke for.
 	apply := func(from, to time.Time, sample Sample) {
+		if timeline != nil {
+			timeline.record(from.Sub(departure), to.Sub(departure), sample)
+		}
 		if !sample.Available {
 			return
 		}
@@ -236,7 +321,95 @@ func Evaluate(ctx context.Context, route TimedRoute, departure time.Time,
 	result.TotalDuration = end.Sub(departure)
 	result.Estimate = result.CoveredDuration > 0
 	result.Complete = result.CoveredDuration == result.TotalDuration
+	if timeline != nil {
+		result.Timeline = timeline.stretches
+		result.TimelineTruncated = timeline.truncated
+	}
 	return result, nil
+}
+
+// timelineRecorder turns the pieces an integration walks, each already inside
+// one sampled interval, into the runs of same-state travel time a screen
+// shows. It is fed the pieces in order, so a stretch closes the moment a
+// piece says something different, and two forecast steps that both say
+// 2 mm/h are the one wet run the traveler would describe.
+type timelineRecorder struct {
+	route      TimedRoute
+	threshold  float64
+	cumulative []float64
+	stretches  []Stretch
+	truncated  bool
+}
+
+func newTimelineRecorder(route TimedRoute, threshold float64) *timelineRecorder {
+	recorder := &timelineRecorder{route: route, threshold: threshold, cumulative: make([]float64, len(route.Points))}
+	for index := 1; index < len(route.Points); index++ {
+		from, to := route.Points[index-1].Position, route.Points[index].Position
+		recorder.cumulative[index] = recorder.cumulative[index-1] +
+			geo.GreatCircleMetres(from.Latitude, from.Longitude, to.Latitude, to.Longitude)
+	}
+	return recorder
+}
+
+// record adds one piece of travel time, closed into the stretch before it when
+// they are contiguous and the forecast said the same thing across both.
+func (r *timelineRecorder) record(from, to time.Duration, sample Sample) {
+	state, rain, peak := StretchUnknown, 0.0, 0.0
+	if sample.Available {
+		switch {
+		case sample.RateMMPerHour >= r.threshold:
+			state = StretchWet
+		case sample.RateMMPerHour > 0:
+			state = StretchBelowWetThreshold
+		default:
+			state = StretchDry
+		}
+		rain = sample.RateMMPerHour * (to - from).Hours()
+		peak = sample.RateMMPerHour
+	}
+	if last := len(r.stretches) - 1; last >= 0 && r.stretches[last].State == state && r.stretches[last].To == from {
+		stretch := &r.stretches[last]
+		stretch.To = to
+		stretch.ToMetres = r.metresAt(to)
+		stretch.RainMM += rain
+		if peak > stretch.PeakRateMMPerHour {
+			stretch.PeakRateMMPerHour = peak
+		}
+		return
+	}
+	if len(r.stretches) >= maxTimelineStretches {
+		r.truncated = true
+		return
+	}
+	r.stretches = append(r.stretches, Stretch{
+		From: from, To: to,
+		FromMetres: r.metresAt(from), ToMetres: r.metresAt(to),
+		State: state, RainMM: rain, PeakRateMMPerHour: peak,
+	})
+}
+
+// metresAt says how far along the route the traveler is at an elapsed time:
+// the sum of the legs behind them, plus the distance from the vertex they
+// left. positionAt interpolates positions linearly in time, so the leg's own
+// great circle is the distance actually travelled along it.
+func (r *timelineRecorder) metresAt(elapsed time.Duration) float64 {
+	points := r.route.Points
+	if len(points) < 2 {
+		return 0
+	}
+	// The last vertex whose elapsed time has passed. Equal offsets (a stop)
+	// resolve to the first of them, which is the vertex the traveler is at.
+	vertex := sort.Search(len(points), func(i int) bool { return points[i].Offset > elapsed }) - 1
+	if vertex < 0 {
+		vertex = 0
+	}
+	if vertex > len(points)-2 {
+		vertex = len(points) - 2
+	}
+	at := positionAt(r.route, elapsed)
+	from := points[vertex].Position
+	return r.cumulative[vertex] +
+		geo.GreatCircleMetres(from.Latitude, from.Longitude, at.Latitude, at.Longitude)
 }
 
 // maxMoveFrom returns how far the traveler strays, in metres, from the

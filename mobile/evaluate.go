@@ -34,6 +34,7 @@ func EvaluateTrip(request string) (string, error) {
 		WetThresholdMMPerHour float64         `json:"wetThresholdMMPerHour"`
 		SampleIntervalSeconds int64           `json:"sampleIntervalSeconds"`
 		StaleAfterSeconds     int64           `json:"staleAfterSeconds"`
+		Timeline              bool            `json:"timeline"`
 	}
 	if err := decodeRequest(request, &req); err != nil {
 		return "", err
@@ -60,6 +61,10 @@ func EvaluateTrip(request string) (string, error) {
 		return "", err
 	}
 	options.Now = now
+	// The stretches are opt-in for the same reason they are opt-in in the
+	// core: a comparison asks this question a thousand times and prints the
+	// list for one departure only.
+	options.Timeline = req.Timeline
 	staleAfter, err := staleAfterDuration(req.StaleAfterSeconds)
 	if err != nil {
 		return "", err
@@ -86,28 +91,19 @@ func EvaluateTrip(request string) (string, error) {
 
 	out := map[string]any{
 		"installed":     true,
-		"departure":     formatInstant(departure),
 		"travelSeconds": int64(result.TotalDuration / time.Second),
+	}
+	for key, value := range tripObject(departure, result) {
+		out[key] = value
 	}
 	if travel != "" {
 		out["travel"] = travel
 	}
-	if !result.Estimate {
-		out["estimate"] = false
-		out["complete"] = false
-		out["coveredSeconds"] = int64(0)
-		out["totalSeconds"] = int64(result.TotalDuration / time.Second)
-		out["coveragePercent"] = 0.0
-		out["noEstimateReason"] = "the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride"
-	} else {
-		out["estimate"] = true
-		out["complete"] = result.Complete
-		out["rainMM"] = result.RainMM
-		out["wetSeconds"] = int64(result.WetDuration / time.Second)
-		out["peakMMPerHour"] = result.PeakRateMMPerHour
-		out["coveredSeconds"] = int64(result.CoveredDuration / time.Second)
-		out["totalSeconds"] = int64(result.TotalDuration / time.Second)
-		out["coveragePercent"] = float64(result.CoveredDuration) / float64(result.TotalDuration) * 100
+	if req.Timeline {
+		out["timeline"] = timelineObject(result.Timeline)
+		if result.TimelineTruncated {
+			out["timelineTruncated"] = true
+		}
 	}
 	fillSnapshot(out, opened, state, now, staleAfter)
 	return answer(out), nil

@@ -29,10 +29,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.foundation.clickable
 import java.io.File
 import java.io.InputStream
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneOffset
+import kotlin.math.floor
 
 
 class MainActivity : ComponentActivity() {
@@ -152,8 +155,18 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(onClick = model::evaluate) { Text("Evaluate trip") }
+            WindowCard(
+                state,
+                onEarliest = model::setEarliest,
+                onLatest = model::setLatest,
+                onSpacing = model::setSpacing,
+                onCompare = model::compare,
+            )
         }
         state.result?.let { ResultCard(it) }
+        state.comparison?.let { comparison ->
+            ComparisonCard(comparison, onInspect = { departure -> model.inspectCandidate(departure, comparison.stamp) })
+        }
     }
 }
 
@@ -277,26 +290,25 @@ fun RouteCard(
 
 @Composable
 fun ResultCard(result: TripResult) {
+    val metrics = result.metrics
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("Trip at ${result.departure}", style = MaterialTheme.typography.titleMedium)
             if (result.travel != null) Text("Timed by ${result.travel}")
-            if (!result.estimate) {
+            if (!metrics.estimate) {
                 Text("No estimate", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
-                Text(result.noEstimateReason
+                Text(metrics.noEstimateReason
                     ?: "the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride")
             } else {
-                Text("Rain: ${result.rainMM?.let { String.format("%.2f", it) } ?: "?"} mm")
-                Text("Wet: ${formatDuration(result.wetSeconds)}   Peak: ${result.peakMMPerHour?.let { String.format("%.1f", it) } ?: "?"} mm/h")
-                val pct = if (result.complete) "100.0" else String.format("%.1f", result.coveragePercent)
-                Text("Coverage: $pct% (${result.coveredSeconds / 60} of ${result.totalSeconds / 60} min)" +
-                    when {
-                        result.complete -> " — complete"
-                        else -> " — partial: every metric describes the covered portion only"
-                    })
+                Text("Rain: ${metrics.rainMM?.let { String.format("%.2f", it) } ?: "?"} mm")
+                Text("Wet: ${formatDuration(metrics.wetSeconds)}   Peak: ${metrics.peakMMPerHour?.let { String.format("%.1f", it) } ?: "?"} mm/h")
+                Text(
+                    "Coverage: " + coveragePhrase(metrics) +
+                        if (metrics.complete) " — complete" else "",
+                )
             }
-            Text("Forecast: ${result.reference} — age ${formatDuration(result.ageSeconds)}" +
-                if (result.stale) " — stale" else "")
+            TimelineBlock(result.timeline, result.timelineTruncated)
+            Text(snapshotLine(result.reference, result.ageSeconds, result.stale))
             Text("Predicted: ${result.validFrom} .. ${result.validTo}")
             Text("Measured:  ${result.measuredFrom} .. ${result.measuredTo}")
             if (result.provenance.isNotEmpty()) {
@@ -306,6 +318,186 @@ fun ResultCard(result: TripResult) {
         }
     }
 }
+
+/**
+ * The window: the two instants the traveler is willing to leave between and
+ * the interval to weigh within them. Both endpoints are always answered for,
+ * whether or not the spacing lands on the later one, so a window never
+ * overlooks the last departure one could still take.
+ */
+@Composable
+fun WindowCard(
+    state: UiState,
+    onEarliest: (String) -> Unit,
+    onLatest: (String) -> Unit,
+    onSpacing: (Int) -> Unit,
+    onCompare: () -> Unit,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Departure window", style = MaterialTheme.typography.titleMedium)
+            OutlinedTextField(
+                value = state.earliest,
+                onValueChange = onEarliest,
+                label = { Text("Earliest (RFC 3339, blank = now)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = state.latest,
+                onValueChange = onLatest,
+                label = { Text("Latest (RFC 3339, blank = now)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Every")
+                OutlinedTextField(
+                    value = state.spacingMinutes.toString(),
+                    onValueChange = { it.toIntOrNull()?.let(onSpacing) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.width(80.dp),
+                    singleLine = true,
+                )
+                Text("min — both ends included")
+            }
+            Button(onClick = onCompare) { Text("Compare departures") }
+        }
+    }
+}
+
+/**
+ * A compared window. The candidates keep their order and their own numbers,
+ * the recommendation states how many it was chosen among and what that does
+ * not promise, and a row can be tapped to be asked where its trip is wet.
+ */
+@Composable
+fun ComparisonCard(comparison: Comparison, onInspect: (String) -> Unit) {
+    val recommendation = comparison.recommendation
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Departure comparison", style = MaterialTheme.typography.titleMedium)
+            // The window is stated as the instants it was asked with, dates
+            // and all: two endpoints on either side of midnight are not the
+            // same window their clock times would describe.
+            Text(
+                "${comparison.earliest} .. ${comparison.latest} every " +
+                    "${formatDuration(comparison.spacingSeconds)} · ${formatDuration(comparison.travelSeconds)} per trip" +
+                    (comparison.travel?.let { " by $it timings" } ?: "")
+            )
+            comparison.snapshot?.let { snapshot ->
+                val (age, stale) = liveAge(snapshot, nowTick())
+                Text(snapshotLine(snapshot.reference, age, stale, snapshot.staleAfterSeconds))
+                Text("Predicted: ${snapshot.validFrom} .. ${snapshot.validTo}")
+                Text("Measured:  ${snapshot.measuredFrom} .. ${snapshot.measuredTo}")
+            }
+            if (recommendation != null) {
+                Text(
+                    "Recommended ${recommendation.departure} — best of the ${comparison.covered} fully " +
+                        "covered candidates by rain depth, then wet duration, then earliest departure",
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    "That is the best among the ${comparison.candidates.size} departures tested here, not a claim " +
+                        "about every instant between them."
+                )
+                TimelineBlock(recommendation.timeline, recommendation.timelineTruncated)
+            } else {
+                Text("No recommendation", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+                Text(
+                    comparison.noRecommendationReason
+                        ?: "every candidate has travel time the forecast cannot speak for, which is not evidence of a dry ride"
+                )
+                Text("Covered: ${comparison.covered} of ${comparison.candidates.size} candidates.")
+            }
+            Text("All candidates", fontWeight = FontWeight.Bold)
+            comparison.candidates.forEach { candidate ->
+                Text(
+                    candidateLine(candidate),
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { onInspect(candidate.departure) }
+                        .padding(vertical = 4.dp),
+                    fontWeight = if (candidate.departure == recommendation?.departure) FontWeight.Bold else null,
+                )
+            }
+            // What a comparison never can say belongs to the whole panel, not
+            // to the branch that found a winner: candidates shown without one
+            // are still deterministic answers about minutes between the ones
+            // tested.
+            Text(
+                "Every answer here is a deterministic nowcast over the ${comparison.candidates.size} departures " +
+                    "tested — minutes between them are not answered, and no rain probabilities or promise of " +
+                    "staying dry is implied."
+            )
+            Text(
+                "Tap a departure for where and when its trip is wet.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            // The comparison answered from one snapshot, so its source is
+            // stated once here rather than left to the weather card, which
+            // can come back describing a newer forecast.
+            comparison.snapshot?.provenance?.takeIf { it.isNotEmpty() }?.let { provenance ->
+                Text("Provenance:", fontWeight = FontWeight.Bold)
+                provenance.forEach { Text("  $it", style = MaterialTheme.typography.bodySmall) }
+            }
+        }
+    }
+}
+
+/**
+ * The stretches of one trip in the order they are met: when they fall and how
+ * far along the route, with the depth and peak of those minutes. Minutes the
+ * forecast cannot speak for are named as such, because a gap in the evidence
+ * is the one thing a traveler must not read as a dry stretch.
+ */
+@Composable
+fun TimelineBlock(timeline: List<Stretch>, truncated: Boolean) {
+    if (timeline.isEmpty()) return
+    Text("Where and when", fontWeight = FontWeight.Bold)
+    timeline.forEach { Text(stretchLine(it), style = MaterialTheme.typography.bodySmall) }
+    if (truncated) {
+        Text(
+            "The list stops here; the totals above counted every minute anyway.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
+
+/** One candidate row, as it is read: the numbers, and how much of the trip they describe. */
+fun candidateLine(candidate: Candidate): String {
+    val metrics = candidate.metrics
+    if (!metrics.estimate) {
+        return "${candidate.departure} · no estimate: " +
+            (metrics.noEstimateReason ?: "the forecast gives no rate anywhere on this trip")
+    }
+    val depth = metrics.rainMM?.let { String.format("%.2f", it) } ?: "?"
+    val peak = metrics.peakMMPerHour?.let { String.format("%.1f", it) } ?: "?"
+    return "${candidate.departure} · $depth mm · ${formatDuration(metrics.wetSeconds)} wet · " +
+        "peak $peak mm/h · ${coveragePhrase(metrics)}"
+}
+
+/** One stretch of a trip, said by when and by where at once. */
+fun stretchLine(stretch: Stretch): String {
+    val whenAlong = "from ${formatDuration(stretch.fromNanos / 1_000_000_000)} to " +
+        formatDuration(stretch.toNanos / 1_000_000_000)
+    val where = "${String.format("%.1f", stretch.fromMetres / 1000)} km to " +
+        String.format("%.1f", stretch.toMetres / 1000) + " km"
+    if (stretch.state == "unknown") {
+        return "no forecast · $whenAlong · $where — the forecast says nothing there"
+    }
+    // Minutes that recorded no rain at all are named by their state alone: a
+    // zero is an answer of its own, and printing one beside "dry" would make
+    // the state look like an inference from it.
+    val measured = listOfNotNull(
+        stretch.rainMM?.takeIf { it > 0.0 }?.let { String.format("%.2f mm", it) },
+        stretch.peakMMPerHour?.takeIf { it > 0.0 }?.let { "peak " + String.format("%.1f mm/h", it) },
+    ).joinToString(", ")
+    return listOf("${stretch.state} · $whenAlong · $where", measured)
+        .filter { it.isNotEmpty() }
+        .joinToString(" · ")
+}
+
 
 fun refreshLine(done: RefreshState.Done): String = when (done.status) {
     "refreshed" -> "Refreshed with a newer forecast."
@@ -354,5 +546,43 @@ fun nowTick(): Instant {
 fun formatDuration(seconds: Long?): String = when {
     seconds == null -> "?"
     seconds < 60 -> "$seconds s"
-    else -> "${seconds / 60} min"
+    seconds % 60 == 0L -> "${seconds / 60} min"
+    // The odd seconds stay on the duration: a wet stretch of 10 min 40 s and
+    // one of 11 min are different answers, and both print "10 min" the moment
+    // the seconds are dropped.
+    else -> "${seconds / 60} min ${seconds % 60} s"
+}
+
+/**
+ * The forecast an answer came from: which one, how old, and whether its age
+ * passed the freshness limit. A snapshot older than that limit but still
+ * covering the trip keeps its recommendation (DESIGN.md 6.4), so the age is
+ * stated beside the answer rather than replacing it — and named, because
+ * "stale" without the limit it staled against is a warning nobody can check.
+ */
+fun snapshotLine(reference: String?, ageSeconds: Long?, stale: Boolean, staleAfterSeconds: Long? = null): String =
+    when {
+        !stale -> "Forecast $reference — age ${formatDuration(ageSeconds)}"
+        staleAfterSeconds == null -> "Forecast $reference — age ${formatDuration(ageSeconds)} — stale"
+        else -> "Forecast $reference — age ${formatDuration(ageSeconds)} — stale: older than the " +
+            "${formatDuration(staleAfterSeconds)} freshness limit"
+    }
+
+/**
+ * How much of a trip an answer speaks for. The two durations are the claim,
+ * and the share beside them is only ever rounded down: a partial answer whose
+ * last fractions of a second rounded its percentage up to 100% would state a
+ * covered trip (DESIGN.md 6.3), which is the one thing coverage exists to keep
+ * apart.
+ */
+fun coveragePhrase(metrics: TripMetrics): String {
+    if (metrics.complete) return "all of the trip covered"
+    val share = String.format("%.1f", floor(metrics.coveragePercent * 10.0) / 10.0)
+    val covered = formatDuration(metrics.coveredSeconds)
+    val total = formatDuration(metrics.totalSeconds)
+    // Two durations that have come to read the same at whole-second
+    // resolution cannot be set beside each other as proof of a gap; the
+    // share is what still says how much of the trip was answered.
+    val where = if (covered == total) "$share% of the trip" else "$covered of $total"
+    return "$where covered — the numbers describe that part only"
 }
