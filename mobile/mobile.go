@@ -16,14 +16,19 @@
 // number that crosses this boundary never comes back differently from what it
 // was.
 //
-// The four calls whose inputs are richer than primitives — EvaluateTrip,
-// CompareDepartures, SnapshotStatus and RefreshFromCache — take one JSON
-// request and return one whole JSON answer; a request name the function does
-// not know is an
+// The eight calls whose inputs are richer than primitives — EvaluateTrip,
+// CompareDepartures, SnapshotStatus, RefreshFromCache, and the four
+// saved-route calls SaveRoute, ListSavedRoutes, OpenSavedRoute and
+// DeleteSavedRoute — take one JSON request and return one whole JSON answer;
+// a request name the function does not know is an
 // immediate error, so a UI and a binding that drift apart fail at the call
 // rather than evaluating with a silently defaulted field. InspectGPX takes
 // the file's raw bytes, and BuildTimedRoute primitives plus the file; their
-// answers are JSON strings for the app to round-trip. gomobile hands no
+// answers are JSON strings for the app to round-trip. The saved-route calls
+// are the binding's only file writes, and they touch one directory they are
+// handed — the app's private store, where a kept route's segment, clock and
+// bytes wait for reopening with no departure and no weather source among
+// them (issue #16). gomobile hands no
 // cancellable context across this boundary: every call runs synchronously to
 // completion on the caller's thread (the app calls from a worker), and no
 // call waits on anything slower than local disk — RefreshFromCache alone

@@ -58,11 +58,17 @@ class TripViewModelTest {
         // Makes a comparison call fail the way one does when the cache it was
         // reading was replaced underneath it.
         var failCompare = false
+        // The store's shelf, one record, and an opening whose bytes are the
+        // bytes an import would have carried ("gpx", base64'd).
+        var savedList = """{"routes":[]}"""
+        var savedRecord = """{"id":"0123456789abcdef","name":"Commute","savedAt":"2026-12-24T00:00:00Z",
+            "segment":2,"travel":"recorded","summary":"2 points, recorded 11m0s"}"""
+        var openResult = """{"id":"0123456789abcdef","name":"Commute","savedAt":"2026-12-24T00:00:00Z",
+            "segment":2,"travel":"recorded","summary":"2 points, recorded 11m0s","gpxBase64":"Z3B4"}"""
 
         override fun inspectGPX(gpx: ByteArray): String { calls += "inspect"; return inspect }
         override fun buildTimedRoute(gpx: ByteArray, segment: Long, speedKMH: Double, recorded: Boolean): String {
-            calls += "timed(segment=$segment,speed=$speedKMH,recorded=$recorded)"; return timed
-        }
+            calls += "timed(segment=$segment,speed=$speedKMH,recorded=$recorded)"; return timed }
         override fun evaluateTrip(request: String): String { calls += "evaluate($request)"; return evaluate }
         override fun compareDepartures(request: String): String {
             calls += "compare($request)"
@@ -71,6 +77,11 @@ class TripViewModelTest {
         }
         override fun snapshotStatus(request: String): String { calls += "status"; return status }
         override fun refreshFromCache(request: String): String { calls += "refresh($request)"; return refresh }
+        override fun saveRoute(request: String): String { calls += "save($request)"; return savedRecord }
+        override fun listSavedRoutes(request: String): String { calls += "listSaved"; return savedList }
+        override fun openSavedRoute(request: String): String { calls += "openSaved($request)"; return openResult }
+        override fun deleteSavedRoute(request: String): String {
+            calls += "deleteSaved($request)"; return """{"id":"0123456789abcdef","name":"Commute"}""" }
     }
 
     class Gate(override var hostedConfirmed: Boolean = false) : ConfirmationGate
@@ -79,7 +90,7 @@ class TripViewModelTest {
     private fun viewModel(fake: Fake, gate: Gate, body: suspend kotlinx.coroutines.test.TestScope.(TripViewModel, Fake) -> Unit) {
         val dispatcher = StandardTestDispatcher()
         runTest(dispatcher) {
-            val model = TripViewModel(fake, gate, "/data/weather", backgroundScope, dispatcher)
+            val model = TripViewModel(fake, gate, "/data/weather", "/data/routes", backgroundScope, dispatcher)
             runCurrent()
             body(model, fake)
         }
@@ -520,6 +531,90 @@ class TripViewModelTest {
             model.compare()
             runCurrent()
             assertNull("nor is a failure of a call into the replaced cache", model.state.value.error)
+        }
+    }
+
+    // --- Saved routes (issue #16): the shelf reads and writes this device's
+    // own store, and none of its paths may let a request through. ---
+
+    @Test
+    fun `saving a chosen route names the store and no cache`() {
+        val fake = Fake()
+        viewModel(fake, Gate(hostedConfirmed = true)) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.setSpeed(20.0)
+            model.setSavedName("Commute")
+            model.saveRoute()
+            runCurrent()
+            val saved = fake.calls.filter { it.startsWith("save(") }
+            assertEquals(1, saved.size)
+            assertTrue("the save names the directory it writes into", saved[0].contains("/data/routes"))
+            assertTrue("the save carries the chosen segment", saved[0].contains("\"segment\":1"))
+            assertTrue("the save carries the chosen speed", saved[0].contains("20"))
+            assertFalse("a save names no cache to contact", saved[0].contains("base"))
+            assertFalse("a save contacts nothing", fake.calls.any { it.startsWith("refresh") })
+            assertNull(model.state.value.error)
+            assertEquals(listOf("Commute"), model.state.value.saved.map { it.name })
+        }
+    }
+
+    @Test
+    fun `an unsaved import is never written to the store`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.evaluate()
+            runCurrent()
+            assertTrue("importing and evaluating saved nothing",
+                fake.calls.none { it.startsWith("save(") })
+            assertEquals(emptyList<String>(), model.state.value.saved.map { it.name })
+        }
+    }
+
+    @Test
+    fun `reopening a saved route restores its segment and clock and asks nobody anything`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.setSpeed(9.0)
+            model.openSaved("0123456789abcdef")
+            runCurrent()
+            assertEquals(listOf(1L, 2L), model.state.value.segments?.map { it.index })
+            assertEquals("the saved segment comes back chosen", 2L, model.state.value.selectedSegment)
+            assertTrue("the saved clock comes back chosen", model.state.value.useRecorded)
+            // A recorded route's record names no speed, so none overrides this one.
+            assertEquals(9.0, model.state.value.speedKMH, 0.0)
+            assertNull(model.state.value.error)
+            assertFalse(fake.calls.any { it.startsWith("refresh") })
+            assertFalse("reopening reads, it does not write", fake.calls.any { it.startsWith("save(") })
+        }
+    }
+
+    @Test
+    fun `deleting a saved route empties the shelf and sends no request`() {
+        val fake = Fake()
+        fake.savedList = """{"routes":[{"id":"0123456789abcdef","name":"Commute","savedAt":"2026-12-24T00:00:00Z",
+            "segment":1,"travel":"speed","speedKMH":15.0,"summary":"2 points, 2.73 km"}]}"""
+        viewModel(fake, Gate()) { model, _ ->
+            // The listing the opening screen reads is the whole of what a
+            // restart has to show: one record, before any action.
+            assertEquals(1, model.state.value.saved.size)
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.evaluate()
+            runCurrent()
+            assertNotNull(model.state.value.result)
+            model.deleteSaved("0123456789abcdef")
+            runCurrent()
+            assertEquals(0, model.state.value.saved.size)
+            assertNotNull("the trip open on the screen is state, not the store, and deleting does not touch it",
+                model.state.value.result)
+            assertFalse("a deletion contacts nothing", fake.calls.any { it.startsWith("refresh") })
+            assertFalse(fake.calls.any { it.startsWith("save(") })
         }
     }
 

@@ -31,7 +31,11 @@ class ManifestPolicyTest {
     fun `the only network surface is an explicit one`() {
         assertTrue(manifest.contains("android.permission.INTERNET"))
         assertFalse(manifest.contains("usesCleartextTraffic=\"true\""))
-        assertFalse("cloud backup would ship weather and settings off-device",
-            manifest.contains("android:allowBackup=\"true\""))
+        // Presence, not absence: allowBackup defaults to true, so a manifest
+        // that merely stops mentioning it would ship saved routes and the
+        // hosted choice off-device through cloud backup (DESIGN.md 7.1,
+        // issue #16 criterion 2, issue #1 story 42).
+        assertTrue("cloud backup would ship weather, routes and settings off-device",
+            manifest.contains("android:allowBackup=\"false\""))
     }
 }

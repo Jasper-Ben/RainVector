@@ -88,24 +88,43 @@ type timedRouteJSON struct {
 // departure. A recording that cannot time its own segment is refused with
 // the speed option named, never silently timed by it.
 func BuildTimedRoute(gpx []byte, segment int64, speedKMH float64, recorded bool) (string, error) {
-	if len(gpx) > maxGPXBytes {
-		return "", fmt.Errorf("the GPX file is %d bytes, larger than the %d byte limit", len(gpx), maxGPXBytes)
-	}
-	if speedKMH > 0 && recorded {
-		return "", fmt.Errorf("speed and recorded timings are one timing each: name one, not both")
-	}
-	if speedKMH <= 0 && !recorded {
-		return "", fmt.Errorf("name one timing: a speed in km/h, or recorded=true to reuse the travel times the file records")
-	}
-	segments, err := route.FromGPX(gpx)
+	encoded, _, err := timeSegment(gpx, segment, speedKMH, recorded)
 	if err != nil {
 		return "", err
 	}
+	raw, err := json.Marshal(encoded)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// timeSegment is BuildTimedRoute's rule in one place: the picked file, one
+// chosen segment, and exactly one named clock, answered with the timed route
+// it builds and the summary of the segment it was read from. Saving a route
+// asks the same question — can this choice time this segment at all — so a
+// save cannot accept what a timing call would refuse, and cannot state a
+// segment in words different from the listing it came from (issue #7's rule,
+// that nothing chooses or repairs for the traveler).
+func timeSegment(gpx []byte, segment int64, speedKMH float64, recorded bool) (timedRouteJSON, string, error) {
+	if len(gpx) > maxGPXBytes {
+		return timedRouteJSON{}, "", fmt.Errorf("the GPX file is %d bytes, larger than the %d byte limit", len(gpx), maxGPXBytes)
+	}
+	if speedKMH > 0 && recorded {
+		return timedRouteJSON{}, "", fmt.Errorf("speed and recorded timings are one timing each: name one, not both")
+	}
+	if speedKMH <= 0 && !recorded {
+		return timedRouteJSON{}, "", fmt.Errorf("name one timing: a speed in km/h, or recorded=true to reuse the travel times the file records")
+	}
+	segments, err := route.FromGPX(gpx)
+	if err != nil {
+		return timedRouteJSON{}, "", err
+	}
 	if segment < 1 {
-		return "", fmt.Errorf("segment %d: segments are numbered from 1", segment)
+		return timedRouteJSON{}, "", fmt.Errorf("segment %d: segments are numbered from 1", segment)
 	}
 	if int(segment) > len(segments) {
-		return "", fmt.Errorf("segment %d names a segment the file does not hold: it has %d", segment, len(segments))
+		return timedRouteJSON{}, "", fmt.Errorf("segment %d names a segment the file does not hold: it has %d", segment, len(segments))
 	}
 	one := segments[segment-1]
 	var (
@@ -115,13 +134,13 @@ func BuildTimedRoute(gpx []byte, segment int64, speedKMH float64, recorded bool)
 	if recorded {
 		timed, err = one.AtRecordedTimes()
 		if err != nil {
-			return "", fmt.Errorf("the recorded timings cannot time this segment; time it by speed instead: %w", err)
+			return timedRouteJSON{}, "", fmt.Errorf("the recorded timings cannot time this segment; time it by speed instead: %w", err)
 		}
 		travel = "recorded"
 	} else {
 		timed, err = one.AtSpeed(speedKMH)
 		if err != nil {
-			return "", err
+			return timedRouteJSON{}, "", err
 		}
 		travel = "speed"
 	}
@@ -136,11 +155,7 @@ func BuildTimedRoute(gpx []byte, segment int64, speedKMH float64, recorded bool)
 			ElapsedNanos: int64(point.Offset),
 		})
 	}
-	raw, err := json.Marshal(out)
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
+	return out, one.Summary(), nil
 }
 
 // decodeTimedRoute reads back what BuildTimedRoute produced.

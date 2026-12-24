@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: MIT
+
+package mobile
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Jasper-Ben/RainVector/internal/fsutil"
+)
+
+// The saved-route store (issue #16; issue #1 stories 10 to 12). A traveler
+// who chooses to keep a route keeps RainVector's own copy of the picked
+// segment plus the clock that times it — never a departure, and never a
+// dependency on a weather source: these four calls read and write files
+// under one directory the app owns and contact nothing (DESIGN.md 7.1). An
+// import that was never saved is held in the app's memory only; nothing
+// here is ever written by an import, an evaluation or a comparison.
+
+// maxSavedRouteRecord bounds a record's own JSON: a record is one identity,
+// one name, one instant, one segment and one speed, and anything longer is
+// not a record but whatever else landed in the store directory.
+const maxSavedRouteRecord = 64 << 10
+
+// savedRouteNameMax bounds the name as typed. It is shown to the traveler
+// and never used as a path, so it needs no further shape.
+const savedRouteNameMax = 200
+
+// savedIdentity is the only name a store entry may have on disk, and an
+// opening or a deleting may name only this shape: an identity the store
+// wrote. A hostile or mistyped identity therefore cannot name a path outside
+// the store directory, which is the same refuse-don't-clean rule the cache
+// protocol puts on references, turned inward (DESIGN.md 4.3, #10).
+var savedIdentity = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// savedRoute is RainVector's own copy of one route: the GPX as it was
+// picked, held beside the record naming what to reuse from it — a segment,
+// a clock, a name — and never a departure or a weather source (issue #1
+// stories 10 and 12, GLOSSARY "Saved route").
+type savedRoute struct {
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	SavedAt  string  `json:"savedAt"`
+	Segment  int64   `json:"segment"`
+	Travel   string  `json:"travel"`
+	SpeedKMH float64 `json:"speedKMH,omitempty"`
+	Summary  string  `json:"summary"`
+}
+
+// fields states the record the way every answer states what it holds: a
+// stated speed appears only when the speed is the clock, so a recorded
+// route's record carries no number that would read as a speed preference.
+func (r savedRoute) fields() map[string]any {
+	field := map[string]any{
+		"id":      r.ID,
+		"name":    r.Name,
+		"savedAt": r.SavedAt,
+		"segment": r.Segment,
+		"travel":  r.Travel,
+		"summary": r.Summary,
+	}
+	if r.Travel == "speed" {
+		field["speedKMH"] = r.SpeedKMH
+	}
+	return field
+}
+
+// SaveRoute keeps the chosen segment of the picked file and the timing
+// preference that times it, in the app-private directory the app names. The
+// choice must time the segment before the save is accepted — the same rule
+// BuildTimedRoute states, from the same function — because a route that
+// cannot be timed when saved could only come back as one that fails when
+// reopened (issue #1 story 10). What arrives is RainVector's own copy; the
+// traveler's original file is never opened for writing here, and nothing
+// about a departure is kept.
+func SaveRoute(request string) (string, error) {
+	var ask struct {
+		Dir       string  `json:"dir"`
+		Name      string  `json:"name"`
+		GPXBase64 string  `json:"gpxBase64"`
+		Segment   int64   `json:"segment"`
+		SpeedKMH  float64 `json:"speedKMH"`
+		Recorded  bool    `json:"recorded"`
+	}
+	if err := decodeRequest(request, &ask); err != nil {
+		return "", err
+	}
+	if ask.Dir == "" {
+		return "", fmt.Errorf("saving names no directory to save into")
+	}
+	name := strings.TrimSpace(ask.Name)
+	switch {
+	case name == "":
+		return "", fmt.Errorf("a saved route needs the name its traveler will look for it under")
+	case len(name) > savedRouteNameMax:
+		return "", fmt.Errorf("the name is %d bytes, longer than the %d byte limit", len(name), savedRouteNameMax)
+	}
+	gpx, err := base64.StdEncoding.DecodeString(ask.GPXBase64)
+	if err != nil {
+		return "", fmt.Errorf("the picked file did not arrive whole: %w", err)
+	}
+	encoded, summary, err := timeSegment(gpx, ask.Segment, ask.SpeedKMH, ask.Recorded)
+	if err != nil {
+		return "", err
+	}
+	identity := make([]byte, 8)
+	if _, err := rand.Read(identity); err != nil {
+		return "", fmt.Errorf("naming the saved route: %w", err)
+	}
+	routeDir := filepath.Join(ask.Dir, hex.EncodeToString(identity))
+	if err := os.MkdirAll(routeDir, 0o700); err != nil {
+		return "", err
+	}
+	record := savedRoute{
+		ID:       filepath.Base(routeDir),
+		Name:     name,
+		SavedAt:  formatInstant(time.Now().UTC()),
+		Segment:  ask.Segment,
+		Travel:   encoded.Travel,
+		SpeedKMH: encoded.SpeedKMH,
+		Summary:  summary,
+	}
+	raw, err := json.Marshal(record)
+	if err != nil {
+		os.RemoveAll(routeDir)
+		return "", err
+	}
+	if err := writeSavedFile(routeDir, "route.gpx", gpx); err != nil {
+		os.RemoveAll(routeDir)
+		return "", fmt.Errorf("saving the route: %w", err)
+	}
+	if err := writeSavedFile(routeDir, "record.json", raw); err != nil {
+		os.RemoveAll(routeDir)
+		return "", fmt.Errorf("saving the route's record: %w", err)
+	}
+	return answer(record.fields()), nil
+}
+
+// writeSavedFile moves bytes into place the way the cache moves a payload:
+// written whole under a private name, then renamed, so a crash mid-save can
+// leave at most a staging file that no listing shows and a deleting identity
+// still removes.
+func writeSavedFile(dir, name string, data []byte) error {
+	staging := fsutil.StagingName(dir, name)
+	file, err := os.OpenFile(staging, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		os.Remove(staging)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		os.Remove(staging)
+		return err
+	}
+	return os.Rename(staging, filepath.Join(dir, name))
+}
+
+// ListSavedRoutes states what the store holds, newest save first, reading
+// only the records themselves. A directory of the store's own shape whose
+// record cannot be read is not a saved route and is not shown: the listing
+// states what the store can stand behind, the same rule by which a cache
+// never answers about an object no manifest names.
+func ListSavedRoutes(request string) (string, error) {
+	var ask struct {
+		Dir string `json:"dir"`
+	}
+	if err := decodeRequest(request, &ask); err != nil {
+		return "", err
+	}
+	if ask.Dir == "" {
+		return "", fmt.Errorf("listing names no directory to look in")
+	}
+	entries, err := os.ReadDir(ask.Dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return answer(map[string]any{"routes": []map[string]any{}}), nil
+		}
+		return "", err
+	}
+	routes := make([]savedRoute, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() || !savedIdentity.MatchString(entry.Name()) {
+			continue
+		}
+		record, err := readSavedRecord(ask.Dir, entry.Name())
+		if err != nil {
+			continue
+		}
+		routes = append(routes, record)
+	}
+	sort.Slice(routes, func(i, j int) bool {
+		if routes[i].SavedAt != routes[j].SavedAt {
+			return routes[i].SavedAt > routes[j].SavedAt
+		}
+		return routes[i].ID < routes[j].ID
+	})
+	fields := make([]map[string]any, 0, len(routes))
+	for _, record := range routes {
+		fields = append(fields, record.fields())
+	}
+	return answer(map[string]any{"routes": fields}), nil
+}
+
+// OpenSavedRoute hands back one saved route whole: its record and the bytes
+// as they were picked, so reopening offers the same segments and the same
+// clocks an import did, and the traveler chooses again in front of the same
+// evidence. Reading one asks nobody anything.
+func OpenSavedRoute(request string) (string, error) {
+	var ask struct {
+		Dir string `json:"dir"`
+		ID  string `json:"id"`
+	}
+	if err := decodeRequest(request, &ask); err != nil {
+		return "", err
+	}
+	if ask.Dir == "" {
+		return "", fmt.Errorf("opening names no directory to look in")
+	}
+	if !savedIdentity.MatchString(ask.ID) {
+		return "", fmt.Errorf("%q is not an identity this store writes; a saved route is named by 16 hexadecimal digits", ask.ID)
+	}
+	record, err := readSavedRecord(ask.Dir, ask.ID)
+	if err != nil {
+		return "", savedGone(ask.ID, err)
+	}
+	gpx, err := fsutil.ReadLimited(savedPath(ask.Dir, ask.ID, "route.gpx"), maxGPXBytes)
+	if err != nil {
+		return "", savedGone(ask.ID, err)
+	}
+	field := record.fields()
+	field["gpxBase64"] = base64.StdEncoding.EncodeToString(gpx)
+	return answer(field), nil
+}
+
+// DeleteSavedRoute removes RainVector's copy and only RainVector's copy:
+// the traveler's original GPX was opened read-only at pick time and is not
+// touched here, and the weather cache lives under a different directory
+// this call never names (issue #1 story 12). The deletion answers with the
+// name it removed, so the app can say what it did.
+func DeleteSavedRoute(request string) (string, error) {
+	var ask struct {
+		Dir string `json:"dir"`
+		ID  string `json:"id"`
+	}
+	if err := decodeRequest(request, &ask); err != nil {
+		return "", err
+	}
+	if ask.Dir == "" {
+		return "", fmt.Errorf("deleting names no directory to delete from")
+	}
+	if !savedIdentity.MatchString(ask.ID) {
+		return "", fmt.Errorf("%q is not an identity this store writes; a saved route is named by 16 hexadecimal digits", ask.ID)
+	}
+	routeDir := filepath.Join(ask.Dir, ask.ID)
+	if _, err := os.Stat(routeDir); err != nil {
+		return "", savedGone(ask.ID, err)
+	}
+	name := ""
+	if record, err := readSavedRecord(ask.Dir, ask.ID); err == nil {
+		name = record.Name
+	}
+	if err := os.RemoveAll(routeDir); err != nil {
+		return "", fmt.Errorf("deleting the saved route: %w", err)
+	}
+	return answer(map[string]any{"id": ask.ID, "name": name}), nil
+}
+
+// readSavedRecord reads one identity's record and checks it still says who
+// it is: a record naming a different route than the directory holding it
+// would make the listing and an opening disagree about what was saved.
+func readSavedRecord(dir, identity string) (savedRoute, error) {
+	raw, err := fsutil.ReadLimited(savedPath(dir, identity, "record.json"), maxSavedRouteRecord)
+	if err != nil {
+		return savedRoute{}, err
+	}
+	var record savedRoute
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return savedRoute{}, fmt.Errorf("the saved route's record does not read: %w", err)
+	}
+	if record.ID != identity {
+		return savedRoute{}, fmt.Errorf("the record in %s names the route %s", identity, record.ID)
+	}
+	return record, nil
+}
+
+func savedPath(dir, identity, name string) string {
+	return filepath.Join(dir, identity, name)
+}
+
+// savedGone says the only true thing when a read of an identity fails: there
+// is no route under that identity to act on. A permission failure says so
+// rather than pretending absence.
+func savedGone(identity string, err error) error {
+	if os.IsNotExist(err) {
+		return fmt.Errorf("no saved route carries the identity %s", identity)
+	}
+	return err
+}

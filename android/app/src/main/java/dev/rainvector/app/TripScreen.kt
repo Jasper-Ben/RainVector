@@ -44,10 +44,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val dir = File(filesDir, "weather/knmi").also { it.mkdirs() }
+        // Saved routes live beside the weather and not inside it: deleting
+        // one cannot move the other, and neither travels with the other's
+        // clearing (issue #16 criterion 3). filesDir is app-private, and the
+        // manifest keeps all of it out of cloud backup (DESIGN.md 7.1).
+        val routes = File(filesDir, "saved-routes").also { it.mkdirs() }
         model = TripViewModel(
             backend = GoBackend(),
             gate = SettingsStore(applicationContext),
             weatherDir = dir.absolutePath,
+            routesDir = routes.absolutePath,
             scope = scope,
         )
         setContent { MaterialTheme { TripScreen(model) { contentUri ->
@@ -78,9 +84,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Local-only status: re-reading it on every return to the screen
-        // cannot send a request, and keeps the age honest after any absence.
+        // Local-only reads: re-reading the weather status and the saved
+        // shelf on every return to the screen cannot send a request, keeps
+        // the age honest after any absence, and shows a store edited by any
+        // earlier session (issue #16 criterion 1).
         model.refreshStatus()
+        model.refreshSaved()
     }
 
     override fun onDestroy() {
@@ -145,6 +154,8 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
         SnapshotCard(state, onRefresh = model::refresh)
         RouteCard(state, onPick = { picker.launch(arrayOf("*/*")) }, onSelect = model::selectSegment,
             onSpeed = model::setSpeed, onRecorded = model::setUseRecorded)
+        SavedRoutesCard(state, onName = model::setSavedName, onSave = model::saveRoute,
+            onOpen = model::openSaved, onDelete = model::deleteSaved)
         if (state.segments != null && state.selectedSegment >= 1) {
             OutlinedTextField(
                 value = state.departure,
@@ -283,6 +294,66 @@ fun RouteCard(
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * The shelf. Saving is the traveler's one explicit act — an import stays
+ * temporary until this button is pressed — and a row states a route as the
+ * store keeps it: a name, a segment, a clock, and no departure, because
+ * RainVector keeps routes and not trips (issue #1 stories 10 to 12).
+ */
+@Composable
+fun SavedRoutesCard(
+    state: UiState,
+    onName: (String) -> Unit,
+    onSave: () -> Unit,
+    onOpen: (String) -> Unit,
+    onDelete: (String) -> Unit,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Saved routes", style = MaterialTheme.typography.titleMedium)
+            if (state.saved.isEmpty()) {
+                Text("Nothing saved yet. An imported route stays on this screen until you save it.")
+            }
+            state.saved.forEach { route ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(route.name, fontWeight = FontWeight.Bold)
+                        Text(
+                            route.summary + " — segment ${route.segment}, " +
+                                if (route.travel == "recorded") "recorded timings" else "${route.speedKMH} km/h",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    TextButton(onClick = { onOpen(route.id) }) { Text("Open") }
+                    TextButton(onClick = { onDelete(route.id) }) { Text("Delete") }
+                }
+            }
+            OutlinedTextField(
+                value = state.savedName,
+                onValueChange = onName,
+                label = { Text("Name this route") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = onSave,
+                enabled = state.gpxBytes != null && state.selectedSegment >= 1,
+            ) {
+                Text("Save this route")
+            }
+            Text(
+                "Saving, opening and deleting contact nothing: they read and write " +
+                    "this device's own store, outside any backup.",
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
     }
 }

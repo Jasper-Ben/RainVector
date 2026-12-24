@@ -16,9 +16,10 @@ import java.time.Instant
 
 /**
  * The screen's whole world: an imported file's segments, the traveler's
- * timing choice, what the machine holds of weather, one trip's answer, and
- * one window's comparison of it. The rules of what any of it means live in
- * the Go core; this class only moves state and names the six binding calls.
+ * timing choice, what the machine holds of weather, one trip's answer, one
+ * window's comparison of it, and the routes this device has chosen to keep.
+ * The rules of what any of it means live in the Go core; this class only
+ * moves state and names the ten binding calls.
  */
 sealed class RefreshState {
     data object Idle : RefreshState()
@@ -61,7 +62,24 @@ data class UiState(
     // The bytes of the imported file travel inside the state and under the
     // same generation as the segments published for them, so an evaluation
     // and an answer can never pair newer bytes with an older file's list.
+    // An import stays inside this state — the only copy that outlives the
+    // screen is one the traveler explicitly saved (issue #1 story 11).
     val gpxBytes: ByteArray? = null,
+    // What the store holds, newest first: names, segments and clocks, never
+    // departures (GLOSSARY "Saved route").
+    val saved: List<SavedRouteInfo> = emptyList(),
+    val savedName: String = "",
+)
+
+/** One kept route as the store states it: a name, a segment and a clock. */
+data class SavedRouteInfo(
+    val id: String,
+    val name: String,
+    val savedAt: String,
+    val segment: Long,
+    val travel: String,
+    val speedKMH: Double?,
+    val summary: String,
 )
 
 data class SegmentInfo(val index: Long, val summary: String, val speedUsable: Boolean, val recordedUsable: Boolean)
@@ -175,6 +193,7 @@ class TripViewModel(
     private val backend: RainvectorBackend,
     private val gate: ConfirmationGate,
     private val weatherDir: String,
+    private val routesDir: String,
     private val scope: CoroutineScope,
     private val io: CoroutineDispatcher = Dispatchers.Default,
 ) {
@@ -201,6 +220,7 @@ class TripViewModel(
 
     init {
         refreshStatus()
+        refreshSaved()
     }
 
     /**
@@ -503,6 +523,136 @@ class TripViewModel(
         }
     }
 
+    // --- Saved routes: the store's business, not the weather's. Saving,
+    // reopening, listing and deleting are file operations inside the Go
+    // core over one app-private directory; none of these paths names a
+    // cache or lets a request through (issue #16 criterion 2; issue #1
+    // story 30).
+
+    fun setSavedName(name: String) {
+        // A name to look for on the shelf is not an evaluation input, so it
+        // moves no generation and supersedes no answer.
+        _state.update { it.copy(savedName = name) }
+    }
+
+    /** Read the shelf. Like the weather status, a purely local listing. */
+    fun refreshSaved() {
+        scope.launch(io) {
+            try {
+                val answer = JSONObject(backend.listSavedRoutes(JSONObject().put("dir", routesDir).toString()))
+                val list = answer.optJSONArray("routes")
+                val saved = if (list == null) emptyList()
+                    else (0 until list.length()).map { one -> savedRouteOf(list.getJSONObject(one)) }
+                _state.update { it.copy(saved = saved) }
+            } catch (e: Exception) {
+                fail(e)
+            }
+        }
+    }
+
+    /**
+     * Keep the chosen segment of the opened file and the clock chosen for
+     * it: the traveler's one explicit act, and the only path by which
+     * picked bytes outlive the screen (issue #1 story 11). What is kept is
+     * the segment and the timing preference — never a departure, and the
+     * store directory holds no address of any weather source.
+     */
+    fun saveRoute() {
+        val current = _state.value
+        val bytes = current.gpxBytes
+        val name = current.savedName.trim()
+        if (bytes == null || current.selectedSegment < 1) {
+            _state.update { it.copy(error = "There is nothing to save yet: import a GPX and select one continuous segment.") }
+            return
+        }
+        if (name.isEmpty()) {
+            _state.update { it.copy(error = "Give the saved route a name you will look for it under.") }
+            return
+        }
+        scope.launch(io) {
+            try {
+                val request = JSONObject()
+                    .put("dir", routesDir)
+                    .put("name", name)
+                    .put("gpxBase64", java.util.Base64.getEncoder().encodeToString(bytes))
+                    .put("segment", current.selectedSegment)
+                if (current.useRecorded) request.put("recorded", true) else request.put("speedKMH", current.speedKMH)
+                val saved = savedRouteOf(JSONObject(backend.saveRoute(request.toString())))
+                _state.update {
+                    it.copy(
+                        saved = listOf(saved) + it.saved.filterNot { one -> one.id == saved.id },
+                        savedName = "",
+                        error = null,
+                    )
+                }
+            } catch (e: Exception) {
+                fail(e)
+            }
+        }
+    }
+
+    /**
+     * Reopen a saved route: its bytes come back to the picker and its
+     * segment and clock come back as the chosen ones — a saved route is a
+     * route kept for reuse, not a trip half-taken, so the screen opens with
+     * the choices in place and nothing evaluated (issue #1 story 10). The
+     * reopening moves the store's bytes and the store's listing only: no
+     * call here can reach further than this device.
+     */
+    fun openSaved(id: String) {
+        // The same opening an import gets: everything the screen was
+        // answering for retires first, so a stale answer cannot publish
+        // onto the reopened route.
+        val mine = _state.updateAndGet {
+            it.copy(
+                gpxBytes = null, segments = null, selectedSegment = 0, useRecorded = false,
+                timedRoute = null, error = null,
+                inputGeneration = it.inputGeneration + 1,
+            ).superseded()
+        }.inputGeneration
+        scope.launch(io) {
+            try {
+                val answer = JSONObject(
+                    backend.openSavedRoute(JSONObject().put("dir", routesDir).put("id", id).toString())
+                )
+                val bytes = java.util.Base64.getDecoder().decode(answer.getString("gpxBase64"))
+                val segments = inspectSegments(backend.inspectGPX(bytes))
+                val segment = answer.getLong("segment")
+                val travel = answer.getString("travel")
+                val speed = answer.optDoubleOrNull("speedKMH")
+                _state.update {
+                    if (it.inputGeneration != mine) it
+                    else it.copy(
+                        gpxBytes = bytes,
+                        segments = segments,
+                        selectedSegment = if (segments.any { one -> one.index == segment }) segment else 0,
+                        useRecorded = travel == "recorded",
+                        speedKMH = if (travel == "speed" && speed != null) speed else it.speedKMH,
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { if (it.inputGeneration != mine) it else it.copy(error = e.message ?: e.javaClass.simpleName) }
+            }
+        }
+    }
+
+    /**
+     * Remove RainVector's copy of a saved route. The traveler's original
+     * GPX was read-only at pick time and the weather cache lives under
+     * another directory this call never names (issue #1 story 12); a trip
+     * already open on the screen is state, not stored, and stays.
+     */
+    fun deleteSaved(id: String) {
+        scope.launch(io) {
+            try {
+                backend.deleteSavedRoute(JSONObject().put("dir", routesDir).put("id", id).toString())
+                _state.update { it.copy(saved = it.saved.filterNot { one -> one.id == id }) }
+            } catch (e: Exception) {
+                fail(e)
+            }
+        }
+    }
+
     fun refreshStatus() {
         scope.launch(io) { refreshStatusNow() }
     }
@@ -536,6 +686,17 @@ fun inspectSegments(raw: String): List<SegmentInfo> {
         )
     }
 }
+
+fun savedRouteOf(record: JSONObject) = SavedRouteInfo(
+    id = record.getString("id"),
+    name = record.getString("name"),
+    savedAt = record.optString("savedAt"),
+    segment = record.getLong("segment"),
+    travel = record.getString("travel"),
+    // A recorded route's record names no speed: absent, never zero.
+    speedKMH = record.optDoubleOrNull("speedKMH"),
+    summary = record.optString("summary"),
+)
 
 fun parseSnapshot(answer: JSONObject): SnapshotInfo = SnapshotInfo(
     installed = answer.optBoolean("installed", false),
