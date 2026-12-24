@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+.gradle/
+.build/
+app/build/
+app/libs/
+.gomobile/
+local.properties
+.kotlin/
+build/

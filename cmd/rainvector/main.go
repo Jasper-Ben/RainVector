@@ -23,6 +23,7 @@ import (
 	"github.com/alecthomas/kong"
 
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
+	"github.com/Jasper-Ben/RainVector/internal/fsutil"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
 	"github.com/Jasper-Ben/RainVector/internal/route"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
@@ -66,7 +67,7 @@ func (flags routeFlags) timedRoute() (timedAnswer, error) {
 	case flags.Speed == nil && !flags.Recorded:
 		return timedAnswer{}, errors.New("name a timing: --speed in km/h, or --recorded-timings to reuse the travel times the file records")
 	}
-	gpx, err := readLimited(flags.GPX, maxRouteBytes)
+	gpx, err := fsutil.ReadLimited(flags.GPX, maxRouteBytes)
 	if err != nil {
 		return timedAnswer{}, err
 	}
@@ -180,7 +181,7 @@ func (flags snapshotFlags) open() (*decoded, error) {
 	case flags.Snapshot != "" && flags.Forecast != "":
 		return nil, errors.New("name one forecast source: provider files or --snapshot, not both")
 	case flags.Snapshot != "":
-		payload, err := readLimited(flags.Snapshot, snapshot.MaxPayloadBytes)
+		payload, err := fsutil.ReadLimited(flags.Snapshot, snapshot.MaxPayloadBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -207,7 +208,7 @@ func (flags snapshotFlags) open() (*decoded, error) {
 	if flags.Revisions == "" {
 		return nil, errors.New("pairing requires --revisions with KNMI Open Data file records")
 	}
-	raw, err := readLimited(flags.Revisions, maxRevisionsBytes)
+	raw, err := fsutil.ReadLimited(flags.Revisions, maxRevisionsBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -312,24 +313,6 @@ const (
 	maxRouteBytes     = 32 << 20
 	maxRevisionsBytes = 1 << 20
 )
-
-// readLimited reads a file whole or refuses it for being oversized; a
-// silently truncated route or revision record would corrupt the answer.
-func readLimited(path string, limit int64) ([]byte, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%s is larger than the %d byte limit", path, limit)
-	}
-	return data, nil
-}
 
 // wallClock is the one reading of the clock behind an answer: every "now" in
 // the arguments — a departure, a window endpoint — names this instant, so an

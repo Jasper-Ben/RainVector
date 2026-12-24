@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 )
 
@@ -370,15 +371,15 @@ func directoryState(t *testing.T, dir string) string {
 		return "unreadable directory: " + walk.Error()
 	}
 	slices.Sort(holds)
-	raw, err := os.ReadFile(filepath.Join(dir, cacheStateName))
+	raw, err := os.ReadFile(filepath.Join(dir, cacheclient.StateName))
 	if err != nil {
-		return "no " + cacheStateName + ": " + err.Error()
+		return "no " + cacheclient.StateName + ": " + err.Error()
 	}
-	book := cacheBook{}
+	book := cacheclient.Book{}
 	if err := json.Unmarshal(raw, &book); err != nil {
-		return "unreadable " + cacheStateName + ": " + err.Error()
+		return "unreadable " + cacheclient.StateName + ": " + err.Error()
 	}
-	state := book.answer()
+	state := book.Answer()
 	digest, err := digestFile(filepath.Join(dir, state.File))
 	if err != nil {
 		return "unreadable payload " + state.File + ": " + err.Error()

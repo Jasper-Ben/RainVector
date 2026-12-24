@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-License-Identifier: MIT
+
+The permission surface is the privacy claim: INTERNET exists because an
+explicit weather refresh is a network action. No location permission is
+requested or needed — routes arrive through the system file picker (issue #14
+criterion 2), and no other user action ever touches the network (ADR 0001).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Saved routes and credentials are excluded from cloud backup by
+         never being backed up at all; a device's forecast cache restores by
+         refreshing, not by shipping weather through Google (DESIGN.md 7.1). -->
+    <application
+        android:label="RainVector"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:usesCleartextTraffic="false"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

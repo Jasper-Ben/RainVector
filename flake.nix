@@ -24,6 +24,7 @@
             ./go.sum
             ./cmd
             ./internal
+            ./mobile
             ./testdata
             ./tools/check.sh
           ];
@@ -42,7 +43,7 @@
         # Module dependencies fetched from the public Go module proxy, named
         # by go.mod and go.sum. Replace with the hash nix reports after a
         # dependency change.
-        vendorHash = "sha256-SI6dmlNq0jjIYS0x9orYDgLnz9boSckUsMevfe2BlHE=";
+        vendorHash = "sha256-JRd5Z40bwj2QbxOXSPdAQ8gh0Fbm2qTSHqXVi2guaFY=";
         # The calculation core and the HDF5 reader are pure Go, so no C
         # toolchain takes part in the result.
         env.CGO_ENABLED = 0;

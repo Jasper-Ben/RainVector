@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
+	"github.com/Jasper-Ben/RainVector/internal/fsutil"
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
@@ -236,7 +238,7 @@ func TestAFailingCacheNeverReplacesAUsableSnapshot(t *testing.T) {
 			}
 			kept := installedPayload(t, dir)
 			before := cache.snapshotState(dir)
-			installedDigest, err := fileDigest(kept)
+			installedDigest, err := fsutil.FileDigest(kept)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -253,7 +255,7 @@ func TestAFailingCacheNeverReplacesAUsableSnapshot(t *testing.T) {
 			if after != before {
 				t.Errorf("the broken cache changed what is installed, and the answer said:\n%s", stdout.String())
 			}
-			got, err := fileDigest(kept)
+			got, err := fsutil.FileDigest(kept)
 			if err != nil || got != installedDigest {
 				t.Errorf("the installed payload changed (%v):\n%s", err, stdout.String())
 			}
@@ -468,18 +470,18 @@ func (c *fakeCache) offerAt(payload []byte, publishedAt time.Time) {
 // the record plus the payload's digest, so a test can say nothing changed
 // without reading every byte twice.
 func (c *fakeCache) snapshotState(dir string) string {
-	raw, err := os.ReadFile(filepath.Join(dir, cacheStateName))
+	raw, err := os.ReadFile(filepath.Join(dir, cacheclient.StateName))
 	if err != nil {
-		return "no " + cacheStateName
+		return "no " + cacheclient.StateName
 	}
-	book := cacheBook{}
+	book := cacheclient.Book{}
 	if err := json.Unmarshal(raw, &book); err != nil {
-		return "unreadable " + cacheStateName
+		return "unreadable " + cacheclient.StateName
 	}
-	state := book.answer()
-	digest, err := fileDigest(filepath.Join(dir, state.File))
+	state := book.Answer()
+	digest, err := fsutil.FileDigest(filepath.Join(dir, state.File))
 	if err != nil {
-		return fmt.Sprintf("%s records %s, which cannot be read: %v", cacheStateName, state.File, err)
+		return fmt.Sprintf("%s records %s, which cannot be read: %v", cacheclient.StateName, state.File, err)
 	}
 	return fmt.Sprintf("base=%s file=%s digest=%s etag=%s published=%s reference=%s revision=%s",
 		state.Base, state.File, digest, state.ETag, formatTime(state.PublishedAt), formatTime(state.Reference), state.Revision)
@@ -675,7 +677,7 @@ func objectPath(t *testing.T, digest string) string {
 // payloadDigest is the digest of a file a test wants to compare with another file.
 func payloadDigest(t *testing.T, path string) string {
 	t.Helper()
-	digest, err := fileDigest(path)
+	digest, err := fsutil.FileDigest(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -699,7 +701,7 @@ func writeTestJSON(w http.ResponseWriter, document any) {
 
 // installedRecord is what a cache directory says stands installed: the record of
 // the cache it is pointed at, or the freshest one here when nothing was ever
-// installed from that address (cacheBook.answer).
+// installed from that address (cacheclient.Book.Answer).
 // forecastRecord is the forecast file the payload credits its samples to.
 func forecastRecord(opened *snapshot.Snapshot) snapshot.Source {
 	for _, one := range opened.Metadata().Provenance.Sources {
@@ -710,15 +712,15 @@ func forecastRecord(opened *snapshot.Snapshot) snapshot.Source {
 	return snapshot.Source{}
 }
 
-func installedRecord(t *testing.T, dir string) cacheState {
+func installedRecord(t *testing.T, dir string) cacheclient.State {
 	t.Helper()
-	book, note := readCacheBook(dir)
+	book, note := cacheclient.ReadBook(dir)
 	if note != "" {
-		t.Fatalf("%s: %s", cacheStateName, note)
+		t.Fatalf("%s: %s", cacheclient.StateName, note)
 	}
-	state := book.answer()
+	state := book.Answer()
 	if state.File == "" {
-		t.Fatalf("%s records no installed snapshot in %s", cacheStateName, dir)
+		t.Fatalf("%s records no installed snapshot in %s", cacheclient.StateName, dir)
 	}
 	return state
 }

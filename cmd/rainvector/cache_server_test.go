@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
+	"github.com/Jasper-Ben/RainVector/internal/fsutil"
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/server/distribution"
 	"github.com/Jasper-Ben/RainVector/internal/server/storage"
@@ -491,7 +493,7 @@ func TestARefreshOverHTTPSAnswersWithoutAskingAnything(t *testing.T) {
 	if !strings.HasPrefix(out, "refreshed snapshot") {
 		t.Errorf("the HTTPS refresh did not install a snapshot:\n%s", out)
 	}
-	if got, err := fileDigest(installedPayload(t, dir)); err != nil {
+	if got, err := fsutil.FileDigest(installedPayload(t, dir)); err != nil {
 		t.Fatal(err)
 	} else if want := digestBytes(payload); got != want {
 		t.Errorf("the payload installed over HTTPS is %s, the cache published %s", got, want)
@@ -684,7 +686,7 @@ func TestAPayloadThatWasCorruptedWhereItLayIsFetchedAgain(t *testing.T) {
 	if !strings.Contains(out, "not usable here") {
 		t.Errorf("a corrupted payload was believed because the shelf said nothing had changed:\n%s", out)
 	}
-	if got, err := fileDigest(installedPayload(t, dir)); err != nil {
+	if got, err := fsutil.FileDigest(installedPayload(t, dir)); err != nil {
 		t.Fatal(err)
 	} else if want := digestBytes(payload); got != want {
 		t.Errorf("the restored payload is %s, the cache publishes %s:\n%s", got, want, out)
@@ -867,7 +869,7 @@ func TestAnUnusableCopyDoesNotOpenTheDoorToOlderWeather(t *testing.T) {
 
 // recordFor is what one cache's record says, which is not necessarily what the
 // directory as a whole holds.
-func recordFor(t *testing.T, dir, base string) cacheState {
+func recordFor(t *testing.T, dir, base string) cacheclient.State {
 	t.Helper()
 	// A record is keyed by the address the client settled on, so asking about one
 	// cache means naming it the way the address book does rather than the way a
@@ -876,7 +878,7 @@ func recordFor(t *testing.T, dir, base string) cacheState {
 	if err != nil {
 		t.Fatalf("the test named a cache by an address the client would refuse (%q): %v", base, err)
 	}
-	book, note := readCacheBook(dir)
+	book, note := cacheclient.ReadBook(dir)
 	if note != "" {
 		t.Fatalf("the cache record is itself unreadable: %s", note)
 	}

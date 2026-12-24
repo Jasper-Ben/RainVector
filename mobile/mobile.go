@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: MIT
+
+// Package mobile is the Go mobile binding surface of RainVector: the batched,
+// simple-typed functions the Android app calls across the language boundary
+// (DESIGN.md 6.1, 7.1). Every function here is an adapter into the same
+// packages the CLI drives — route timing, the forecast core and the cache
+// client — so an answer on a phone is computed by exactly the code that is
+// tested on a desktop, and nothing in a route-and-evaluate path opens a
+// socket: weather arrives only through RefreshFromCache, an action the
+// traveler takes deliberately (DESIGN.md 4.3; issue #1 stories 29 to 31).
+//
+// Values that are richer than a primitive travel as JSON strings, which the
+// app round-trips through the boundary unexamined. Times are RFC 3339 with
+// every nanosecond the input carried; durations are whole nanoseconds, so a
+// number that crosses this boundary never comes back differently from what it
+// was.
+//
+// The three calls whose inputs are richer than primitives — EvaluateTrip,
+// SnapshotStatus and RefreshFromCache — take one JSON request and return one
+// whole JSON answer; a request name the function does not know is an
+// immediate error, so a UI and a binding that drift apart fail at the call
+// rather than evaluating with a silently defaulted field. InspectGPX takes
+// the file's raw bytes, and BuildTimedRoute primitives plus the file; their
+// answers are JSON strings for the app to round-trip. gomobile hands no
+// cancellable context across this boundary: every call runs synchronously to
+// completion on the caller's thread (the app calls from a worker), and no
+// call waits on anything slower than local disk — RefreshFromCache alone
+// touches the network, bounded by its own HTTP timeouts, never by a
+// cancellation the app must remember to honour.
+package mobile

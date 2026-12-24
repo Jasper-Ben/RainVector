@@ -2,7 +2,7 @@
 
 RainVector helps cyclists and commuters decide **when to leave on a route they already plan to take**. It compares predicted rain along the route at different departure times. The initial focus is the Netherlands, using KNMI radar forecasts.
 
-**Status: first buildable slice.** The offline CLI works: point it at a GPX route and two local KNMI radar files and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one either from KNMI with your own personal key, or from a RainVector cache with no key and nothing about your trip in the request. There is no app or hosted cache yet, though a cache is now something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
+**Status: first buildable slice.** The offline CLI works: point it at a GPX route and two local KNMI radar files and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one either from KNMI with your own personal key, or from a RainVector cache with no key and nothing about your trip in the request. An Android cache-only preview now builds from this repository (see [Development](#development)); a public hosted cache is not running yet, though a cache is now something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
@@ -177,6 +177,31 @@ bash tools/check.sh
 There is deliberately no CI workflow in the repository: both commands above are
 the whole contract, and `nix develop` adds the Python reference readers the
 [feasibility notes](docs/feasibility/) use on top of the same Go toolchain.
+
+### Android (cache-only preview)
+
+The Android app evaluates trips with the same Go module the CLI uses: the
+bindings in [`mobile/`](mobile/) are generated into an AAR by `gomobile` from
+this checkout, never shipped as a prebuilt binary, and the Kotlin UI in
+[`android/`](android/) is a thin adapter over five binding calls. The preview
+talks to a hosted-style cache only, and only when you press Refresh —
+importing a GPX, choosing its segment and timing, and evaluating a trip make
+no network requests at all, and a self-test in the binding suite repeats that
+claim in a process with no route to anywhere. Confirming the weather source
+on first launch is what makes the refresh path possible at all; before that
+the app contacts nothing.
+
+```sh
+bash tools/android-build.sh debug   # AAR from this checkout, then the APK
+```
+
+The script names the exact toolchain it accepts — Go, Gradle, NDK, and the
+`gomobile` revision are pinned in its header, and a build with any other
+version says so instead of quietly producing something different; the
+Android SDK must hold the pinned platform and build-tools, and a JDK must be
+on `PATH`. Nothing downloaded ever stands in for the bindings. Direct and self-hosted weather sources arrive with their
+own tickets ([#17, #18](https://github.com/Jasper-Ben/RainVector/issues/17));
+this preview labels itself cache-only.
 
 ## Project links
 

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
+# Build the RainVector Android app from source: the Go bindings first (gomobile
+# against this checkout, never a downloaded or checked-in binary), then the
+# Gradle build against them. Every tool is pinned or reported, and the
+# dependency graph carries no proprietary SDK (DESIGN.md 9, issue #14
+# criterion 1, #62's F-Droid rule).
+#
+# Environment:
+#   ANDROID_HOME (or ANDROID_SDK_ROOT)  SDK with platforms/android-35 and a build-tools version
+#   ANDROID_NDK_HOME (or $ANDROID_HOME/ndk)  NDK used by gomobile's cgo link
+#   JAVA_HOME                          JDK 17 or 21
+#   GRADLE_BIN                         gradle launcher (default: gradle on PATH)
+set -euo pipefail
+
+fail() { printf 'android-build: %s\n' "$*" >&2; exit 1; }
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+checkout=$PWD
+
+# The pinned x/mobile whose gomobile generates the binding. Changing it is a
+# reviewed change, like any dependency: F-Droid builds the same commit.
+gomobile_version=v0.0.0-20261210021432-8278c22f72ca
+
+# The pinned toolchain (DESIGN.md 9 and 11.1): this exact set builds the
+# artifacts, and a build with any other version says so instead of silently
+# producing something different. Change these together with go.mod, the Gradle
+# configuration, and android/DEPENDENCIES.md, in one reviewed commit.
+go_pin=1.27.4
+gradle_pin=8.14.9
+ndk_pin=27.2.12479018
+
+: "${GOPATH:=$HOME/go}"
+export LC_ALL=C GOTOOLCHAIN=local GOFLAGS= GOENV=off GOWORK=off
+command -v go >/dev/null || fail 'a go toolchain must be on PATH (pinned below)'
+go version
+[[ $(go env GOVERSION) == "go${go_pin}" ]] \
+    || fail "the build pins go ${go_pin} (found $(go env GOVERSION); see flake.nix)"
+
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+[[ -n $sdk && -d $sdk ]] || fail 'set ANDROID_HOME to an Android SDK with platforms/android-35'
+ndk=${ANDROID_NDK_HOME:-}
+if [[ -z $ndk && -d $sdk/ndk ]]; then ndk=$sdk/ndk/$ndk_pin; fi
+[[ -n $ndk && -d $ndk ]] || fail "the build pins NDK ${ndk_pin}; set ANDROID_NDK_HOME to it"
+ndk_revision=$(sed -nE 's/^(NDK_REVISION|Pkg\.Revision)[[:space:]]*=[[:space:]]*([0-9.]+).*/\2/p' "$ndk/source.properties" 2>/dev/null | head -n1)
+[[ ${ndk_revision:-} == "$ndk_pin" ]] \
+    || fail "the build pins NDK ${ndk_pin} (found revision ${ndk_revision:-unknown})"
+export ANDROID_HOME=$sdk ANDROID_SDK_ROOT=$sdk ANDROID_NDK_HOME=$ndk
+# Everything this build touches is pinned or reported (DESIGN.md 11.1): the
+# gomobile revision above is pinned by version, the app's compileSdk and
+# build-tools are pinned by the Gradle configuration, and the remaining
+# floors are checked and reported here.
+[[ -d $sdk/platforms/android-35 ]] \
+    || fail 'the SDK needs platforms/android-35, the version compileSdk is pinned to'
+printf 'toolchain: sdk=%s ndk=%s go=%s gradle=%s (pins: go=%s gradle=%s ndk=%s gomobile=%s)\n' \
+    "$sdk" "$ndk_revision" "$(go env GOVERSION)" "${GRADLE_BIN:-gradle on PATH}" \
+    "$go_pin" "$gradle_pin" "$ndk_pin" "$gomobile_version"
+
+target=${1:-debug}
+case $target in
+    debug|release|aar) ;;
+    *) fail "unknown target '$target' (want debug, release, or aar)" ;;
+esac
+
+printf '\n== Go bindings: gomobile %s against this checkout ==\n' "$gomobile_version"
+gomobile_bin=$checkout/android/.gomobile/gomobile
+mkdir -p "$checkout/android/.gomobile"
+# gomobile and the gobind it builds stay beside each other, on PATH for the
+# whole run, so the pair a build used is one pinned pair.
+export PATH="$checkout/android/.gomobile:$PATH"
+GOBIN=$checkout/android/.gomobile go install "golang.org/x/mobile/cmd/gomobile@$gomobile_version"
+# gomobile finds its gobind on PATH; keep the whole pair in one pinned place.
+GOBIN=$checkout/android/.gomobile "$gomobile_bin" init
+rm -f "$checkout/android/app/libs/rainvector.aar"
+mkdir -p "$checkout/android/app/libs"
+"$gomobile_bin" bind -target=android -androidapi=30 \
+    -o "$checkout/android/app/libs/rainvector.aar" ./mobile
+printf 'built android/app/libs/rainvector.aar from commit %s\n' "$(git rev-parse --short HEAD)"
+
+if [[ $target == aar ]]; then exit 0; fi
+
+gradle_bin=${GRADLE_BIN:-gradle}
+command -v "$gradle_bin" >/dev/null || fail 'gradle must be available (or set GRADLE_BIN)'
+gradle_version=$("$gradle_bin" --version 2>/dev/null | sed -nE 's/^Gradle ([0-9.]+).*/\1/p' | head -n1)
+[[ $gradle_version == "$gradle_pin" ]] \
+    || fail "the build pins Gradle ${gradle_pin} (found ${gradle_version:-none})"
+printf '\n== Android app: %s (gradle %s) ==\n' "$target" "$gradle_version"
+(
+    cd "$checkout/android"
+    "${GRADLE_BIN:-gradle}" --no-daemon --console=plain ":app:assemble${target^}"
+)
+printf '\nAPK: android/app/build/outputs/apk/%s/app-%s.apk\n' "$target" "$target"

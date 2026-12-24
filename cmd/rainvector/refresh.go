@@ -13,11 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
+	"github.com/Jasper-Ben/RainVector/internal/fsutil"
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi/opendata"
@@ -84,7 +85,17 @@ func (cmd *refreshCmd) Run(host runContext) error {
 		if err != nil {
 			return err
 		}
-		return refreshCache(ctx, client, dir, host.stdout)
+		// The refresh's rules belong to cacheclient, which the Android
+		// binding calls too; this command only says the outcome in its
+		// own voice.
+		result, err := cacheclient.Refresh(ctx, client, dir)
+		if result.Verb != "" {
+			printCacheAnswer(result.Verb, host.stdout, dir, result.State)
+		}
+		if result.Reported {
+			printNotes(host.stdout, result.Notes)
+		}
+		return err
 	}
 	// A personal key is only ever offered to KNMI itself (or to a loopback
 	// fake in the tests); an override that names any other endpoint is a
@@ -109,7 +120,7 @@ func (cmd *refreshCmd) refresh(ctx context.Context, client *opendata.Client, dir
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	unlock, err := lockDir(dir)
+	unlock, err := fsutil.LockDir(dir)
 	if err != nil {
 		return err
 	}
@@ -244,12 +255,12 @@ func installPair(ctx context.Context, client *opendata.Client, dir string, state
 		}
 	}
 
-	staged := stagingName(dir, forecast.Name)
+	staged := fsutil.StagingName(dir, forecast.Name)
 	if err := os.WriteFile(staged, forecastBytes, installedPermissions); err != nil {
 		return err
 	}
 	defer os.Remove(staged)
-	stagedMask := stagingName(dir, mask.Name)
+	stagedMask := fsutil.StagingName(dir, mask.Name)
 	if err := os.WriteFile(stagedMask, maskBytes, installedPermissions); err != nil {
 		return err
 	}
@@ -350,7 +361,7 @@ func commitPair(dir string, swaps []pairSwap, commit func() error) error {
 		live := filepath.Join(dir, f.name)
 		k := kept{live: live, added: true}
 		if _, err := os.Stat(live); err == nil {
-			k.copy = stagingName(dir, f.name+".previous")
+			k.copy = fsutil.StagingName(dir, f.name+".previous")
 			k.added = false
 			if err := copyFile(live, k.copy); err != nil {
 				return fail(err)
@@ -458,8 +469,8 @@ func recoverInterruptedCommit(dir string, state installedState) ([]string, error
 			notes = append(notes, fmt.Sprintf("%s: a previous install left %s behind, and no recorded digest can tell its bytes from a torn copy; neither file was touched", name, entry.Name()))
 			continue
 		}
-		liveDigest, liveErr := fileDigest(live)
-		pieceDigest, pieceErr := fileDigest(piece)
+		liveDigest, liveErr := fsutil.FileDigest(live)
+		pieceDigest, pieceErr := fsutil.FileDigest(piece)
 		switch {
 		case liveErr == nil && liveDigest == record.SHA256:
 			_ = os.Remove(piece) // the commit completed; the copy is debris
@@ -542,7 +553,7 @@ func installedCurrent(dir string, state installedState, forecast, mask opendata.
 			!pair.state.LastModified.Equal(pair.file.LastModified) {
 			return false
 		}
-		digest, err := fileDigest(filepath.Join(dir, pair.file.Name))
+		digest, err := fsutil.FileDigest(filepath.Join(dir, pair.file.Name))
 		if err != nil || digest != pair.state.SHA256 {
 			return false
 		}
@@ -551,7 +562,7 @@ func installedCurrent(dir string, state installedState, forecast, mask opendata.
 }
 
 func readInstalled(dir string) (installedState, string) {
-	raw, err := readLimited(filepath.Join(dir, revisionsFileName), maxStateFileBytes)
+	raw, err := fsutil.ReadLimited(filepath.Join(dir, revisionsFileName), maxStateFileBytes)
 	if os.IsNotExist(err) {
 		return installedState{}, ""
 	}
@@ -571,39 +582,11 @@ func writeInstalled(dir string, state installedState) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	staged := stagingName(dir, revisionsFileName)
+	staged := fsutil.StagingName(dir, revisionsFileName)
 	if err := os.WriteFile(staged, raw, installedPermissions); err != nil {
 		return err
 	}
 	return os.Rename(staged, filepath.Join(dir, revisionsFileName))
-}
-
-// stagingName keeps two refreshes sharing a directory from publishing
-// through each other's half-written files.
-func stagingName(dir, name string) string {
-	// The instant names each attempt uniquely: a later process that
-	// reuses a crashed one's PID can neither collide with nor truncate
-	// a backup the recovery sweep deliberately left standing.
-	return filepath.Join(dir, "."+name+"."+strconv.Itoa(os.Getpid())+
-		"-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".part")
-}
-
-// lockDir holds one exclusive lock so concurrent refreshes cannot commit in
-// each other's wake — without it, the older writer could still finish last
-// and move the snapshot backwards.
-func lockDir(dir string) (func(), error) {
-	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		lock.Close()
-		return nil, fmt.Errorf("another refresh is using %s (%w)", dir, err)
-	}
-	return func() {
-		syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-		lock.Close()
-	}, nil
 }
 
 // installedPair reports the forecast file a usable state installed, so a
@@ -623,7 +606,7 @@ func installedPair(state installedState) (name string, reference time.Time, ok b
 // describes files that are really there.
 func installedSound(dir string, state installedState) (bool, string) {
 	for name, record := range state {
-		digest, err := fileDigest(filepath.Join(dir, name))
+		digest, err := fsutil.FileDigest(filepath.Join(dir, name))
 		if err != nil {
 			return false, fmt.Sprintf("%s is missing (%v)", name, err)
 		}
@@ -633,19 +616,6 @@ func installedSound(dir string, state installedState) (bool, string) {
 	}
 	return true, ""
 }
-
-func fileDigest(path string) (string, error) {
-	raw, err := readLimited(path, maxProductBytesForState)
-	if err != nil {
-		return "", err
-	}
-	digest := sha256.Sum256(raw)
-	return hex.EncodeToString(digest[:]), nil
-}
-
-// maxProductBytesForState bounds a digest read: a file beyond the bound of a
-// real product cannot describe a snapshot whatever its record claims.
-const maxProductBytesForState = 64 << 20
 
 // providerRevision states a provider record as the pairing check reads it,
 // attested by the bracket installPair just completed: installPair re-reads
