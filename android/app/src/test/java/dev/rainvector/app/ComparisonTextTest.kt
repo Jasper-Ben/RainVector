@@ -57,9 +57,10 @@ class ComparisonTextTest {
     @Test
     fun `a partial row qualifies every number on it`() {
         val line = candidateLine(candidate("2026-12-13T06:10:00Z", complete = false, rainMM = 0.2, coveragePercent = 45.8))
-        assertTrue(line, line.contains("45.8% of the trip covered"))
-        assertTrue("the durations are whole seconds, and are named as such: $line",
-            line.contains("about 5 min of 10 min 55 s, to the nearest second"))
+        assertTrue("the share, whatever the locale writes after it: $line",
+            Regex("45[.,]8% of the trip covered").containsMatchIn(line))
+        assertTrue("the durations are truncated, and are named as such: $line",
+            line.contains("5 min of 10 min 55 s, whole seconds rounded down"))
         assertTrue("a partial depth must not read as a whole trip's: $line", line.contains("only"))
     }
 

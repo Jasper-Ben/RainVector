@@ -568,21 +568,21 @@ fun snapshotLine(reference: String?, ageSeconds: Long?, stale: Boolean, staleAft
     }
 
 /**
- * How much of a trip an answer speaks for. The two durations are the claim,
- * and the share beside them is only ever rounded down: a partial answer whose
- * last fractions of a second rounded its percentage up to 100% would state a
- * covered trip (DESIGN.md 6.3), which is the one thing coverage exists to keep
- * apart.
+ * How much of a trip an answer speaks for, led by the share: that is the
+ * number which survives the durations arriving in whole seconds, and it is
+ * only ever rounded down, because a partial answer whose fractions rounded its
+ * percentage up to 100% would state a covered trip (DESIGN.md 6.3) — the one
+ * thing coverage exists to keep apart.
  */
 fun coveragePhrase(metrics: TripMetrics): String {
     if (metrics.complete) return "all of the trip covered"
     val share = String.format("%.1f", floor(metrics.coveragePercent * 10.0) / 10.0)
     val covered = formatDuration(metrics.coveredSeconds)
     val total = formatDuration(metrics.totalSeconds)
-    // The share is the claim, because the durations arrive in whole seconds
-    // and two of them can read alike, or read as nothing at all, while a real
-    // portion of the trip was answered. Where they do differ they are worth
-    // showing, and named as approximate for exactly that rounding.
-    val where = if (covered == total) "" else " (about $covered of $total, to the nearest second)"
+    // Where the truncated durations do differ they are worth setting out, and
+    // named as what they are: the binding floors each duration at a whole
+    // second, so 0.9 s of answered travel arrives as 0 s and never as the
+    // second nearest to it.
+    val where = if (covered == total) "" else " ($covered of $total, whole seconds rounded down)"
     return "$share% of the trip covered$where — the numbers describe that part only"
 }
