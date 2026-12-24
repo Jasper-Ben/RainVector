@@ -44,6 +44,9 @@ class ComparisonTextTest {
         assertTrue("full coverage has to be said, not assumed: $line", line.contains("all of the trip covered"))
     }
 
+    /** The share as the screen's own formatter would write it, in this locale. */
+    private fun shareOf(percent: Double) = String.format("%.1f", percent)
+
     @Test
     fun `a stale snapshot names the age and the limit it staled against`() {
         val fresh = snapshotLine("2026-12-13T06:00:00Z", 120, stale = false, staleAfterSeconds = 900)
@@ -57,8 +60,8 @@ class ComparisonTextTest {
     @Test
     fun `a partial row qualifies every number on it`() {
         val line = candidateLine(candidate("2026-12-13T06:10:00Z", complete = false, rainMM = 0.2, coveragePercent = 45.8))
-        assertTrue("the share, whatever the locale writes after it: $line",
-            Regex("45[.,]8% of the trip covered").containsMatchIn(line))
+        assertTrue("the share, as this locale writes it: $line",
+            line.contains(shareOf(45.8) + "% of the trip covered"))
         assertTrue("the durations are truncated, and are named as such: $line",
             line.contains("5 min of 10 min 55 s, whole seconds rounded down"))
         assertTrue("a partial depth must not read as a whole trip's: $line", line.contains("only"))
@@ -72,9 +75,10 @@ class ComparisonTextTest {
         )
         assertFalse("a partial answer cannot claim a covered trip: $line",
             line.contains("all of the trip covered"))
-        assertFalse("rounding a partial up to a whole trip is the one mistake: $line", line.contains("100"))
+        assertFalse("rounding a partial up to a whole trip is the one mistake: $line",
+            line.contains(shareOf(100.0)))
         assertTrue("the share is floored, whatever the locale writes after it: $line",
-            Regex("99[.,]9%").containsMatchIn(line))
+            line.contains(shareOf(99.9)))
     }
 
     @Test
@@ -106,8 +110,9 @@ class ComparisonTextTest {
                 totalSeconds = 600, coveragePercent = 99.96),
         )
         assertFalse("0 s of 1 s, or 10 min of 10 min, proves nothing: $line", line.contains("min of"))
-        assertFalse(line, line.contains("100"))
-        assertTrue("the share alone must carry the claim: $line", Regex("99[.,]9% of the trip").containsMatchIn(line))
+        assertFalse(line, line.contains(shareOf(100.0)))
+        assertTrue("the share alone must carry the claim: $line",
+            line.contains(shareOf(99.9) + "% of the trip"))
     }
 
     @Test
