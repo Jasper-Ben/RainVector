@@ -16,7 +16,7 @@ separate: **where the workloads run** and **where the forecasts live**.
 
 |                     | store: `filesystem` (a volume)      | store: `s3` (a bucket)                       |
 | ------------------- | ----------------------------------- | -------------------------------------------- |
-| one pod, both halves | `workload.combined: true` — the default, needs no shared-storage driver | legal, and rarely why you would |
+| one pod, both halves | `workload.combined: true` — avoids a `ReadWriteMany` driver | permitted, and worth nothing here: no volume is involved either way, and the pod rolls as `Recreate`, so an ingest restart interrupts serving |
 | two Deployments      | needs `ReadWriteMany` in `storage.filesystem.accessModes` | `workload.combined: false` — the shape a bucket cache runs |
 
 ## What the installation asks for
@@ -56,15 +56,13 @@ Kubernetes and a little from the shelf:
 - **No cluster-wide anything**: no clusterroles, no `hostPath`, no privileged
   containers; the volumes are a claim the chart creates or an emptyDir.
 
-What this repository's own smoke does *not* verify is a two-identity split — a
-read-only serving half and a write-capable writing half, each with its own
-credential. It is a supported shape (both halves take their credentials from
-whatever Secret you name, so two Secrets are as easy as one), and RustFS, the
-endpoint these checks run against, has no IAM to express it with: one root key
-pair, no policies. So the check proves that both halves name the shelf and the
-credentials they were given, and that they work with a bucket they were given
-access to; that the access is *narrow* is a property of the policy you write,
-which is why it is spelled out above instead.
+The smoke uses RustFS's IAM admin API to create bucket-scoped reader and writer
+identities. Each workload takes a different existing Secret; neither receives
+the administrative key. The smoke checks the live Secret references and uses
+their keys against the test bucket: the reader can GET and HEAD an object but
+cannot PUT or DELETE it; the writer can create and delete it but cannot list
+IAM users. These checks cover the fixture bucket and its policies, not policies
+on an operator's own endpoint.
 
 ## The four installs
 
@@ -160,17 +158,13 @@ crash-looping pod is read as a broken product rather than a values file:
   publishes and the doors it answers at have to state the same fact
   (docs/protocol.md).
 
-`bash tools/helm-check.sh` renders the four shapes above, holds each
-manifest against the Kubernetes schemas when `kubeconform` is on hand, and
-asserts each refusal. A run that cannot reach the schemas fails, the same as a
-run that finds a disagreement: validating against nothing is not a pass. A
-machine that genuinely has no network — the flake's sandbox, where the 200 MB
-schema tree would have to be an input of its own — says so by name with
-`HELM_CHECK_ALLOW_OFFLINE=1`, which the flake sets, and the run then reports
-that it checked the rendering and the refusals and not the schemas. A validator
-that exits without a finding is treated as a disagreement: a check that says
-nothing is not a check that passed.
-`nix flake check` runs it as `checks.chart`.
+`bash tools/helm-check.sh` renders the four shapes above, validates the native
+resources with `kubeconform`, and asserts each refusal. Missing schemas fail
+the check. In `nix flake check`, `checks.chart` receives a pinned set of strict
+Kubernetes schemas as Nix inputs, so it validates offline without a waiver.
+An operator who explicitly sets `HELM_CHECK_ALLOW_OFFLINE=1` gets a visible
+notice when schemas are unavailable and only rendering and refusals were
+checked. The repository's checks never set that waiver.
 
 ## The writing half is one pod, always
 

@@ -512,52 +512,54 @@ if [[ -n ${RAINVECTOR_S3_BUCKET:-} ]]; then
             "{{ range .Mounts }}{{ if eq .Destination \"$dest\" }}{{ .Source }}{{ end }}{{ end }}" \
             "$(service_id "$1")"
     }
-   reader_file=$(mounted cache s3_cache_credentials)
-   writer_file=$(mounted ingest s3_credentials)
-   [[ -n $reader_file && -n $writer_file && $reader_file != "$writer_file" ]] ||
-       die 'the serving and ingest containers need separate storage credential mounts'
-   [[ -z $(mounted cache s3_credentials) ]] ||
-       die "the serving half is mounting the writer's storage credential"
+    reader_file=$(mounted cache s3_cache_credentials)
+    writer_file=$(mounted ingest s3_credentials)
+    [[ -n $reader_file && -n $writer_file && $reader_file != "$writer_file" ]] ||
+        die 'the serving and ingest containers need separate storage credential mounts'
+    [[ -z $(mounted cache s3_credentials) ]] ||
+        die "the serving half is mounting the writer's storage credential"
 
-   credential_pair() { # read the documented AWS shared-credentials profile
-       run_as cat -- "$1" | awk '
-           /^[[:space:]]*\[/ { active = ($0 ~ /^[[:space:]]*\[default\][[:space:]]*$/) }
-           active && /^[[:space:]]*aws_access_key_id[[:space:]]*=/ { id = value() }
-           active && /^[[:space:]]*aws_secret_access_key[[:space:]]*=/ { key = value() }
-           function value() {
-               sub(/^[^=]*=[[:space:]]*/, "")
-               sub(/[[:space:]]+$/, "")
-               return $0
-           }
-           END { if (id == "" || key == "") exit 1; print id ":" key }
-       '
-   }
-   reader=$(credential_pair "$reader_file") || die 'cannot read the mounted S3 reader credential'
-   writer=$(credential_pair "$writer_file") || die 'cannot read the mounted S3 writer credential'
-   proxy=$(service_id proxy)
-   shelf=${RAINVECTOR_S3_ENDPOINT%/}/$RAINVECTOR_S3_BUCKET
-   prefix=${RAINVECTOR_S3_PREFIX:-}
-   object=$shelf/${prefix:+${prefix%/}/}smoke-reader-${WORK##*/}
-   signed() {
-       "${RUNTIME[@]}" exec "$proxy" curl -sS --max-time 10 \
-           --aws-sigv4 "aws:amz:${RAINVECTOR_S3_REGION:-us-east-1}:s3" "$@" "$object"
-   }
-   signed --fail --user "$writer" -X PUT --data-binary 'reader probe' ||
-       die 'the S3 writer could not create the permission probe'
-   assert_reader() {
-       local expected=$1 method=$2 status
-       shift 2
-       status=$(signed --user "$reader" -o /dev/null -w '%{http_code}' "$@") ||
-           die "the S3 reader's $method request failed"
-       [[ $status == "$expected" ]] ||
-           die "the S3 reader's $method returned HTTP $status, want $expected"
-   }
-   assert_reader 200 GetObject
-   assert_reader 200 HeadObject --head
-   assert_reader 403 PutObject -X PUT --data-binary 'forbidden write'
-   assert_reader 403 DeleteObject -X DELETE
-   signed --fail --user "$writer" -X DELETE || die 'the S3 writer could not delete the permission probe'
+    credential_pair() { # read the documented AWS shared-credentials profile
+        run_as cat -- "$1" | awk '
+            /^[[:space:]]*\[/ { active = ($0 ~ /^[[:space:]]*\[default\][[:space:]]*$/) }
+            active && /^[[:space:]]*aws_access_key_id[[:space:]]*=/ { id = value() }
+            active && /^[[:space:]]*aws_secret_access_key[[:space:]]*=/ { key = value() }
+            function value() {
+                sub(/^[^=]*=[[:space:]]*/, "")
+                sub(/[[:space:]]+$/, "")
+                return $0
+            }
+            END { if (id == "" || key == "") exit 1; print id ":" key }
+        '
+    }
+    reader=$(credential_pair "$reader_file") || die 'cannot read the mounted S3 reader credential'
+    writer=$(credential_pair "$writer_file") || die 'cannot read the mounted S3 writer credential'
+    [[ ${reader%%:*} != "${writer%%:*}" ]] ||
+        die 'the S3 reader and writer must have distinct access key IDs'
+
+    proxy=$(service_id proxy)
+    shelf=${RAINVECTOR_S3_ENDPOINT%/}
+    prefix=${RAINVECTOR_S3_PREFIX:-}
+    object=$shelf/$RAINVECTOR_S3_BUCKET/${prefix:+${prefix%/}/}smoke-reader-${WORK##*/}
+    assert_status() {
+        local principal=$1 credential=$2 expected=$3 method=$4 status
+        shift 4
+        status=$("${RUNTIME[@]}" exec "$proxy" curl -sS --max-time 10 \
+            --aws-sigv4 "aws:amz:${RAINVECTOR_S3_REGION:-us-east-1}:s3" \
+            --user "$credential" -o /dev/null -w '%{http_code}' "$@") ||
+            die "the S3 $principal's $method request failed"
+        [[ $status == "$expected" ]] ||
+            die "the S3 $principal's $method returned HTTP $status, want $expected"
+    }
+    assert_status writer "$writer" 200 PutObject -X PUT --data-binary 'reader probe' "$object"
+    assert_status reader "$reader" 200 GetObject "$object"
+    assert_status reader "$reader" 200 HeadObject --head "$object"
+    assert_status reader "$reader" 403 PutObject -X PUT --data-binary 'forbidden write' "$object"
+    assert_status reader "$reader" 403 DeleteObject -X DELETE "$object"
+    assert_status writer "$writer" 204 DeleteObject -X DELETE "$object"
+    assert_status writer "$writer" 403 ListUsers "$shelf/rustfs/admin/v3/list-users"
     say 'S3 reader GetObject/HeadObject: HTTP 200; PutObject/DeleteObject: HTTP 403'
+    say 'S3 writer PutObject: HTTP 200; DeleteObject: HTTP 204; IAM ListUsers: HTTP 403'
 fi
 # The serving half answers no stranger on the host: only the proxy publishes.
 if curl -sk --max-time 1 "https://127.0.0.1:443/" >/dev/null 2>&1; then

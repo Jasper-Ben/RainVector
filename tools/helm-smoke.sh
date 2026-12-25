@@ -120,8 +120,10 @@ HEAL_PAIR=202610151200
 NEXT_PAIR=202612130600
 
 FAKE_KEY=fake-open-data-key
-SHELF_USER=rainvectorsmoke
-SHELF_PASS=smoke-shelf-key-for-the-shelf-only
+SHELF_ADMIN=rainvectorsmoke
+SHELF_ADMIN_PASS=smoke-shelf-key-for-the-shelf-only
+SHELF_WRITER=rainvector-writer
+SHELF_WRITER_PASS=smoke-writer-key-for-the-shelf-only
 SHELF_READER=rainvector-reader
 SHELF_READER_PASS=smoke-reader-key-for-the-shelf-only
 
@@ -411,8 +413,8 @@ fresh_namespaces() {
 
 write_shelf_secrets() {
     kubectl -n "$NAMESPACE" create secret generic shelf-credentials \
-        --from-literal=access_key_id="$SHELF_USER" \
-        --from-literal=secret_access_key="$SHELF_PASS" \
+        --from-literal=access_key_id="$SHELF_WRITER" \
+        --from-literal=secret_access_key="$SHELF_WRITER_PASS" \
         --dry-run=client -o yaml | kubectl apply -f -
     kubectl -n "$NAMESPACE" create secret generic shelf-credentials-read \
         --from-literal=access_key_id="$SHELF_READER" \
@@ -497,9 +499,9 @@ write_world() {
 		          args: [/data]
 		          env:
 		            - name: RUSTFS_ACCESS_KEY
-		              value: $SHELF_USER
+		              value: $SHELF_ADMIN
 		            - name: RUSTFS_SECRET_KEY
-		              value: $SHELF_PASS
+		              value: $SHELF_ADMIN_PASS
 		          ports:
 		            - containerPort: 9000
 		          volumeMounts:
@@ -534,6 +536,8 @@ write_world() {
 		          image: $TOOL_IMAGE
 		          imagePullPolicy: IfNotPresent
 		          env:
+		            - {name: ADMIN_ID, value: $SHELF_ADMIN}
+		            - {name: ADMIN_KEY, value: $SHELF_ADMIN_PASS}
 		            - name: WRITER_ID
 		              valueFrom:
 		                secretKeyRef: {name: shelf-credentials, key: access_key_id}
@@ -550,40 +554,55 @@ write_world() {
 		            - /bin/sh
 		            - -ec
 		            - |
+		              if [ "\$WRITER_ID" = "\$READER_ID" ] || [ "\$WRITER_ID" = "\$ADMIN_ID" ] || [ "\$READER_ID" = "\$ADMIN_ID" ]; then
+		                echo 'helm-smoke: shelf admin, writer and reader must have distinct access key IDs' >&2
+		                exit 1
+		              fi
 		              shelf=http://shelf:9000
-		              signed() { curl -sS --max-time 10 --aws-sigv4 aws:amz:us-east-1:s3 "\$@"; }
-		              write() { signed --fail-with-body --user "\$WRITER_ID:\$WRITER_KEY" "\$@"; }
-		              until curl -fsS --max-time 2 "\$shelf/health" >/dev/null 2>&1; do sleep 2; done
-		              write -X PUT --data-binary '' "\$shelf/$BUCKET"
 		              iam=\$shelf/rustfs/admin/v3
-		              printf '{"secretKey":"%s","status":"enabled"}' "\$READER_KEY" |
-		                write -X PUT --data-binary @- "\$iam/add-user?accessKey=\$READER_ID"
-		              write -X PUT --data-binary '{
-		                "Version":"2012-10-17",
-		                "Statement":[
-		                  {"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::$BUCKET"]},
-		                  {"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::$BUCKET/*"]}
-		                ]
-		              }' "\$iam/add-canned-policy?name=smoke-bucket-read"
-		              write -X PUT --data-binary '' \
-		                "\$iam/set-user-or-group-policy?policyName=smoke-bucket-read&userOrGroup=\$READER_ID&isGroup=false"
+		              signed() { curl -sS --max-time 10 --aws-sigv4 aws:amz:us-east-1:s3 "\$@"; }
+		              admin() { signed --fail-with-body --user "\$ADMIN_ID:\$ADMIN_KEY" "\$@"; }
+		              grant() {
+		                id=\$1 key=\$2 policy=\$3 bucket_actions=\$4 object_actions=\$5
+		                printf '{"secretKey":"%s","status":"enabled"}' "\$key" |
+		                  admin -X PUT --data-binary @- "\$iam/add-user?accessKey=\$id"
+		                admin -X PUT --data-binary "{
+		                  \"Version\":\"2012-10-17\",
+		                  \"Statement\":[
+		                    {\"Effect\":\"Allow\",\"Action\":[\$bucket_actions],\"Resource\":[\"arn:aws:s3:::$BUCKET\"]},
+		                    {\"Effect\":\"Allow\",\"Action\":[\$object_actions],\"Resource\":[\"arn:aws:s3:::$BUCKET/*\"]}
+		                  ]
+		                }" "\$iam/add-canned-policy?name=\$policy"
+		                admin -X PUT --data-binary '' \
+		                  "\$iam/set-user-or-group-policy?policyName=\$policy&userOrGroup=\$id&isGroup=false"
+		              }
+		              until curl -fsS --max-time 2 "\$shelf/health/ready" >/dev/null 2>&1; do sleep 2; done
+		              admin -X PUT --data-binary '' "\$shelf/$BUCKET"
+		              grant "\$WRITER_ID" "\$WRITER_KEY" smoke-bucket-write '"s3:ListBucket"' \
+		                '"s3:GetObject","s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload"'
+		              grant "\$READER_ID" "\$READER_KEY" smoke-bucket-read '"s3:GetBucketLocation","s3:ListBucket"' \
+		                '"s3:GetObject"'
 		              object=\$shelf/$BUCKET/smoke-reader-probe
-		              write -X PUT --data-binary 'reader probe' "\$object"
 		              assert_status() {
-		                expected=\$1 method=\$2
-		                shift 2
-		                actual=\$(signed --user "\$READER_ID:\$READER_KEY" -o /dev/null -w '%{http_code}' "\$@" "\$object")
+		                principal=\$1 credential=\$2 expected=\$3 method=\$4
+		                shift 4
+		                actual=\$(signed --user "\$credential" -o /dev/null -w '%{http_code}' "\$@")
 		                if [ "\$actual" != "\$expected" ]; then
-		                  echo "helm-smoke: reader \$method returned HTTP \$actual, want \$expected" >&2
+		                  echo "helm-smoke: \$principal \$method returned HTTP \$actual, want \$expected" >&2
 		                  exit 1
 		                fi
 		              }
-		              assert_status 200 GetObject
-		              assert_status 200 HeadObject --head
-		              assert_status 403 PutObject -X PUT --data-binary 'forbidden write'
-		              assert_status 403 DeleteObject -X DELETE
-		              write -X DELETE "\$object"
+		              writer="\$WRITER_ID:\$WRITER_KEY"
+		              reader="\$READER_ID:\$READER_KEY"
+		              assert_status writer "\$writer" 200 PutObject -X PUT --data-binary 'reader probe' "\$object"
+		              assert_status reader "\$reader" 200 GetObject "\$object"
+		              assert_status reader "\$reader" 200 HeadObject --head "\$object"
+		              assert_status reader "\$reader" 403 PutObject -X PUT --data-binary 'forbidden write' "\$object"
+		              assert_status reader "\$reader" 403 DeleteObject -X DELETE "\$object"
+		              assert_status writer "\$writer" 204 DeleteObject -X DELETE "\$object"
+		              assert_status writer "\$writer" 403 ListUsers "\$iam/list-users"
 		              echo 'reader GetObject/HeadObject: HTTP 200; PutObject/DeleteObject: HTTP 403'
+		              echo 'writer PutObject: HTTP 200; DeleteObject: HTTP 204; IAM ListUsers: HTTP 403'
 		EOF
 
     # The front door: TLS ends here, and the public prefix is translated into

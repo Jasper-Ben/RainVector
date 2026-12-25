@@ -221,8 +221,10 @@ passes to `compose -f`, which is the honest way to try a deployment: the store
 is a file and a set of variables, not a code path, and not a flag the smoke
 invents (the point of the orthogonality is that nothing has to be):
 
-Before the bucket smoke, create an empty test bucket and provision two
-identities. The writer needs to publish and delete objects. Give a separate
+Before the bucket smoke, create an empty test bucket on RustFS and provision
+two identities. Give the writer `s3:ListBucket` on the test bucket and
+`s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and
+`s3:AbortMultipartUpload` on its objects, but no IAM permissions. Give a separate
 reader `s3:GetObject` on the test bucket's objects and `s3:GetBucketLocation`
 and `s3:ListBucket` on the test bucket itself; see the [RustFS bucket policy
 example](https://docs.rustfs.com/en/security-compliance/iam/policies#example-read-only-access-to-one-bucket).
@@ -242,7 +244,8 @@ bash tools/compose-smoke.sh
 The smoke checks the live credential mounts, then uses their keys on a
 disposable object in the same bucket: the reader must get HTTP 200 on GET and
 HEAD and HTTP 403 on PUT and DELETE. Giving both halves the same key does not
-pass this check.
+pass this check. The writer must also be able to create and delete the object
+but receive HTTP 403 from the RustFS IAM `ListUsers` endpoint.
 
 ## Two credentials, and which half holds which
 

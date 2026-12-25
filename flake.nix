@@ -280,30 +280,39 @@
                 shelf=http://127.0.0.1:9000
                 iam=$shelf/rustfs/admin/v3
                 bucket=rainvector-smoke
+                writer=rainvector-writer
+                writer_key=rainvector-writer-key
                 reader=rainvector-reader
                 reader_key=rainvector-reader-key
-                signed() {
+                admin() {
                   curl --fail-with-body --silent --show-error --max-time 10 \
                     --aws-sigv4 aws:amz:us-east-1:s3 --user rainvector:rainvector-shelf-key "$@"
                 }
-                signed -X PUT --data-binary "" "$shelf/$bucket"
-                printf '{"secretKey":"%s","status":"enabled"}' "$reader_key" |
-                  signed -X PUT --data-binary @- "$iam/add-user?accessKey=$reader"
-                signed -X PUT --data-binary "{
-                  \"Version\":\"2012-10-17\",
-                  \"Statement\":[
-                    {\"Effect\":\"Allow\",\"Action\":[\"s3:GetBucketLocation\",\"s3:ListBucket\"],\"Resource\":[\"arn:aws:s3:::$bucket\"]},
-                    {\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\"],\"Resource\":[\"arn:aws:s3:::$bucket/*\"]}
-                  ]
-                }" "$iam/add-canned-policy?name=smoke-bucket-read"
-                signed -X PUT --data-binary "" \
-                  "$iam/set-user-or-group-policy?policyName=smoke-bucket-read&userOrGroup=$reader&isGroup=false"
+                grant() {
+                  local id=$1 key=$2 policy=$3 bucket_actions=$4 object_actions=$5
+                  printf '{"secretKey":"%s","status":"enabled"}' "$key" |
+                    admin -X PUT --data-binary @- "$iam/add-user?accessKey=$id"
+                  admin -X PUT --data-binary "{
+                    \"Version\":\"2012-10-17\",
+                    \"Statement\":[
+                      {\"Effect\":\"Allow\",\"Action\":[$bucket_actions],\"Resource\":[\"arn:aws:s3:::$bucket\"]},
+                      {\"Effect\":\"Allow\",\"Action\":[$object_actions],\"Resource\":[\"arn:aws:s3:::$bucket/*\"]}
+                    ]
+                  }" "$iam/add-canned-policy?name=$policy"
+                  admin -X PUT --data-binary "" \
+                    "$iam/set-user-or-group-policy?policyName=$policy&userOrGroup=$id&isGroup=false"
+                }
+                admin -X PUT --data-binary "" "$shelf/$bucket"
+                grant "$writer" "$writer_key" smoke-bucket-write '"s3:ListBucket"' \
+                  '"s3:GetObject","s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload"'
+                grant "$reader" "$reader_key" smoke-bucket-read '"s3:GetBucketLocation","s3:ListBucket"' \
+                  '"s3:GetObject"'
 
                 credentials() {
                   install -m 644 /dev/null "$1"
                   printf '[default]\naws_access_key_id=%s\naws_secret_access_key=%s\n' "$2" "$3" >"$1"
                 }
-                credentials /tmp/shelf-credentials rainvector rainvector-shelf-key
+                credentials /tmp/shelf-credentials "$writer" "$writer_key"
                 credentials /tmp/shelf-credentials-read "$reader" "$reader_key"
               '';
               # One deployment and one script, two shelves: what differs between
