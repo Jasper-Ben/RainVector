@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: MIT
+#
+# The bucket store, for the deployment in compose.yaml:
+#
+#   docker compose -f compose.yaml -f store-s3.yaml up -d
+#
+# The same two workloads, writing to an S3-compatible bucket instead of a
+# directory: no volume is declared or mounted, and nothing on this host holds
+# the forecasts (ADR 0003's two axes, stated as two files). The lease that keeps
+# one writer is the shelf's own — a conditional create the endpoint refuses for
+# the second claimant — so a second deployment pointed at the same bucket is
+# refused by the store rather than by a coordinator this file would have to run.
+#
+# Compose replaces a service's whole command when an overlay names one, so this
+# file spells the commands out; the non-store arguments match compose.yaml.
+
+services:
+  cache:
+    command:
+      - serve
+      - --listen
+      - 0.0.0.0:8080
+      # The shelf: a bucket, addressed through an endpoint unless it is
+      # Amazon's, which the SDK resolves from the region alone.
+      - --s3-bucket
+      - ${RAINVECTOR_S3_BUCKET:?set RAINVECTOR_S3_BUCKET, the bucket this cache writes its forecasts into}
+      - --s3-endpoint
+      - ${RAINVECTOR_S3_ENDPOINT:-}
+      - --s3-region
+      - ${RAINVECTOR_S3_REGION:-us-east-1}
+      - --s3-prefix
+      - ${RAINVECTOR_S3_PREFIX:-}
+      # `=` and not a separate argument, because these are switches: an empty
+      # value interpolated as a word would read as "on".
+      - --s3-path-style=${RAINVECTOR_S3_PATH_STYLE:-true}
+      - --s3-allow-insecure-http=${RAINVECTOR_S3_ALLOW_INSECURE_HTTP:-false}
+      - --base-url
+      - ${RAINVECTOR_PUBLIC_URL:?set RAINVECTOR_PUBLIC_URL, the https address clients reach this cache at}
+      - --prefix
+      - api/v1
+    environment:
+      # The credentials are mounted as a file in the format every AWS tool
+      # reads, rather than as two variables in a deployment that shows up in
+      # `docker inspect`. This path points the AWS SDK at the reader's file;
+      # the writer's file is not mounted here (DESIGN.md 8.1).
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/s3_cache_credentials
+      # There is no EC2 here to ask about credentials, and asking is a timeout
+      # on the way to the answer that there are none.
+      AWS_EC2_METADATA_DISABLED: "true"
+    secrets:
+      # Its own name, not the writer's: DESIGN.md 8.1 keeps the credential that
+      # can write with the publisher, and the only spelling that makes that a
+      # fact about this container's mounts is a secret of its own. An overlay
+      # cannot take the writer's away afterwards — a service's secret list is
+      # merged when files are layered, not replaced — so a name that defaults to
+      # the writer's file would be a name that cannot be unwound. A deployment
+      # with one identity for both halves says so by pointing both variables at
+      # one file; a deployment with a read-only key for the reader points them
+      # apart.
+      - s3_cache_credentials
+
+  ingest:
+    command:
+      - ingest
+      - --s3-bucket
+      - ${RAINVECTOR_S3_BUCKET:?set RAINVECTOR_S3_BUCKET, the bucket this cache writes its forecasts into}
+      - --s3-endpoint
+      - ${RAINVECTOR_S3_ENDPOINT:-}
+      - --s3-region
+      - ${RAINVECTOR_S3_REGION:-us-east-1}
+      - --s3-prefix
+      - ${RAINVECTOR_S3_PREFIX:-}
+      - --s3-path-style=${RAINVECTOR_S3_PATH_STYLE:-true}
+      - --s3-allow-insecure-http=${RAINVECTOR_S3_ALLOW_INSECURE_HTTP:-false}
+      - --key-file
+      - /run/secrets/knmi_open_data_api_key
+      - --notifications
+      - ${RAINVECTOR_INGEST_NOTIFICATIONS:-knmi}
+      - --client-id
+      - ${RAINVECTOR_INGEST_CLIENT_ID:?a session name unique to this deployment}
+    environment:
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/s3_credentials
+      AWS_EC2_METADATA_DISABLED: "true"
+    secrets:
+      - knmi_open_data_api_key
+      - s3_credentials
+
+secrets:
+  # A shared-credentials file: a [default] section naming aws_access_key_id and
+  # aws_secret_access_key. The bucket itself is not made here — a cache never
+  # provisions its own storage, its versioning or its lifecycle rules
+  # (DESIGN.md 8.2, ADR 0005) — so whoever owns the storage creates it first.
+  s3_credentials:
+    file: ${RAINVECTOR_S3_CREDENTIALS_FILE:?set RAINVECTOR_S3_CREDENTIALS_FILE, the file holding the bucket's key pair}
+  # The reader's own. There is no default worth naming: a default of the
+  # writer's path would put a credential that can write into the container that
+  # answers strangers, which is the arrangement the rule exists to stop, while a
+  # path made up here would be a file the operator was never asked to create.
+  s3_cache_credentials:
+    file: ${RAINVECTOR_S3_CACHE_CREDENTIALS_FILE:?set RAINVECTOR_S3_CACHE_CREDENTIALS_FILE to the key pair the serving half reads the bucket with — the same file as RAINVECTOR_S3_CREDENTIALS_FILE where one identity does both jobs}

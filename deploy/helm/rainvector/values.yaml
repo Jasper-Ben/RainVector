@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: MIT
+#
+# The values of a RainVector cache deployment. Two questions are answered
+# here, and they are answered separately because the product keeps them
+# separate (ADR 0003, DESIGN.md 8.1): where the workloads run, and where the
+# forecasts live. A Kubernetes cache may sit on a bucket or on a volume; a
+# bucket may be written by this cluster or by a host outside it. Nothing in
+# this chart needs Kubernetes' own coordination primitives, RBAC, or the
+# cluster's API server: the single writer is a lease inside the store, which
+# is why the same rules hold here and in docker compose.
+#
+# No secret value belongs in this file or in a values override committed
+# anywhere: the chart takes the *names* of the Secrets you created, exactly
+# as the compose deployment mounts files you created (deploy/compose/.env.example).
+
+image:
+  # The image built by deploy/compose/Dockerfile, or the one you publish from
+  # it. Both halves of a cache live in this one binary; the chart runs it
+  # twice with different commands.
+  repository: localhost/rainvector-cache
+  # Empty means the chart's appVersion, so a released chart names a released
+  # cache rather than :latest, which is the only way a rollout can be re-run
+  # and mean the same thing twice.
+  tag: ""
+  # A digest instead of a tag, for an operator who pins by content: set it and
+  # the image is named repository@digest, which is the one reference that cannot
+  # be repointed underneath a rollout. A digest wins over the tag when both are
+  # given, because a pinned image that quietly fell back to a moving tag would be
+  # a pin that pinned nothing.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+commonLabels: {}
+nameOverride: ""
+fullnameOverride: ""
+
+# What one cache publishes and serves, not what it stores: a cache is one
+# provider's forecast, and a second provider is a second release of this
+# chart, with its own store underneath (DESIGN.md 8.1: one deployment, one
+# provider).
+provider: knmi
+dataset: radar_forecast
+datasetVersion: "2.0"
+region: nl
+
+# Where the forecasts live. Chosen independently of everything below.
+storage:
+  # filesystem — a volume this cluster provisions, mounted into the workloads.
+  # s3        — an S3-compatible bucket that already exists. The cache
+  #             never creates it, its versioning or its lifecycle: those
+  #             belong to the cluster's storage owner, as in compose
+  #             (DESIGN.md 8.2, ADR 0005).
+  backend: filesystem
+
+  # backend: filesystem.
+  filesystem:
+    # An existing claim, when the volume is somebody else's to make. When
+    # empty the chart creates one below.
+    claimName: ""
+    size: 10Gi
+    accessModes: [ReadWriteOnce]
+    # Empty means the cluster's default storage class.
+    storageClassName: ""
+    mountPath: /var/lib/rainvector
+
+  # backend: s3. The endpoint is the whole of what makes this a particular
+  # provider: AWS S3 is the case where you leave it empty and give a region
+  # instead; RustFS, MinIO, Ceph RGW and the rest are the case where you name
+  # it (DESIGN.md 8.2).
+  s3:
+    bucket: ""
+    # Empty means Amazon's, resolved by the SDK from the region.
+    endpoint: ""
+    region: us-east-1
+    # Keys of one cache inside a bucket that carries more than one. A prefix
+    # has to be the same on every workload that writes this store.
+    prefix: ""
+    # Address the bucket in the path rather than in the host name, which is
+    # what a provider on a private network usually needs.
+    pathStyle: true
+    # An http:// endpoint is plaintext to the shelf. Say that it is a network
+    # you control; credentials are never sent over plaintext either way, and
+    # nothing is encrypted here that TLS at the front door does not already
+    # do. The cache refuses an http endpoint without this.
+    allowInsecureHTTP: false
+    # An existing Secret holding the storage credentials, mounted into the
+    # environment through the AWS SDK's own variable names. Empty means no
+    # static credentials at all: the pod's identity, a node role, or a bucket
+    # that answers anonymously.
+    credentialsSecret: ""
+    # The Secret the *serving* half reads, when it is not the one the writer
+    # holds. DESIGN.md 8.1 keeps the write credential with the publisher and asks
+    # that what answers strangers can only read; a bucket policy is what decides
+    # which identity may write, and this value is how the two workloads are told
+    # to use two identities. Empty means the same Secret on both halves, which is
+    # right for a bucket whose policy names one identity, and for a cache whose
+    # serving half is its writer (workload.combined).
+    servingCredentialsSecret: ""
+    accessKeyIDKey: access_key_id
+    secretAccessKeyKey: secret_access_key
+    sessionTokenKey: session_token
+
+# The two shapes, which are orthogonal to the store above:
+#   combined: false — two Deployments. The serving half scales to whatever
+#     the readers need; the writing half is one pod, always. This is what a
+#     bucket cache runs, and what a filesystem cache runs on a ReadWriteMany
+#     volume.
+#   combined: true — one Deployment, one pod, both containers. For the
+#     filesystem store on a volume that only one node may mount: a cache on
+#     one node, inside Kubernetes (ADR 0003's "single-host deployment,
+#     managed as a pod").
+workload:
+  # Somewhere to write a temporary file, because a payload lands as a temporary
+  # and is read back before anything points at it (DESIGN.md 4.1). A scratch that
+  # is unbounded is a disk the cache fills, so it is bounded; a payload is a
+  # compressed radar mosaic, and this leaves room for several in flight.
+  scratch:
+    sizeLimit: 512Mi
+  # One pod carrying both halves, which is the shape that works everywhere:
+  # a filesystem volume mounted by a single pod needs no shared-storage
+  # driver at all, so `helm install` with no values at all runs a cache on a
+  # cluster with a default storage class. Set it to false to scale the
+  # serving half independently of the writing half — which needs the store to
+  # be a bucket, or a volume both pods may mount (ReadWriteMany).
+  combined: true
+
+# The address clients are pointed at, which is the address in every document
+# the cache publishes. Required, and https: the containers bind 0.0.0.0, and a
+# cache answering beyond the machine it runs on refuses to start without knowing
+# where it is answered at, rather than publishing documents with addresses it
+# guessed (cmd/rainvector-cache/main.go, checkTransport). A path here is a
+# deployment behind a proxy or at an ingress path — the documented shape, and the
+# reason a cache needs to be told rather than to guess (docs/protocol.md).
+baseUrl: ""
+
+ingress:
+  # Ingress is how a Kubernetes cache reaches the public internet; TLS ends
+  # at whatever ingress class you name, exactly as it ends at the proxy
+  # container in deploy/compose.
+  enabled: false
+  className: ""
+  host: ""
+  # The path this cache answers under. It has to agree with the path in
+  # baseUrl: a cache that is mounted at /knmi and announces / is a cache
+  # whose documents name doors that are not there.
+  path: /knmi
+  pathType: Prefix
+  annotations: {}
+  tls: []
+
+cache:
+  enabled: true
+  replicas: 1
+  listen: 0.0.0.0:8080
+  service:
+    type: ClusterIP
+    port: 8080
+    annotations: {}
+  podAnnotations: {}
+  extraEnv: []
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+ingest:
+  enabled: true
+  # Both of KNMI's ears: knmi subscribes to the Notification Service and
+  # polls as a backstop, off polls alone. A cluster whose egress cannot hold
+  # a websocket connection runs off and pays sixty seconds.
+  notifications: knmi
+  # Never below a minute: it is the interval KNMI's own guidance asks for,
+  # and a chart value is the wrong place to renegotiate it (ADR 0006).
+  pollInterval: 60s
+  apiURL: https://api.dataplatform.knmi.nl
+  keyFile: ""
+  # A stable client id, because the Notification Service replays missed
+  # events to a session it recognises. Empty means the pod's host name,
+  # which a rollout changes.
+  clientID: ""
+  # The two keys the writing half needs, by name only. Both Secrets are
+  # created by you, never by this chart.
+  apiKeySecret: ""
+  apiKeySecretKey: KNMI_OPEN_DATA_API_KEY
+  notificationKeySecret: ""
+  notificationKeySecretKey: RAINVECTOR_NOTIFICATION_KEY
+  podAnnotations: {}
+  extraEnv: []
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+service:
+  port: 8080
+  type: ClusterIP
+  annotations: {}
+
+serviceAccount:
+  # A cache needs no Kubernetes API at all, so the account exists only to be
+  # something other than the namespace's default.
+  create: true
+  name: ""
+  annotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  # The store volume has to be writable by the uid the containers run as;
+  # fsGroup is how most drivers arrange that without a job outside.
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  capabilities:
+    drop: [ALL]
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+
+# Scrape /metrics from the cache pods. The endpoint and its paths are
+# Prometheus' vocabulary, not RainVector's protocol (docs/protocol.md).
+metrics:
+  serviceMonitor: false
+  interval: 60s
+
+networkPolicy: false
+
+# Every container gets these; a key goes in through ingest.apiKeySecret
+# rather than here, so that it is not written into a Deployment.
+extraEnv: []

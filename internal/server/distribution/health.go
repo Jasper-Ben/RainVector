@@ -108,7 +108,7 @@ func (h *Handler) ready(response http.ResponseWriter, request *http.Request) {
 		now := h.Store.Now().UTC()
 		for _, entry := range catalog.Forecasts {
 			item := region{Provider: entry.Provider, Region: entry.Region, PublishedAt: entry.LatestPublication}
-			if manifest, _, err := h.Store.Manifest(entry.Provider, entry.Region); err == nil {
+			if manifest, _, err := h.Store.Manifest(request.Context(), entry.Provider, entry.Region); err == nil {
 				// Publication and expiry from one document: the catalog
 				// and the manifest are two reads, and a republish between
 				// them must not produce a region whose dates name two
@@ -188,7 +188,7 @@ func (h *Handler) metrics(response http.ResponseWriter, request *http.Request) {
 	if err == nil {
 		regions = len(catalog.Forecasts)
 		for _, entry := range catalog.Forecasts {
-			manifest, _, err := h.Store.Manifest(entry.Provider, entry.Region)
+			manifest, _, err := h.Store.Manifest(request.Context(), entry.Provider, entry.Region)
 			if err != nil {
 				continue
 			}
@@ -209,7 +209,7 @@ func (h *Handler) metrics(response http.ResponseWriter, request *http.Request) {
 	write("# TYPE rainvector_ingest_failures_total counter\n")
 	write("# TYPE rainvector_ingest_last_success_seconds gauge\n")
 	write("# TYPE rainvector_ingest_last_failure_seconds gauge\n")
-	status, seen, err := h.Store.IngestStatus()
+	status, seen, err := h.Store.IngestStatus(request.Context())
 	switch {
 	case err != nil:
 		h.logf("%s: the ingest status could not be measured: %v", pathMetrics, err)

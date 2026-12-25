@@ -24,6 +24,8 @@
 #   PUBLIC_PORT / CACHE_PORT / PROVIDER_PORT  host ports (default 8443/8080/8071)
 #   RAINVECTOR_SMOKE_BIND  host interface for published ports (default 127.0.0.1)
 #   SMOKE_UP_ARGS extra args for `up -d` (an offline driver passes --no-build)
+#   SMOKE_STORE_FILE  which store file to deploy (default store-filesystem.yaml)
+#   SMOKE_PROXY_IMAGE  proxy image (must include curl for the S3 permission probe)
 set -euo pipefail
 
 say() { printf '\n==> %s\n' "$*"; }
@@ -63,6 +65,12 @@ AUTH_PASS=smoke-rain-check
 
 COMPOSE_FILE=$REPO/deploy/compose/compose.yaml
 SMOKE_FILE=$REPO/deploy/compose/smoke/compose.smoke.yaml
+# Which store this deployment runs on, which is a file of this deployment
+# rather than a secret of this script: the smoke drives the same pair of store
+# files an operator names on the command line, so a store change that breaks
+# the deployment breaks the smoke (SMOKE_STORE_FILE is how a run says which,
+# and the bucket shape needs RAINVECTOR_S3_* in the environment too).
+STORE_FILE=${SMOKE_STORE_FILE:-$REPO/deploy/compose/store-filesystem.yaml}
 
 # An env file, not just the process environment: when the runtime needs
 # privilege (sudo podman …), sudo's env_reset would otherwise strip every
@@ -79,6 +87,15 @@ env_file() {
 		RAINVECTOR_FIXTURES_DIR=$RAINVECTOR_FIXTURES_DIR
 		RAINVECTOR_PROVIDER_PAIR=$RAINVECTOR_PROVIDER_PAIR
 		RAINVECTOR_INGEST_CLIENT_ID=rainvector-cache-smoke
+		RAINVECTOR_STORE_ROOT=${RAINVECTOR_STORE_ROOT-/var/lib/rainvector}
+		RAINVECTOR_S3_BUCKET=${RAINVECTOR_S3_BUCKET:-}
+		RAINVECTOR_S3_ENDPOINT=${RAINVECTOR_S3_ENDPOINT:-}
+		RAINVECTOR_S3_REGION=${RAINVECTOR_S3_REGION:-us-east-1}
+		RAINVECTOR_S3_PREFIX=${RAINVECTOR_S3_PREFIX:-}
+		RAINVECTOR_S3_PATH_STYLE=${RAINVECTOR_S3_PATH_STYLE:-true}
+		RAINVECTOR_S3_ALLOW_INSECURE_HTTP=${RAINVECTOR_S3_ALLOW_INSECURE_HTTP:-false}
+		RAINVECTOR_S3_CREDENTIALS_FILE=${RAINVECTOR_S3_CREDENTIALS_FILE:-}
+		RAINVECTOR_S3_CACHE_CREDENTIALS_FILE=${RAINVECTOR_S3_CACHE_CREDENTIALS_FILE:-}
 		RAINVECTOR_CACHE_IMAGE=$SMOKE_CACHE_IMAGE
 		RAINVECTOR_PROVIDER_IMAGE=$SMOKE_PROVIDER_IMAGE
 		RAINVECTOR_PROXY_IMAGE=$SMOKE_PROXY_IMAGE
@@ -99,7 +116,7 @@ compose() {
     RAINVECTOR_PROVIDER_IMAGE=$SMOKE_PROVIDER_IMAGE \
     RAINVECTOR_PROXY_IMAGE=$SMOKE_PROXY_IMAGE \
         "${COMPOSE[@]}" --env-file "$WORK/env" -p "$SMOKE_PROJECT" \
-        -f "$COMPOSE_FILE" -f "$SMOKE_FILE" "$@"
+        -f "$COMPOSE_FILE" -f "$STORE_FILE" -f "$SMOKE_FILE" "$@"
 }
 
 # The smoke runs under its own project name, never the compose file's:
@@ -278,7 +295,10 @@ cleanup() {
 # skips the trap leaves the directory, and an operator removes it.
 lock_dir=/tmp/rainvector-cache-smoke.lock.d
 if ! mkdir "$lock_dir" 2>/dev/null; then
-    die 'another compose smoke run holds the lock'
+    # Named, because the two readings of a held lock need different actions and
+    # only one of them is "wait": if a run of this script died without its trap,
+    # the directory is an artefact, and the way past it is to remove it.
+    die "another compose smoke run holds the lock, or one died without cleaning up: remove $lock_dir once you are sure no ${SMOKE_PROJECT} containers are running"
 fi
 if [[ -n $("${RUNTIME[@]}" ps -aqf "name=${SMOKE_PROJECT}" 2>/dev/null) ]]; then
     rmdir "$lock_dir" 2>/dev/null || true
@@ -302,8 +322,27 @@ if [[ ${SMOKE_UP_ARGS:-} != *--no-build* ]]; then
 fi
 
 say 'Starting the deployment'
+# Twice if the first attempt lands in a tearing-down network: podman's own
+# teardown of the previous project's namespace can race a start, and crun then
+# reports a /proc/<pid>/ns/net that has just stopped existing. Nothing about the
+# deployment is wrong in that moment, and a smoke that failed on it would be
+# reporting the runtime's race rather than this repository's behaviour.
 # shellcheck disable=SC2086
-compose up -d ${SMOKE_UP_ARGS:+$SMOKE_UP_ARGS}
+if ! started=$(compose up -d ${SMOKE_UP_ARGS:+$SMOKE_UP_ARGS} 2>&1); then
+    # A start can land while the runtime is still tearing down the previous
+    # project's network namespace, and crun then reports a /proc/<pid>/ns/net
+    # that has just stopped existing. Nothing about the deployment is wrong in
+    # that moment, so it is answered by asking again rather than by failing —
+    # and by asking again with the volumes where they are, because the store a
+    # run deliberately prepared and chowned is not something a retry may eat.
+    if ! grep -Eq 'ns/net|setns|network namespace' <<<"$started"; then
+        printf '%s\n' "$started" >&2
+        die 'the deployment would not start'
+    fi
+    say 'The runtime was mid-teardown; asking the deployment to start once more'
+    compose down --remove-orphans >/dev/null 2>&1 || true
+    compose up -d ${SMOKE_UP_ARGS:+$SMOKE_UP_ARGS} || die 'the deployment would not start'
+fi
 
 say 'Waiting for ingestion to publish the first pair'
 wait_for 'a published manifest through the front door' \
@@ -462,6 +501,63 @@ done
 # to ls with, and the claim is that the key was never mounted here at all.
 if "${RUNTIME[@]}" inspect -f '{{json .Mounts}}' "$(service_id cache)" | grep -q knmi; then
     die 'the serving process can read the provider secret'
+fi
+# Probe with the keys in the live mounts, from the deployment's own network.
+# The writer creates a disposable object so a 403 on a missing object or from
+# an invalid key cannot be mistaken for a read-only policy.
+if [[ -n ${RAINVECTOR_S3_BUCKET:-} ]]; then
+    mounted() { # mounted SERVICE SECRET — the host file behind that mount
+        local dest=/run/secrets/$2
+        "${RUNTIME[@]}" inspect -f \
+            "{{ range .Mounts }}{{ if eq .Destination \"$dest\" }}{{ .Source }}{{ end }}{{ end }}" \
+            "$(service_id "$1")"
+    }
+   reader_file=$(mounted cache s3_cache_credentials)
+   writer_file=$(mounted ingest s3_credentials)
+   [[ -n $reader_file && -n $writer_file && $reader_file != "$writer_file" ]] ||
+       die 'the serving and ingest containers need separate storage credential mounts'
+   [[ -z $(mounted cache s3_credentials) ]] ||
+       die "the serving half is mounting the writer's storage credential"
+
+   credential_pair() { # read the documented AWS shared-credentials profile
+       run_as cat -- "$1" | awk '
+           /^[[:space:]]*\[/ { active = ($0 ~ /^[[:space:]]*\[default\][[:space:]]*$/) }
+           active && /^[[:space:]]*aws_access_key_id[[:space:]]*=/ { id = value() }
+           active && /^[[:space:]]*aws_secret_access_key[[:space:]]*=/ { key = value() }
+           function value() {
+               sub(/^[^=]*=[[:space:]]*/, "")
+               sub(/[[:space:]]+$/, "")
+               return $0
+           }
+           END { if (id == "" || key == "") exit 1; print id ":" key }
+       '
+   }
+   reader=$(credential_pair "$reader_file") || die 'cannot read the mounted S3 reader credential'
+   writer=$(credential_pair "$writer_file") || die 'cannot read the mounted S3 writer credential'
+   proxy=$(service_id proxy)
+   shelf=${RAINVECTOR_S3_ENDPOINT%/}/$RAINVECTOR_S3_BUCKET
+   prefix=${RAINVECTOR_S3_PREFIX:-}
+   object=$shelf/${prefix:+${prefix%/}/}smoke-reader-${WORK##*/}
+   signed() {
+       "${RUNTIME[@]}" exec "$proxy" curl -sS --max-time 10 \
+           --aws-sigv4 "aws:amz:${RAINVECTOR_S3_REGION:-us-east-1}:s3" "$@" "$object"
+   }
+   signed --fail --user "$writer" -X PUT --data-binary 'reader probe' ||
+       die 'the S3 writer could not create the permission probe'
+   assert_reader() {
+       local expected=$1 method=$2 status
+       shift 2
+       status=$(signed --user "$reader" -o /dev/null -w '%{http_code}' "$@") ||
+           die "the S3 reader's $method request failed"
+       [[ $status == "$expected" ]] ||
+           die "the S3 reader's $method returned HTTP $status, want $expected"
+   }
+   assert_reader 200 GetObject
+   assert_reader 200 HeadObject --head
+   assert_reader 403 PutObject -X PUT --data-binary 'forbidden write'
+   assert_reader 403 DeleteObject -X DELETE
+   signed --fail --user "$writer" -X DELETE || die 'the S3 writer could not delete the permission probe'
+    say 'S3 reader GetObject/HeadObject: HTTP 200; PutObject/DeleteObject: HTTP 403'
 fi
 # The serving half answers no stranger on the host: only the proxy publishes.
 if curl -sk --max-time 1 "https://127.0.0.1:443/" >/dev/null 2>&1; then

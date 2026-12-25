@@ -131,7 +131,7 @@ RainVector evaluates existing routes. It does not choose roads, reroute trips, o
 Route import, storage, and evaluation stay on the device. Refreshing weather is a separate, explicit action: clients download a fixed regional forecast, not weather queries based on the route or departure window. Cached forecasts can be evaluated offline. No RainVector account or Google Play Services is required by the design.
 
 - **Hosted cache:** Use RainVector's public forecast distribution endpoint. No such service exists yet; the client half of the protocol is what `--cache` speaks.
-- **Self-hosted cache:** Use your own HTTPS endpoint. [`deploy/compose/`](deploy/compose/) runs the whole thing — the cache, its ingestion loop and a TLS-terminating proxy with optional Basic Auth — as three containers on one host with persistent local storage; see its README for what to fill in before the first `up`. A Helm shape is planned, not present.
+- **Self-hosted cache:** Use your own HTTPS endpoint. [`deploy/compose/`](deploy/compose/) runs the whole thing — the cache, its ingestion loop and a TLS-terminating proxy with optional Basic Auth — as three containers on one host; [`deploy/helm/`](deploy/helm/) runs the same two workloads as pods behind an Ingress. Either shape keeps its forecasts in either store: a directory on a volume, or a bucket on an S3-compatible endpoint (ADR 0003 keeps the two questions apart, and the single writer is a lease inside the store rather than anything the platform offers). See either README for what to fill in before the first start.
 - **Direct access:** Use a personal KNMI API key without contacting RainVector infrastructure. Public availability depends on KNMI confirming this use and viable on-device decoding. This is the path `refresh` takes when `--cache` is absent, and it is the only one that has run against a live provider.
 
 A refresh failure will not silently switch weather sources.
@@ -158,11 +158,29 @@ compose deployment of [`deploy/compose/`](deploy/compose/), started for real
 in a NixOS test host and driven end to end by
 [`tools/compose-smoke.sh`](tools/compose-smoke.sh) through its public HTTPS
 listener; the runtime in that VM is podman, the same one the host-side
-smoke drives. The KNMI provider there is a stand-in built from the committed
-fixtures ([`cmd/rvtestprovider`](cmd/rvtestprovider/)), so the check needs no
-credentials, no network and no patience with someone else's rate limits; it
-does need a hypervisor, and takes a few minutes. The same script drives the
-same deployment on a developer's own runtime, described in its header.
+smoke drives. It is driven twice, once on each store: first on the directory
+store and its volume, then on a bucket — RustFS is started inside the machine
+and a bucket made in it, and the deployment comes up with `store-s3.yaml` and
+mounts no volume, so a cache that runs on a bucket is checked on a bucket
+rather than reasoned about. The KNMI provider there is a stand-in built from
+the committed fixtures ([`cmd/rvtestprovider`](cmd/rvtestprovider/)), so the
+check needs no credentials, no network and no patience with someone else's
+rate limits; it does need a hypervisor, and takes some minutes for the two
+deployments. The same script drives the same deployment on a developer's own
+runtime, described in its header.
+
+Also on Linux, the flake lints and renders the Helm chart in
+[`deploy/helm/rainvector/`](deploy/helm/rainvector/), validates every rendered
+manifest against the Kubernetes API schemas, and asserts the eight installs the
+chart refuses ([`tools/helm-check.sh`](tools/helm-check.sh)). What that check
+cannot do is run a cluster: the check sandbox has no network to fetch a node
+image with, so the deployment with pods in it is
+[`tools/helm-smoke.sh`](tools/helm-smoke.sh), which builds a `kind` cluster on
+the machine running it, installs the chart twice — once on a bucket
+(RustFS, with the two halves apart) and once on a volume (one pod) — and
+drives publications, retrievals, restarts, a storage outage, a second writer
+and a provider outage through the front door. It is described in
+[`deploy/helm/README.md`](deploy/helm/README.md).
 
 The checks themselves live in [`tools/check.sh`](tools/check.sh): build, vet,
 gofmt and `go test` for every package, with the committed fixtures in

@@ -1,0 +1,26 @@
+{{/*
+SPDX-License-Identifier: MIT
+
+The scrape, for a Prometheus that has been told to look.
+*/}}
+{{- if .Values.metrics.serviceMonitor }}
+{{- /* Prometheus' own vocabulary: an endpoint and a path to scrape. The cache
+counts the things an operator of this service asks about at /metrics, and
+what Prometheus does with them is not RainVector's protocol
+(docs/protocol.md). */ -}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "rainvector.fullname" . }}
+  labels:
+    {{- include "rainvector.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "rainvector.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: cache
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.metrics.interval | quote }}
+{{- end }}

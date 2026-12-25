@@ -23,8 +23,21 @@ services:
   ingest:
     command:
       - ingest
+      # The store the deployment was told to use, which the smoke inherits
+      # rather than overrides: run with the bucket variables set and this same
+      # contract is exercised against a bucket instead of the volume.
       - --root
-      - /var/lib/rainvector
+      - ${RAINVECTOR_STORE_ROOT-/var/lib/rainvector}
+      - --s3-bucket
+      - ${RAINVECTOR_S3_BUCKET:-}
+      - --s3-endpoint
+      - ${RAINVECTOR_S3_ENDPOINT:-}
+      - --s3-region
+      - ${RAINVECTOR_S3_REGION:-us-east-1}
+      - --s3-prefix
+      - ${RAINVECTOR_S3_PREFIX:-}
+      - --s3-path-style=${RAINVECTOR_S3_PATH_STYLE:-true}
+      - --s3-allow-insecure-http=${RAINVECTOR_S3_ALLOW_INSECURE_HTTP:-false}
       - --api-url
       - http://127.0.0.1:8071
       # Quoted, because YAML 1.1 reads a bare off as the boolean false, and

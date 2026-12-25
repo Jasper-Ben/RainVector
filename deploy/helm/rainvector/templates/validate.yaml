@@ -1,0 +1,7 @@
+{{/*
+SPDX-License-Identifier: MIT
+
+Renders nothing; runs the chart's own refusals. See the validate helper for
+what this chart will not let a values file say.
+*/}}
+{{- include "rainvector.validate" . -}}

@@ -1,0 +1,40 @@
+{{/*
+SPDX-License-Identifier: MIT
+
+The host’s own ingress, rendered only for a deployment that says it
+owns the name in front of it.
+*/}}
+{{- if .Values.ingress.enabled }}
+{{- /* The path here and the path in baseUrl are the same fact stated twice,
+and the validate helper refuses when they disagree: a cache mounted at /knmi
+whose documents name / is a cache that hands out doors that are not there. */ -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "rainvector.fullname" . }}
+  labels:
+    {{- include "rainvector.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: {{ .Values.ingress.path | quote }}
+            pathType: {{ .Values.ingress.pathType }}
+            backend:
+              service:
+                name: {{ include "rainvector.fullname" . }}
+                port:
+                  name: http
+{{- end }}

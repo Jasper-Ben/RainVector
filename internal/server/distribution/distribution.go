@@ -155,7 +155,7 @@ func (h *Handler) manifest(response http.ResponseWriter, request *http.Request, 
 		http.NotFound(response, request)
 		return
 	}
-	manifest, token, err := h.Store.Manifest(provider, region)
+	manifest, token, err := h.Store.Manifest(request.Context(), provider, region)
 	if errors.Is(err, storage.ErrNothingPublished) {
 		h.tally.add("manifest", "notfound")
 		http.NotFound(response, request)

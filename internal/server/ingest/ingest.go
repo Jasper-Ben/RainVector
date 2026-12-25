@@ -93,13 +93,9 @@ type Options struct {
 	// test can hold the clock.
 	After func(d time.Duration) <-chan time.Time
 
-	// LeaseName, when set, names the store lease this loop holds while it
-	// runs — one active publisher per deployment (DESIGN.md 4.2). The
-	// rainvector-cache ingest command sets it; a second Run over the same
-	// store returns ErrLeaseHeld while the first holds it, in another
-	// process or this one: an flock belongs to an open file description,
-	// not a program.
-	LeaseName string
+	// Started, when set, announces that this loop has acquired the ingest
+	// lease and can begin reading the provider.
+	Started func()
 
 	// TestPace declares that this loop's provider is a fiction: it lifts
 	// the one-minute polling floor, which exists to keep a real loop polite
@@ -129,9 +125,9 @@ const (
 var forecastNameTime = regexp.MustCompile(`^RAD_NL25_RAC_FM_(\d{12})\.h5$`)
 
 // Run is the ingestion loop, and it is the whole public surface: it
-// reconciles, subscribes, reacts, backs off, and reconciles again, until ctx
-// is cancelled. It returns only on cancellation or when the loop cannot go
-// on at all; provider trouble in the middle is logged and waited out,
+// reconciles, subscribes, reacts, backs off, and reconciles again until ctx
+// is cancelled or it loses the ingest lease. Losing the lease returns its
+// cause; ordinary cancellation does not. Provider trouble is logged and waited out,
 // because a cache that gave up on an outage would take the last good
 // forecast's side with its polling.
 func Run(ctx context.Context, options *Options) error {
@@ -164,14 +160,31 @@ func Run(ctx context.Context, options *Options) error {
 	} else {
 		r.after = options.After
 	}
-	if options.LeaseName != "" {
-		release, err := options.Store.Lease(options.LeaseName)
-		if err != nil {
-			return err
+	held, err := options.Store.Lease(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return stopped(ctx)
 		}
-		defer release()
+		return err
 	}
-	return r.run(ctx)
+	defer held.Release()
+	work := held.Context()
+	if work.Err() != nil {
+		return stopped(work)
+	}
+	r.status = held.InitialStatus()
+	r.record = held.RecordIngest
+	if options.Started != nil {
+		options.Started()
+	}
+	return r.run(work)
+}
+
+func stopped(ctx context.Context) error {
+	if cause := context.Cause(ctx); errors.Is(cause, storage.ErrLeaseHeld) {
+		return cause
+	}
+	return nil
 }
 
 // defaultJitter spreads retries so a fleet of caches restarted at the same
@@ -203,6 +216,7 @@ type loop struct {
 	// a different process, sharing only the directory (ADR 0003) — answer
 	// /metrics for the half of the cache it does not run.
 	status      storage.IngestStatus
+	record      func(storage.IngestStatus) error
 	dirtyStatus bool
 
 	// seen remembers the provider records of the last pair this loop looked
@@ -225,14 +239,6 @@ func (r *loop) logf(format string, args ...any) {
 }
 
 func (r *loop) run(ctx context.Context) error {
-	// Totals continue across restarts: a counter that resets when the
-	// process does is a counter that lies about the month, and an operator
-	// comparing /metrics to a week of graphs is comparing months.
-	if status, seen, err := r.options.Store.IngestStatus(); err == nil && seen {
-		r.status = status
-	} else if err != nil {
-		r.logf("ingest: %v", err)
-	}
 	r.reconcile(ctx)
 	events := r.subscribe(ctx)
 	arm := r.arm()
@@ -240,7 +246,7 @@ func (r *loop) run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return stopped(ctx)
 		case event, open := <-events:
 			_ = event
 			if !open {
@@ -301,7 +307,7 @@ func (r *loop) run(ctx context.Context) error {
 // be had. Nil is never permanent: the poll retries, so a broker that
 // refuses the first attempt costs reaction speed, never correctness.
 func (r *loop) subscribe(ctx context.Context) <-chan Event {
-	if r.options.Subscriber == nil {
+	if r.options.Subscriber == nil || ctx.Err() != nil {
 		return nil
 	}
 	events, err := r.options.Subscriber.Subscribe(ctx)
@@ -354,24 +360,30 @@ func (r *loop) nextPoll() time.Duration {
 // pass, and the poll — one routine with three callers, which is how a missed
 // notification and a missed restart heal the same way.
 func (r *loop) reconcile(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	// A round that noticed something the status file has not said yet —
 	// usually a failed status write waiting for its next chance — writes
 	// the file before the round ends, however the round ends (#11: stale
 	// metrics after a transient write failure are still stale metrics).
-	defer r.flushStatus()
+	defer r.flushStatus(ctx)
 	files, err := r.options.Provider.ListNewest(ctx,
 		knmi.RadarForecastDataset, knmi.RadarForecastVersion, forecastNamePrefix, listingDepth)
 	if err != nil {
-		r.noteFailure(fmt.Sprintf("the provider listing failed, keeping what is published: %v", err))
+		r.noteFailure(ctx, fmt.Sprintf("the provider listing failed, keeping what is published: %v", err))
 		r.quietPolls++
 		return
 	}
 	for _, file := range files {
+		if ctx.Err() != nil {
+			return
+		}
 		reference, ok := fileReferenceTime(file.Name)
 		if !ok {
 			continue
 		}
-		manifest, have := r.current()
+		manifest, have := r.current(ctx)
 		if have {
 			if reference.Before(manifest.Snapshot.UpdatedFrom) {
 				continue // an older file cannot be what reconciliation is for
@@ -437,17 +449,17 @@ func (r *loop) ingestFile(ctx context.Context, file opendata.File) bool {
 	maskName := "RAD_NL25_RAC_RT_" + reference.Format("200601021504") + ".h5"
 	mask, err := r.options.Provider.Lookup(ctx, knmi.DomainMaskDataset, knmi.DomainMaskVersion, maskName)
 	if err != nil {
-		r.noteFailure(fmt.Sprintf("%s: %v", maskName, err))
+		r.noteFailure(ctx, fmt.Sprintf("%s: %v", maskName, err))
 		return false
 	}
 	forecastBytes, err := r.options.Provider.Download(ctx, knmi.RadarForecastDataset, knmi.RadarForecastVersion, file.Name)
 	if err != nil {
-		r.noteFailure(fmt.Sprintf("%s: %v", file.Name, err))
+		r.noteFailure(ctx, fmt.Sprintf("%s: %v", file.Name, err))
 		return false
 	}
 	maskBytes, err := r.options.Provider.Download(ctx, knmi.DomainMaskDataset, knmi.DomainMaskVersion, maskName)
 	if err != nil {
-		r.noteFailure(fmt.Sprintf("%s: %v", maskName, err))
+		r.noteFailure(ctx, fmt.Sprintf("%s: %v", maskName, err))
 		return false
 	}
 	// The bracket: what the listing said before and what it says now, with
@@ -461,15 +473,15 @@ func (r *loop) ingestFile(ctx context.Context, file opendata.File) bool {
 		{knmi.DomainMaskDataset, knmi.DomainMaskVersion, mask, int64(len(maskBytes))}} {
 		now, err := r.options.Provider.Lookup(ctx, ask.dataset, ask.version, ask.want.Name)
 		if err != nil {
-			r.noteFailure(fmt.Sprintf("%s: the record could not be re-read: %v", ask.want.Name, err))
+			r.noteFailure(ctx, fmt.Sprintf("%s: the record could not be re-read: %v", ask.want.Name, err))
 			return false
 		}
 		if !now.Created.Equal(ask.want.Created) || !now.LastModified.Equal(ask.want.LastModified) || now.Size != ask.want.Size {
-			r.noteFailure(fmt.Sprintf("%s: the provider published a different revision while it was downloading, keeping the current forecast", ask.want.Name))
+			r.noteFailure(ctx, fmt.Sprintf("%s: the provider published a different revision while it was downloading, keeping the current forecast", ask.want.Name))
 			return false
 		}
 		if now.Size != ask.size {
-			r.noteFailure(fmt.Sprintf("%s: the bytes fetched do not match the record's size", ask.want.Name))
+			r.noteFailure(ctx, fmt.Sprintf("%s: the bytes fetched do not match the record's size", ask.want.Name))
 			return false
 		}
 	}
@@ -482,32 +494,32 @@ func (r *loop) ingestFile(ctx context.Context, file opendata.File) bool {
 	records := &pairRecords{forecast: file, mask: mask}
 	staging, err := os.MkdirTemp("", "rainvector-ingest-*")
 	if err != nil {
-		r.noteFailure(fmt.Sprintf("the staging directory could not be made: %v", err))
+		r.noteFailure(ctx, fmt.Sprintf("the staging directory could not be made: %v", err))
 		return false
 	}
 	defer os.RemoveAll(staging)
 	forecastPath := filepath.Join(staging, file.Name)
 	maskPath := filepath.Join(staging, maskName)
 	if err := os.WriteFile(forecastPath, forecastBytes, 0o600); err != nil {
-		r.noteFailure(fmt.Sprintf("the staging directory could not hold the forecast: %v", err))
+		r.noteFailure(ctx, fmt.Sprintf("the staging directory could not hold the forecast: %v", err))
 		return false
 	}
 	if err := os.WriteFile(maskPath, maskBytes, 0o600); err != nil {
-		r.noteFailure(fmt.Sprintf("the staging directory could not hold the accumulation: %v", err))
+		r.noteFailure(ctx, fmt.Sprintf("the staging directory could not hold the accumulation: %v", err))
 		return false
 	}
 	accepted, reason := r.publishPair(ctx, forecastPath, maskPath, file, mask)
 	switch {
 	case accepted:
 		r.seen = records
-		r.notePublished(file.Name)
+		r.notePublished(ctx, file.Name)
 	case reason == alreadyCurrent:
 		// Quiet in the way a poll is quiet: the loop confirmed its bytes
 		// are current, which is a success without a publication.
 		r.seen = records
-		r.noteQuiet()
+		r.noteQuiet(ctx)
 	default:
-		r.noteFailure(fmt.Sprintf("%s: %s", file.Name, reason))
+		r.noteFailure(ctx, fmt.Sprintf("%s: %s", file.Name, reason))
 	}
 	return accepted
 }
@@ -575,42 +587,45 @@ const alreadyCurrent = "these bytes are already what the cache publishes"
 // notePublished, noteQuiet, and noteFailure are the loop's pen: what it
 // writes to the log and to the status file is the same sentence, so the two
 // can never disagree about what happened.
-func (r *loop) notePublished(name string) {
+func (r *loop) notePublished(ctx context.Context, name string) {
 	r.logf("ingest: published %s", name)
 	r.status.PublishedTotal++
 	r.status.LastPublished = r.now().UTC()
 	r.dirtyStatus = true
-	r.flushStatus()
+	r.flushStatus(ctx)
 }
 
-func (r *loop) noteQuiet() {
+func (r *loop) noteQuiet(ctx context.Context) {
 	r.status.LastPublished = r.now().UTC()
 	r.dirtyStatus = true
-	r.flushStatus()
+	r.flushStatus(ctx)
 }
 
-func (r *loop) noteFailure(reason string) {
+func (r *loop) noteFailure(ctx context.Context, reason string) {
+	if ctx.Err() != nil {
+		return // a round the lease cut short is not a failure for the next holder to report
+	}
 	r.logf("ingest: %s", reason)
 	r.status.FailuresTotal++
 	r.status.LastFailureAt = r.now().UTC()
 	r.status.LastFailure = reason
 	r.dirtyStatus = true
-	r.flushStatus()
+	r.flushStatus(ctx)
 }
 
-func (r *loop) flushStatus() {
-	if !r.dirtyStatus {
+func (r *loop) flushStatus(ctx context.Context) {
+	if !r.dirtyStatus || ctx.Err() != nil {
 		return
 	}
-	if err := r.options.Store.RecordIngest(r.status); err != nil {
+	if err := r.record(r.status); err != nil {
 		r.logf("ingest: the status could not be written: %v", err)
 		return
 	}
 	r.dirtyStatus = false
 }
 
-func (r *loop) current() (protocol.Manifest, bool) {
-	m, _, err := r.options.Store.Manifest("knmi", "nl")
+func (r *loop) current(ctx context.Context) (protocol.Manifest, bool) {
+	m, _, err := r.options.Store.Manifest(ctx, "knmi", "nl")
 	if err != nil {
 		return protocol.Manifest{}, false
 	}

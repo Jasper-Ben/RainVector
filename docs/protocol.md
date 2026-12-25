@@ -31,20 +31,20 @@ api/v1/objects/{sha256}.bin.zz
 `[a-z0-9][a-z0-9._-]*`; `{sha256}` is 64 lower-case hex characters, the digest of
 the whole object file. All three are relative references under one base URL the
 operator configures, which must be HTTPS wherever it points
-([ADR 0003](../adr/0003-distribute-forecasts-over-https.md)). A client resolves
+([ADR 0003](adr/0003-support-single-host-and-kubernetes-cache-deployments.md), [ADR 0004](adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)). A client resolves
 them itself and refuses a reference that names a scheme or a host at all — even
 one matching the configured base — as well as one that carries credentials, a
 query or a fragment, contains a `..` segment, or lands outside the `api/v1/`
 directory of the configured base. Only relative references are honoured, which is
 what lets a cache be mounted, moved or proxied without republishing the
-documents it serves ([ADR 0004](../adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)).
+documents it serves ([ADR 0004](adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)).
 Every address in this protocol is derived from that base, so a manifest is never
 arbitrary remote input ([DESIGN.md 5.2](../DESIGN.md)).
 
 There is no plaintext in what this client sends, and no exception to it: not a
 credential, and not a request to a port on the machine's own address. The one hop in
 the deployment that speaks plaintext is between a proxy and the cache behind it
-([ADR 0004](../adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)), and
+([ADR 0004](adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)), and
 that hop is the proxy's own, on the machine running it — a client on it has already
 walked past the front door it was configured to reach, which is the half with the
 certificate and, for a private cache, the credential. A weather provider's key is
@@ -301,8 +301,7 @@ rather than guessing at where the grid might be
 ([DESIGN.md 4.1](../DESIGN.md)). The centre of cell `(r, c)` is therefore
 `(xOffset + (c + 0.5)·xSize, −yOffset + (r + 0.5)·ySize)` in that CRS. Read the
 CRS string with PROJ; nothing in RainVector reimplements a transformation, and
-a client that gets a CRS it cannot load must say so rather than sample anyway
-([ADR 0003](../adr/0003-distribute-forecasts-over-https.md)).
+a client that gets a CRS it cannot load must say so rather than sample anyway.
 
 A writer states that string in the form PROJ reads, which is not always the form the
 provider published it in: one product revision writes its ellipsoid axes in kilometres
@@ -345,7 +344,7 @@ check that it is comparing like with like, and nothing else:
 
 `normalizationVersion` is the version of the unit conversion and masking rules,
 and is the field a comparison must check before trusting two snapshots to be
-like with like ([ADR 0001](../adr/0001-separate-forecast-sources-from-comparable-snapshots.md)).
+like with like ([ADR 0005](adr/0005-publish-immutable-forecast-snapshots.md)).
 `sources` records each provider file the snapshot was made from, with the
 provider's own timestamps and byte length; no URL or query that could identify a
 person appears in it, and a client that re-checks one of these digests must
@@ -387,8 +386,8 @@ download can honestly state (above); and a `knmi/nl` snapshot names the accumula
 from as well, published no earlier than the minutes it measured ended and before the
 forecast that was compared to it, because a mask that cannot be traced to five minutes of
 measurements cannot be audited
-([ADR 0005](../adr/0005-publish-immutable-forecast-snapshots.md),
-[ADR 0008](../adr/0008-derive-the-domain-mask-from-the-pair.md)).
+([ADR 0005](adr/0005-publish-immutable-forecast-snapshots.md),
+[ADR 0008](adr/0008-carry-an-explicit-domain-mask.md)).
 
 ### Steps and units
 
@@ -425,7 +424,7 @@ Inflating the body yields exactly `body.bytes` bytes, laid out as:
 
 Cells run row-major, `maskBits` equals `rows·columns`, and a set mask bit means
 the composite measured that cell — for every step, because the domain mask is one
-bitmap for the whole forecast ([ADR 0008](../adr/0008-carry-an-explicit-domain-mask.md),
+bitmap for the whole forecast ([ADR 0008](adr/0008-carry-an-explicit-domain-mask.md),
 [domain mask](feasibility/knmi-domain-mask.md)). A cell is excluded when the
 accumulation the mask comes from holds either code that means nothing was
 measured there, its missing value or its out-of-image value. The mask is not
@@ -544,12 +543,12 @@ forecast arriving late — a publisher restarted onto an old file, or a provider
 that republished below the one already taken — and pointing at it would make every
 client's forecast older, which no client can detect from the document, because the
 publication time there is newer and the validator has changed
-([ADR 0002](../adr/0002-report-the-forecasts-age.md)). A payload with the *same*
+([ADR 0002](adr/0002-report-the-forecasts-age.md)). A payload with the *same*
 reference time stays publishable: that is the same forecast re-measured or
 repaired, and superseding it is what a correction means
 ([issue #1](https://github.com/Jasper-Ben/RainVector/issues/1)).
 
-[ADR 0005](../adr/0005-publish-immutable-forecast-snapshots.md) bounds retention in
+[ADR 0005](adr/0005-publish-immutable-forecast-snapshots.md) bounds retention in
 both directions: a superseded payload stays available at least through the grace
 period that covers cached manifests and in-flight retries, and nothing is kept longer
 than that period asks. The period is measured from the replacement, not from when the

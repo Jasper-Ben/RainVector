@@ -3,9 +3,12 @@
 # A private RainVector cache on one host
 
 One `docker compose up` runs a private cache: the cache and its ingestion
-loop share one persistent filesystem volume, and nginx terminates TLS and,
-if you want it, Basic Auth in front of them (ADR 0003, ADR 0004). No
-Kubernetes, no object storage, no database. A traveler who knows your
+loop share one persistent store, and nginx terminates TLS and, if you want
+it, Basic Auth in front of them (ADR 0003, ADR 0004). No Kubernetes, no
+database. The store is a directory in a named volume or a bucket on an
+S3-compatible endpoint, which is a setting in `.env` rather than a different
+deployment: both workloads read the same variables, so the serving half can
+never open a store the writer did not write. A traveler who knows your
 address refreshes from it with no key of their own:
 
 ```sh
@@ -28,7 +31,64 @@ no request to it names a route, a departure or a coordinate.
 the process that holds your KNMI key never listens on a socket, and the
 process that answers strangers never reads the key (ADR 0003). They
 coordinate through the store itself — a lease makes exactly one of them a
-publisher, so restarting the pair is safe.
+publisher, so restarting the pair is safe. In this shape the lease is a file
+on the volume that the kernel holds locked for the process that took it; on a
+bucket it is an object that only one writer can create, which is why the same two containers are safe to run here and
+somewhere else at the same time.
+
+## Which store
+
+The default is the directory in the `store` volume, named by
+`store-filesystem.yaml`. To keep the forecasts in a bucket instead, name the
+bucket and its endpoint in `.env` and say so with the other file
+(`store-s3.yaml`, which mounts no volume at all). Naming neither is not a third
+option: `compose.yaml` alone carries no store arguments, and the cache refuses
+to start without one rather than guessing where the forecasts should go.
+
+```sh
+# .env
+RAINVECTOR_S3_BUCKET=snapshots
+RAINVECTOR_S3_ENDPOINT=https://s3.eu-central-1.example
+RAINVECTOR_S3_CREDENTIALS_FILE=./secrets/s3-credentials
+RAINVECTOR_S3_CACHE_CREDENTIALS_FILE=./secrets/s3-credentials-read
+```
+
+```sh
+docker compose -f compose.yaml -f store-s3.yaml up -d --build
+```
+
+`secrets/s3-credentials` is an AWS shared-credentials file — a `[default]`
+section with `aws_access_key_id` and `aws_secret_access_key` — mounted
+read-only like the others, so the key pair reaches the container as a file
+rather than as two variables in a `docker inspect`. Amazon's own endpoint is
+the case where you leave `RAINVECTOR_S3_ENDPOINT` empty and give
+`RAINVECTOR_S3_REGION`; RustFS, MinIO and Ceph RGW are the case where you
+name the address, and `RAINVECTOR_S3_PATH_STYLE` says the bucket lives in
+the path, which is what a private network needs.
+
+**The bucket has to exist already.** A cache never provisions its own
+storage, its versioning or its lifecycle rules: those belong to whoever owns
+the storage, and a cache that created its own bucket would be a cache whose
+retention is set by accident (DESIGN.md 8.2, ADR 0005). One `aws s3api
+create-bucket` against the endpoint is the whole of the missing step:
+
+```sh
+AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… aws s3api create-bucket \
+  --bucket snapshots --endpoint-url https://s3.eu-central-1.example
+```
+
+An `http://` endpoint is refused unless `RAINVECTOR_S3_ALLOW_INSECURE_HTTP=true`
+says the network it crosses is yours. That switch changes nothing about the
+credentials, which are never transmitted — a signature travels, not the key
+— what it costs is that the forecast bytes would travel readable by anyone
+on the path.
+
+Both stores are the same product: the same digests, the same manifests, the
+same retention rules. What differs is who is allowed to write: the volume is
+writable by this host alone, so the lease is a formality; a bucket is
+reachable from anywhere with the key, so the lease is the thing that keeps a
+second cache from publishing over the first (`deploy/helm/README.md` runs
+this same pair of shapes on Kubernetes).
 
 ## Before the first start
 
@@ -70,12 +130,27 @@ is ever in an image, a manifest or a committed file.
 ## Start, restart, upgrade
 
 ```sh
-docker compose up -d --build     # first run
-docker compose restart cache ingest   # a restart loses nothing
-docker compose up -d --build     # upgrade to new code
+docker compose -f compose.yaml -f store-filesystem.yaml up -d --build
+docker compose -f compose.yaml -f store-filesystem.yaml restart cache ingest
 ```
 
-Published forecasts live in the `store` volume and survive every restart;
+Both files, every time: `compose.yaml` is the topology (the two workloads, the
+proxy, the network, the security settings) and `store-filesystem.yaml` is the
+shelf. Compose takes a list of files and lets later ones replace a command
+rather than adding to it, so the split is honest only if the store file states
+the commands completely — which is also what makes it readable as the answer to
+"what does this deployment actually run". `restart` needs no store file in
+practice (the containers are already configured), but typing the same three
+arguments is cheaper than remembering which of them matter.
+
+Upgrading is the same two files with newer code behind them:
+
+```sh
+docker compose -f compose.yaml -f store-filesystem.yaml up -d --build
+```
+
+Published forecasts live in the store — the `store` volume, or the bucket —
+and survive every restart;
 the ingestion loop reconciles against KNMI's listing at startup, so what
 you missed while it was down comes back on the next pass, and a stale
 forecast keeps being served as stale (never as dry, never as gone) while
@@ -99,11 +174,27 @@ curl -s http://127.0.0.1:8080/metrics
 ```
 
 Objects keep accumulating: reclaim what no manifest needs any more on a
-schedule of your choosing, the way you would a bucket lifecycle rule:
+schedule of your choosing, the way you would a bucket lifecycle rule. `run`
+replaces the service's command, so pass the store flags again. If your values
+are only in Compose's `.env`, export those used below into your shell first
+or substitute their values explicitly. Use the same values as the running
+deployment, including its S3 prefix, if set.
 
 ```sh
-docker compose run --rm cache prune --root /var/lib/rainvector
+docker compose -f compose.yaml -f store-filesystem.yaml run --rm --no-deps \
+  cache prune --root "${RAINVECTOR_STORE_ROOT:-/var/lib/rainvector}"
+
+docker compose -f compose.yaml -f store-s3.yaml run --rm --no-deps \
+  ingest prune --s3-bucket "${RAINVECTOR_S3_BUCKET:?set the deployment bucket}" \
+  --s3-endpoint "${RAINVECTOR_S3_ENDPOINT:-}" \
+  --s3-region "${RAINVECTOR_S3_REGION:-us-east-1}" \
+  --s3-prefix "${RAINVECTOR_S3_PREFIX:-}" \
+  --s3-path-style="${RAINVECTOR_S3_PATH_STYLE:-true}" \
+  --s3-allow-insecure-http="${RAINVECTOR_S3_ALLOW_INSECURE_HTTP:-false}"
 ```
+
+The S3 command runs in `ingest` because it needs a credential that can delete
+objects; `cache` has the read-only credential. Both commands print `pruned=N`.
 
 ## Smoke-testing your runtime
 
@@ -123,11 +214,81 @@ which the smoke never exercises), and inside the flake check the images
 are built by Nix rather than by these Dockerfiles — the host run builds
 them the Dockerfile way, so run it once per deployment change.
 
+It drives the directory store, which is what this deployment runs by
+default. Point the same script at the other store file and every check below
+runs against a bucket instead — `SMOKE_STORE_FILE` is the same file an operator
+passes to `compose -f`, which is the honest way to try a deployment: the store
+is a file and a set of variables, not a code path, and not a flag the smoke
+invents (the point of the orthogonality is that nothing has to be):
+
+Before the bucket smoke, create an empty test bucket and provision two
+identities. The writer needs to publish and delete objects. Give a separate
+reader `s3:GetObject` on the test bucket's objects and `s3:GetBucketLocation`
+and `s3:ListBucket` on the test bucket itself; see the [RustFS bucket policy
+example](https://docs.rustfs.com/en/security-compliance/iam/policies#example-read-only-access-to-one-bucket).
+Save the two pairs in shared-credentials files outside the image build context,
+readable by uid 10001.
+
+```sh
+SMOKE_STORE_FILE=deploy/compose/store-s3.yaml \
+RAINVECTOR_STORE_ROOT= RAINVECTOR_S3_BUCKET=snapshots \
+RAINVECTOR_S3_ENDPOINT=http://shelf.internal:9000 \
+RAINVECTOR_S3_ALLOW_INSECURE_HTTP=true \
+RAINVECTOR_S3_CREDENTIALS_FILE=/path/to/writer-credentials \
+RAINVECTOR_S3_CACHE_CREDENTIALS_FILE=/path/to/reader-credentials \
+bash tools/compose-smoke.sh
+```
+
+The smoke checks the live credential mounts, then uses their keys on a
+disposable object in the same bucket: the reader must get HTTP 200 on GET and
+HEAD and HTTP 403 on PUT and DELETE. Giving both halves the same key does not
+pass this check.
+
+## Two credentials, and which half holds which
+
+`store-s3.yaml` asks for two key-pair files, because DESIGN.md 8.1 keeps the
+credential that can write with the publisher and gives the half that answers
+strangers a credential that can only read:
+
+- `RAINVECTOR_S3_CREDENTIALS_FILE` — the writer's, mounted in `ingest` alone.
+- `RAINVECTOR_S3_CACHE_CREDENTIALS_FILE` — the reader's, mounted in `cache`
+  alone.
+
+One identity for both halves is a valid answer, and says so by pointing both
+variables at the same file. Two identities need a bucket policy that makes one
+of them read-only; the policy is the owner's arrangement, and what this file
+guarantees is that the wrong half never sees the credential that can write. On
+Kubernetes the same split is one value,
+`storage.s3.servingCredentialsSecret`, because there a credential is a named
+object and each workload can be shown a different one.
+
 ## Notes for the record
 
 - The store directory belongs to uid 10001 (the image's user). A volume
   created by `compose up` gets it automatically; a directory you bind in
-  instead needs `chown 10001:10001`.
+  instead needs `chown 10001:10001`. The bucket shape mounts no directory at
+  all — `store-s3.yaml` adds credentials, not a volume — which is the reason
+  the store lives in its own file rather than in `compose.yaml`.
+- The same uid has to be able to read `RAINVECTOR_S3_CREDENTIALS_FILE`. A
+  shared-credentials file written with `umask 077` is owned by whoever typed
+  the redirect at mode 600, and the container's uid is neither the owner nor
+  in its group, so the AWS SDK finds no file to read and goes looking for an
+  EC2 instance role instead — an error message about IMDS for a mistake about
+  a mode bit. `chmod 640` and `chgrp 10001`, or `chown 10001:10001`, is what
+  the secrets in `secrets/` already have to be (above).
+- A bucket-backed writer checks that the endpoint honours a conditional
+  create (`If-None-Match: *`) before it trusts the shelf with a publication,
+  and re-checks hourly, because an endpoint can be replaced by one that
+  ignores the header without anybody editing this file. An endpoint that
+  ignores the condition accepts both writers' objects, so the one-writer
+  promise would be two publishers agreeing to disagree: the cache names the
+  bucket it means, refuses to start, and stops writing if it discovers the
+  fact later, rather than publishing twice into one shelf.
+- A bucket the credentials cannot be read from is an outage, not an empty
+  cache: `/readyz` goes unready so the front door stops advertising it, the
+  documents that cannot be assembled answer 503, and nothing published
+  earlier is lost — the objects outlive the pointer that names them
+  (DESIGN.md 4.4, ADR 0005).
 - What the images are made of: the workload image is built here from
   `Dockerfile` on a `golang:1.27-alpine` builder and runs `FROM scratch`
   with nothing but the binary and the CA bundle; the proxy is nginx

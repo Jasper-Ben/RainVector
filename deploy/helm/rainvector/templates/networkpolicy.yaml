@@ -1,0 +1,48 @@
+{{/*
+SPDX-License-Identifier: MIT
+
+Who may reach which half, stated as traffic rather than as hope.
+*/}}
+{{- if .Values.networkPolicy }}
+{{- /* Two policies, because the two halves have nothing in common to allow.
+The serving half answers strangers by design, so it admits the one port
+behind the ingress; the ingest half listens on nothing at all, and its egress
+is left alone because a cache that could not reach KNMI is a cache that says
+so in its own log rather than one that time-outs silently (DESIGN.md 8.2). */ -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rainvector.fullname" . }}-cache
+  labels:
+    {{- include "rainvector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cache
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rainvector.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: cache
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rainvector.fullname" . }}-ingest
+  labels:
+    {{- include "rainvector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rainvector.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: ingest
+  policyTypes:
+    - Ingress
+  # Nothing may connect to it. It answers no request: it holds the provider
+  # key, and the process that holds a key does not listen (ADR 0003).
+  ingress: []
+{{- end }}

@@ -8,7 +8,7 @@
 //
 // # Layout
 //
-// Under the root directory:
+// Under the store's root — a directory, or a key prefix in a bucket:
 //
 //	objects/<sha256>.bin.zz
 //		One payload, in the name docs/protocol.md gives it. Written once and
@@ -16,46 +16,63 @@
 //		files can never share a name and a client that cached an object is never
 //		told its copy is wrong.
 //	state/latest/<provider>/<region>.json
-//		The region's current manifest. This file is the pointer Publish moves,
-//		atomically, and it is the only thing that says what is current.
+//		The region's current manifest. This key is the pointer Publish moves,
+//		and it is the only thing that says what is current.
+//	state/superseded/<moment>-<sha256>.json
+//		One line of bookkeeping: that a payload stopped being current at that
+//		moment, which is what retention is measured from (ADR 0005).
+//	state/ingest.json, state/leases/<name>.json
+//		The ingestion loop's report, and the leases by which one publisher at a
+//		time is decided.
 //
 // Nothing else, deliberately: there is no index to have fallen out of step with
-// the files, the catalog is whatever a walk of state/latest says it is, and a
+// the files, the catalog is whatever a listing of state/latest says it is, and a
 // document's ETag is derived from the publication it names rather than from the
 // bytes of a rendered document, so it survives a restart, a reformatted
 // document, and a cache moved to another address alike.
 //
+// # Two shelves
+//
+// Everything above this line is written once against backend, which is a
+// shelf that holds bytes under names and can take a turn at a time: either a
+// directory (filesystem.go) or an S3-compatible bucket (s3.go). The two are
+// interchangeable by configuration and nothing a client can observe says which
+// one a cache is standing on (ADR 0003). What differs is how each keeps this
+// package's promises, so the differences are recorded where they are paid for:
+// a rename versus a whole-object PUT for a pointer, a kernel lock versus a
+// conditional create and a renewal for a lease.
+//
 // # Publication order
 //
-// A payload is installed before it is pointed at (docs/protocol.md): written to
-// a temporary name in the same directory, fsynced, put in place under its
-// digest, read back and verified — the digest of the whole file against its
-// address — and only then does the pointer move, by rename. Anything that fails
-// before that rename leaves the previous forecast exactly as reachable as it
-// was; there is no failure after it to hide. An object whose name is already
+// A payload is installed before it is pointed at (docs/protocol.md): written
+// under its digest, read back and verified — the digest of the whole file
+// against its address — and only then does the pointer move. Anything that
+// fails before that move leaves the previous forecast exactly as reachable as
+// it was; there is no failure after it to hide. An object whose name is already
 // taken is proved against the bytes rather than replaced, which is the same
 // promise from the other side: two different files cannot occupy one name.
 //
-// Several publishers may share a store directory. Every write is atomic, so they
-// cannot leave a half-written file for a reader, and a reader always sees one
-// complete generation; the publishers may then race each other, in which case
-// the later rename wins and the other publication is simply not what is current.
-// Serving itself never writes.
+// Several publishers may share a store. A shelf cannot leave a half-written key
+// for a reader, so they cannot corrupt one another; the publishers may then race
+// each other, in which case the one whose turn the lock settled decides and the
+// other publication is simply not what is current. Serving itself never writes.
 //
 // # Retention
 //
 // docs/protocol.md permits deleting an object once no current manifest points
-// at it and a grace period has passed. This store takes none of that licence: it
-// never deletes an object, so a client mid-download or holding an older
-// manifest always finds the bytes its manifest named. The cost is bounded and
-// predictable — a payload measured 0.03 MB on a dry day and 0.83 MB on a wet one
-// (docs/feasibility/knmi-snapshot-encoding.md), and KNMI publishes one per five
-// minutes at the finest — so an operator who would rather have the disk back
-// removes objects no manifest names, which is a file operation outside this
-// package rather than a reaper that could delete something still reachable.
+// at it and a grace period has passed. This store takes none of that licence by
+// itself: it never deletes an object on its own initiative, so a client
+// mid-download or holding an older manifest always finds the bytes its manifest
+// named. The cost is bounded and predictable — a payload measured 0.03 MB on a
+// dry day and 0.83 MB on a wet one (docs/feasibility/knmi-snapshot-encoding.md),
+// and KNMI publishes one per five minutes at the finest — so an operator who
+// would rather have the space back runs Prune, or configures a lifecycle rule
+// that keeps the same promise (docs/protocol.md: retention).
 package storage
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -65,12 +82,8 @@ import (
 	"io/fs"
 	"net"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
-	"syscall"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
@@ -88,69 +101,29 @@ import (
 // loses nothing but the freshness (docs/protocol.md).
 const ValidityHorizon = 20 * time.Minute
 
-// The layout's own names, so that the walk of a store and the write into one
-// cannot drift apart.
-const (
-	objectsDir     = "objects"
-	stateDir       = "state"
-	latestDir      = "latest"
-	locksDir       = "locks"
-	documentSuffix = ".json"
-
-	directoryPermissions = 0o755
-	objectPermissions    = 0o644 // the weather itself is CC BY, so the shelf is not a secret
-	documentPermissions  = 0o644
-
-	// maxDocumentBytes bounds a manifest this store reads. A manifest is names,
-	// digests and times; anything larger is not a manifest, and a store that
-	// parsed it anyway would be guessing at what its pointer says.
-	maxDocumentBytes = 1 << 20
-
-	// documentETagBytes is how much of a digest the protocol's examples use as a
-	// validator: enough to distinguish one publication from another, short
-	// enough to be a header a device wants to send on every refresh.
-	documentETagBytes = 16
-)
-
 // ErrLeaseHeld says another process already holds the named lease. It is not
 // retried here: a lease is how a deployment says "one of you" — an ingestion
 // publisher, say (DESIGN.md 4.2) — and whoever is second should say so and
 // stop, not queue unseen.
 var ErrLeaseHeld = errors.New("storage: another process holds that lease")
 
-// Lease takes an exclusive, non-blocking advisory lock under one name for as
-// long as the returned function is not called. Unlike the publication lock —
-// which publishers take and release seconds apart, hundreds of times a day —
-// a lease spans a whole run of a long-lived process, and a holder that dies
-// releases it with the kernel's help.
-func (s *Store) Lease(name string) (func(), error) {
-	directory := filepath.Join(s.root, stateDir, locksDir)
-	if err := os.MkdirAll(directory, directoryPermissions); err != nil {
-		return nil, err
-	}
-	file, err := os.OpenFile(filepath.Join(directory, name+".lock"), os.O_CREATE|os.O_RDWR, documentPermissions)
+// Lease takes the non-blocking ingest lease and claims the status document
+// before handing back its counters. Release it even if the work already ended.
+func (s *Store) Lease(ctx context.Context) (*IngestLease, error) {
+	held, err := s.b.hold(ctx, ingestLeaseName, false)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		file.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			// The one answer that means "someone else is here": contention,
-			// stated as contention. Anything else — a read-only mount, a
-			// filesystem that cannot do locks — is an error about this
-			// store, and an operator needs to hear it as that rather than
-			// being pointed at a competitor who does not exist.
-			return nil, fmt.Errorf("%w: %s", ErrLeaseHeld, name)
+	initial, record, err := held.status()
+	if err != nil {
+		cause := context.Cause(held.work)
+		held.release()
+		if errors.Is(cause, ErrLeaseHeld) {
+			return nil, cause
 		}
-		return nil, fmt.Errorf("storage: the %s lease could not be taken: %w", name, err)
+		return nil, err
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
-			file.Close()
-		})
-	}, nil
+	return &IngestLease{work: held.work, release: held.release, initial: initial, record: record}, nil
 }
 
 // ErrNothingPublished says a store holds no current forecast for what was
@@ -177,28 +150,44 @@ type Options struct {
 	// that is told one (see internal/server/distribution) serves that instead,
 	// so an operator who moves a cache does not have to republish.
 	BaseURL string
+
+	// Logf receives the shelf's own operational lines while the store runs:
+	// what a bucket says about a lease it lost, which is the one thing about a
+	// bucket that an operator has to hear after startup rather than at it.
+	// A directory never needs it, because the kernel releases its locks.
+	Logf func(format string, args ...any)
 }
 
-// Store is a directory of published forecasts. It is a value holding a path and
-// a clock: the state is the files, so two Stores over one directory are the
-// same store.
+// Store is a shelf of published forecasts and the clock they are stamped by.
+// The state is the shelf's keys, so two Stores over one shelf are the same
+// store.
 type Store struct {
-	root string
+	b    backend
 	now  func() time.Time
 	base string
 }
 
-// Open prepares a store directory and reads what already stands in it. The
-// directories are created when missing, because an empty cache is a legitimate
-// state and a first publish should not depend on a scaffold someone remembered
-// to make. Reading what is there is not optional: a cache that discovered
-// halfway through its first request that the pointer it is about to hand out is
-// nonsense would have been better off refusing to start.
+// Open prepares a store directory and reads what already stands in it. This is
+// the filesystem shelf of ADR 0003: the same cache, the same protocol, the
+// forecasts resting on a directory this host owns.
 func Open(root string, options *Options) (*Store, error) {
 	if root == "" {
 		return nil, errors.New("storage: no store directory: pass --root")
 	}
-	store := &Store{root: root, now: time.Now}
+	return open(&filesystem{root: root}, options)
+}
+
+// open is the startup both shelves share: make the shelf ready, then read what
+// is on it. Reading is not optional: a cache that discovered halfway through its
+// first request that the pointer it is about to hand out is nonsense would have
+// been better off refusing to start. What is checked is the pointers, not the
+// shelf: a store whose object went missing must still open, because refusing to
+// start would make the only two ways of healing it — republishing the forecast,
+// and serving the 503 that tells clients to keep what they hold — impossible. A
+// hole is reported where a client asks (Manifest, Catalog), not by holding the
+// door shut (docs/protocol.md: status codes).
+func open(b backend, options *Options) (*Store, error) {
+	store := &Store{b: b, now: time.Now}
 	if options != nil {
 		if options.Now != nil {
 			store.now = options.Now
@@ -211,69 +200,53 @@ func Open(root string, options *Options) (*Store, error) {
 			store.base = base
 		}
 	}
-	for _, dir := range []string{filepath.Join(store.root, objectsDir), filepath.Join(store.root, stateDir, latestDir)} {
-		if err := os.MkdirAll(dir, directoryPermissions); err != nil {
-			return nil, err
-		}
+	if err := b.ensure(context.Background()); err != nil {
+		return nil, err
 	}
-	// What is checked at startup is the pointers, not the shelf: a store whose
-	// object went missing must still open, because refusing to start would make
-	// the only two ways of healing it — republishing the forecast, and serving the
-	// 503 that tells clients to keep what they hold — impossible. A hole is
-	// reported where a client asks (Manifest, Catalog), not by holding the door
-	// shut (docs/protocol.md: status codes).
-	if _, err := store.pointers(); err != nil {
+	if _, err := store.pointers(context.Background()); err != nil {
 		return nil, err
 	}
 	return store, nil
 }
 
-// pointer is one region's current answer as the store's own directory names it.
+// pointer is one region's current answer as the store's own keys name it.
 type pointer struct {
 	provider string
 	region   string
 	manifest protocol.Manifest
 }
 
-// pointers walks state/latest and decodes every pointer it finds. This is what
+// pointers lists the pointers and decodes every one it finds. This is what
 // startup checks and what the catalog is built from: a pointer that cannot be
 // decoded, or names a region this protocol cannot address, is a corrupt store,
 // whatever else is on the shelf.
-func (s *Store) pointers() ([]pointer, error) {
-	providers, err := os.ReadDir(filepath.Join(s.root, stateDir, latestDir))
+func (s *Store) pointers(ctx context.Context) ([]pointer, error) {
+	keys, err := s.b.list(ctx, manifestPrefix())
 	if err != nil {
 		return nil, err
 	}
 	var found []pointer
-	for _, providerDir := range providers {
-		// A stray file is not a pointer and cannot lie about what is served; a
-		// stray directory could only be a provider name, and a store whose names
-		// are not names this protocol can address is corrupt.
-		if !providerDir.IsDir() {
-			continue
+	for _, key := range keys {
+		rest, named := strings.CutPrefix(key, manifestPrefix())
+		if !named {
+			continue // not under the pointer prefix, so not one
 		}
-		provider := providerDir.Name()
-		if _, err := protocol.ManifestPath(provider, "x"); err != nil {
-			return nil, fmt.Errorf("storage: %s: %w", filepath.Join(stateDir, latestDir, provider), ErrCorrupt)
+		provider, regionFile, split := strings.Cut(rest, "/")
+		if !split || !strings.HasSuffix(regionFile, documentSuffix) {
+			continue // a stray key cannot lie about what is served
 		}
-		regions, err := os.ReadDir(filepath.Join(s.root, stateDir, latestDir, provider))
+		region := strings.TrimSuffix(regionFile, documentSuffix)
+		// A name this protocol cannot address could not have been written by
+		// this store, and a store whose names are not names it can serve is
+		// corrupt rather than merely odd.
+		if _, err := protocol.ManifestPath(provider, region); err != nil {
+			return nil, fmt.Errorf("storage: %s: %w", key, ErrCorrupt)
+		}
+		manifest, err := s.manifestFile(ctx, provider, region)
 		if err != nil {
 			return nil, err
 		}
-		for _, regionFile := range regions {
-			if regionFile.IsDir() || !strings.HasSuffix(regionFile.Name(), documentSuffix) {
-				continue // as above: not shaped like a pointer, so not one
-			}
-			region := strings.TrimSuffix(regionFile.Name(), documentSuffix)
-			if _, err := protocol.ManifestPath(provider, region); err != nil {
-				return nil, fmt.Errorf("storage: %s: %w", filepath.Join(stateDir, latestDir, provider, regionFile.Name()), ErrCorrupt)
-			}
-			manifest, err := s.manifestFile(provider, region)
-			if err != nil {
-				return nil, err
-			}
-			found = append(found, pointer{provider: provider, region: region, manifest: manifest})
-		}
+		found = append(found, pointer{provider: provider, region: region, manifest: manifest})
 	}
 	return found, nil
 }
@@ -302,7 +275,7 @@ func BaseURL(raw string) (string, error) {
 		return "", fmt.Errorf("storage: the cache base URL %q names no host", raw)
 	}
 	if parsed.User != nil {
-		return "", fmt.Errorf("storage: the cache base URL %q carries credentials, and this cache asks for none", raw)
+		return "", fmt.Errorf("storage: the cache base URL %q carries credentials, which this cache asks for none of", raw)
 	}
 	if parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", fmt.Errorf("storage: the cache base URL %q carries a query or fragment, which every client would then send on every request", raw)
@@ -323,13 +296,13 @@ func isLoopback(host string) bool {
 }
 
 // Manifest is one region's current answer, and the validator with which a
-// client asks whether it still is. The pointer file is the only thing that
+// client asks whether it still is. The pointer key is the only thing that
 // states it, so there is no second place for a stale forecast to hide.
-func (s *Store) Manifest(provider, region string) (protocol.Manifest, string, error) {
+func (s *Store) Manifest(ctx context.Context, provider, region string) (protocol.Manifest, string, error) {
 	if _, err := protocol.ManifestPath(provider, region); err != nil {
 		return protocol.Manifest{}, "", err
 	}
-	raw, err := s.readManifest(provider, region)
+	raw, err := s.b.get(ctx, manifestKey(provider, region))
 	if errors.Is(err, fs.ErrNotExist) {
 		return protocol.Manifest{}, "", fmt.Errorf("%s/%s: %w", provider, region, ErrNothingPublished)
 	}
@@ -345,7 +318,9 @@ func (s *Store) Manifest(provider, region string) (protocol.Manifest, string, er
 	// a region with no forecast. Saying so here is what turns that into a 503,
 	// which every client already reads as "keep what you have"
 	// (docs/protocol.md: publication order).
-	if _, err := os.Stat(s.objectPath(manifest.Snapshot.SHA256)); err != nil {
+	if _, held, err := s.b.size(ctx, objectKey(manifest.Snapshot.SHA256)); err != nil {
+		return protocol.Manifest{}, "", err
+	} else if !held {
 		return protocol.Manifest{}, "", fmt.Errorf("storage: the manifest of %s/%s names %s, which is not on the shelf: %w",
 			provider, region, manifest.Snapshot.SHA256, ErrCorrupt)
 	}
@@ -353,14 +328,11 @@ func (s *Store) Manifest(provider, region string) (protocol.Manifest, string, er
 }
 
 // Catalog is what this store can serve right now, derived from the pointers it
-// holds: a region appears while its manifest file exists and not otherwise, so
+// holds: a region appears while its manifest key exists and not otherwise, so
 // the document cannot name a forecast that is not on the shelf and no
 // configuration can add one (DESIGN.md 5.2).
 func (s *Store) Catalog() (protocol.Catalog, string, error) {
-	pointed, err := s.pointers()
-	if errors.Is(err, fs.ErrNotExist) {
-		return protocol.Catalog{}, "", ErrNothingPublished
-	}
+	pointed, err := s.pointers(context.Background())
 	if err != nil {
 		return protocol.Catalog{}, "", err
 	}
@@ -379,7 +351,9 @@ func (s *Store) Catalog() (protocol.Catalog, string, error) {
 		// no entry, because a client would conclude the region has no forecast and
 		// stop asking a cache that has one to give
 		// (docs/protocol.md: publication order).
-		if _, err := os.Stat(s.objectPath(manifest.Snapshot.SHA256)); err != nil {
+		if _, held, err := s.b.size(context.Background(), objectKey(manifest.Snapshot.SHA256)); err != nil {
+			return protocol.Catalog{}, "", err
+		} else if !held {
 			return protocol.Catalog{}, "", fmt.Errorf("storage: %s names %s, which is not on the shelf: %w",
 				href, manifest.Snapshot.SHA256, ErrCorrupt)
 		}
@@ -415,8 +389,8 @@ func (s *Store) Catalog() (protocol.Catalog, string, error) {
 
 // Object opens one payload so a request can read it, and proves on the way out
 // what publication proved on the way in: that the bytes behind the name hash to
-// the name. The reader is rewound to the start of the file and the caller closes
-// it; the size is what a response may promise.
+// the name. The reader starts at the first byte and the caller closes it; the
+// size is what a response may promise.
 //
 // Checking on the way out is what buys an object its `immutable` cache header.
 // Telling a client never to ask again is only honest if a wrong byte can never
@@ -425,45 +399,31 @@ func (s *Store) Catalog() (protocol.Catalog, string, error) {
 // that had been told to keep the bad bytes for a year. The cost is one hash of
 // a payload that measures a few hundred kilobytes, which is not the reason a
 // download takes as long as it does.
-func (s *Store) Object(digest string) (*os.File, int64, error) {
+func (s *Store) Object(digest string) (io.ReadCloser, int64, error) {
 	if !protocol.IsDigest(digest) {
 		return nil, 0, fmt.Errorf("storage: %q is not an object address, which is 64 lower-case hex digits", digest)
 	}
-	name := s.objectPath(digest)
-	file, err := os.Open(name)
+	key := objectKey(digest)
+	size, held, err := s.b.size(context.Background(), key)
 	if err != nil {
 		return nil, 0, err
 	}
-	release := func() { file.Close() }
-	info, err := file.Stat()
-	if err != nil {
-		release()
-		return nil, 0, err
+	if !held {
+		return nil, 0, fmt.Errorf("storage: %s: %w", key, fs.ErrNotExist)
 	}
-	if info.IsDir() {
-		release()
-		return nil, 0, fmt.Errorf("storage: %s is a directory: %w", name, ErrCorrupt)
-	}
-	if info.Size() > snapshot.MaxPayloadBytes {
-		release()
+	if size > snapshot.MaxPayloadBytes {
 		return nil, 0, fmt.Errorf("storage: %s holds %s bytes, past the %s a payload may be: %w",
-			name, sizeText(info.Size()), sizeText(snapshot.MaxPayloadBytes), ErrCorrupt)
+			key, sizeText(size), sizeText(snapshot.MaxPayloadBytes), ErrCorrupt)
 	}
-	raw, err := io.ReadAll(file)
+	raw, err := s.b.get(context.Background(), key)
 	if err != nil {
-		release()
 		return nil, 0, err
 	}
 	if got := digestOf(raw); got != digest {
-		release()
 		return nil, 0, fmt.Errorf("storage: %s holds bytes that hash to %s: %w: %w",
-			name, got, ErrCorrupt, protocol.ErrDigest)
+			key, got, ErrCorrupt, protocol.ErrDigest)
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		release()
-		return nil, 0, err
-	}
-	return file, info.Size(), nil
+	return io.NopCloser(bytes.NewReader(raw)), int64(len(raw)), nil
 }
 
 // digestOf is the content address docs/protocol.md puts in an object's name: the
@@ -473,34 +433,13 @@ func digestOf(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// readManifest returns a pointer file's bytes, and errors that name the file
-// when it is more than a manifest can be.
-func (s *Store) readManifest(provider, region string) ([]byte, error) {
-	name := s.manifestPath(provider, region)
-	info, err := os.Stat(name)
-	if err != nil {
-		return nil, err
-	}
-	if info.Size() > maxDocumentBytes {
-		return nil, fmt.Errorf("storage: %s is %d bytes, past the %d a manifest can need: %w",
-			name, info.Size(), maxDocumentBytes, ErrCorrupt)
-	}
-	raw, err := os.ReadFile(name)
-	if err != nil {
-		return nil, err
-	}
-	return raw, nil
-}
-
-// manifestFile reads and validates one pointer, for the catalog's walk, which
-// has no caller waiting for a specific region and so no tolerance for a pointer
-// that says something else.
-func (s *Store) manifestFile(provider, region string) (protocol.Manifest, error) {
-	raw, err := s.readManifest(provider, region)
+// manifestFile reads and validates one pointer found during a shelf walk.
+func (s *Store) manifestFile(ctx context.Context, provider, region string) (protocol.Manifest, error) {
+	raw, err := s.b.get(ctx, manifestKey(provider, region))
 	if errors.Is(err, fs.ErrNotExist) {
-		// The catalog's walk listed the file a moment ago and it is gone: the
-		// store is being edited under us, which is corrupt rather than empty.
-		return protocol.Manifest{}, fmt.Errorf("storage: %s vanished: %w", s.manifestPath(provider, region), ErrCorrupt)
+		// The listing named the key a moment ago and it is gone: the store is
+		// being edited under us, which is corrupt rather than empty.
+		return protocol.Manifest{}, fmt.Errorf("storage: %s vanished: %w", manifestKey(provider, region), ErrCorrupt)
 	}
 	if err != nil {
 		return protocol.Manifest{}, err
@@ -553,14 +492,6 @@ func catalogValidator(entries []protocol.CatalogEntry) string {
 	return hex.EncodeToString(hash.Sum(nil))[:documentETagBytes]
 }
 
-func (s *Store) objectPath(digest string) string {
-	return filepath.Join(s.root, objectsDir, digest+protocol.ObjectExt)
-}
-
-func (s *Store) manifestPath(provider, region string) string {
-	return filepath.Join(s.root, stateDir, latestDir, provider, region+documentSuffix)
-}
-
 // manifestURL is where this store says its own manifests live, or empty when it
 // was never told where it is reachable.
 func (s *Store) manifestURL(provider, region string) string {
@@ -570,6 +501,12 @@ func (s *Store) manifestURL(provider, region string) string {
 	}
 	return s.base + "/" + path
 }
+
+// Shelf says where this store's bytes actually live, for the one line a command
+// prints when it starts: an operator reading a log should be able to tell a
+// directory cache from a bucket cache without opening a configuration file
+// (ADR 0003).
+func (s *Store) Shelf() string { return s.b.shelf() }
 
 // publicationTime is the instant a publication is stamped with: UTC, whole
 // seconds, because the protocol writes instants that way and a manifest whose

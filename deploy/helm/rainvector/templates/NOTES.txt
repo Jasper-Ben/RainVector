@@ -1,0 +1,63 @@
+{{/*
+SPDX-License-Identifier: MIT
+
+What the deployment just became, said once at install time.
+*/}}
+{{- /* The mount this cache answers under, which is the path in baseUrl: the
+     binary derives its own prefix from it, and a check that reaches the
+     service without it reaches a 404. */ -}}
+{{- $mount := trimSuffix "/" (default "" (.Values.baseUrl | urlParse).path) -}}
+A RainVector cache is installed.
+
+  release   {{ .Release.Name }} in namespace {{ .Release.Namespace }}
+  store     {{ .Values.storage.backend }}
+{{- if eq .Values.storage.backend "s3" }}
+            bucket {{ .Values.storage.s3.bucket }}{{ with .Values.storage.s3.prefix }}/{{ . }}{{ end }}
+            {{- with .Values.storage.s3.endpoint }} at {{ . }}{{ end }}
+{{- else }}
+  {{- if .Values.storage.filesystem.claimName }}
+            claim {{ .Values.storage.filesystem.claimName }} mounted at {{ .Values.storage.filesystem.mountPath }}
+  {{- else }}
+            claim {{ include "rainvector.storeClaimName" . }} ({{ .Values.storage.filesystem.size }}, {{ join "," .Values.storage.filesystem.accessModes }})
+  {{- end }}
+{{- end }}
+  shape     {{ if .Values.workload.combined }}one pod carrying both halves{{ else }}the serving half scaled apart from the writing half{{ end }}
+
+The serving half answers at http://{{ include "rainvector.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}{{ $mount }}/api/v1
+and announces itself at {{ .Values.baseUrl }}, so every address in every
+document it publishes names that place. The Ingress rule, if there is one, has
+to carry the same path.
+
+
+Two things to check, in this order.
+
+1. That the writer is writing. Its log is the honest account:
+
+     kubectl -n {{ .Release.Namespace }} logs deployment/{{ include "rainvector.fullname" . }}{{ if not .Values.workload.combined }}-ingest{{ end }} --tail=20
+
+   With ingest.notifications = "knmi" and no notificationKeySecret, expect one
+   line saying the loop will poll alone. That is a choice being reported, not a
+   failure: the listing is the authority, and the subscription only decides how
+   quickly a new file is noticed (ADR 0006).
+
+2. That the reader is serving. Read what it offers, from inside the cluster.
+   The catalog is the document for this question: it is derived from the store
+   and answers at the prefix this cache was told it lives at, so the command
+   below is also a check that the mount and the documents agree.
+
+     kubectl -n {{ .Release.Namespace }} run --rm -i --restart=Never rv-check \
+       --image={{ include "rainvector.image" . | quote }} --command -- \
+       wget -qO- http://{{ include "rainvector.fullname" . }}:{{ .Values.service.port }}{{ $mount }}/api/v1/catalog.json
+
+   A cache that has published nothing yet answers that with an empty list; that
+   is not a failure, and /readyz keeps it out of rotation until there is
+   something to serve. A store that stops answering later is answered 503, which
+   is the outage being stated rather than hidden (DESIGN.md 4.4). A store this
+   process could never open — the wrong bucket, credentials nobody honours — is
+   not an outage but a mistake, and the cache says so and exits rather than
+   standing up to serve an empty list; its log and its restarts are where that
+   is said.
+
+The writing half is one pod, and the store keeps it that way: a second writer
+would find its lease held and refuse to run. That refusal, in a log, is the
+store working — see deploy/helm/README.md before reaching for a fix.

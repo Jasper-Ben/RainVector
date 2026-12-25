@@ -98,3 +98,15 @@ An independently operated RainVector-compatible forecast service selected by the
 
 **Direct access**:
 Retrieval of forecasts from the weather provider with the user's own credentials, without using a RainVector cache.
+
+### Stores and shelves
+
+**Store**:
+The forecasts a cache has published, together with the state that says which of them is current. One cache runs one store, and its serving and writing halves share it and nothing else.
+
+**Shelf**:
+Where a store's bytes physically rest — a directory, or one bucket in an S3-compatible service. The two are interchangeable to every reader of a store, so the word buys nothing in an error message, and an error names the shelf as a place instead: `bucket s3://weather/cache`, `directory /var/lib/rainvector`.
+
+**Publication**:
+One forecast made current, at one moment, in one store: the payload, the manifest that points at it, and the note of what it replaced. Publication is serialised within a store, whichever halves or hosts are asking.
+

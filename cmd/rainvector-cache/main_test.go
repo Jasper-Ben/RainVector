@@ -49,7 +49,7 @@ func TestPublishPointsClientsAtTheSnapshot(t *testing.T) {
 	}
 
 	store := openStore(t, root)
-	manifest, etag, err := store.Manifest("knmi", "nl")
+	manifest, etag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatalf("the store does not hold what publish says it published: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestPublishingTheSameForecastTwiceChangesNothing(t *testing.T) {
 		t.Fatalf("the first publish: %v\n%s", err, stdout.String())
 	}
 	store := openStore(t, root)
-	before, beforeETag, err := store.Manifest("knmi", "nl")
+	before, beforeETag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestPublishingTheSameForecastTwiceChangesNothing(t *testing.T) {
 	if !errors.Is(err, storage.ErrNothingNew) {
 		t.Fatalf("republishing the same forecast was not reported as nothing new: %v\n%s", err, stdout.String())
 	}
-	after, afterETag, err := store.Manifest("knmi", "nl")
+	after, afterETag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func TestPublishFromAPayloadNeedsNoProviderAndNoKey(t *testing.T) {
 	if err := run([]string{"publish", "--root", root, "--payload", payloadFile}, &stdout); err != nil {
 		t.Fatalf("publishing a payload asked for something it should not need: %v\n%s", err, stdout.String())
 	}
-	manifest, _, err := openStore(t, root).Manifest("knmi", "nl")
+	manifest, _, err := openStore(t, root).Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +515,7 @@ func TestAPublicationRefusedForItsDomainLeavesThePublishedForecast(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, beforeETag, err := store.Manifest("knmi", "nl")
+	before, beforeETag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +528,7 @@ func TestAPublicationRefusedForItsDomainLeavesThePublishedForecast(t *testing.T)
 	if err == nil {
 		t.Fatal("publishing a corner of the country as the whole of it was accepted")
 	}
-	after, afterETag, err := store.Manifest("knmi", "nl")
+	after, afterETag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Errorf("the refused publication left the cache unable to say what it holds: %v", err)
 	}
@@ -573,7 +573,7 @@ func TestAPublicationWhoseProvenanceCannotBeCheckedLeavesTheForecastInPlace(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, beforeETag, err := store.Manifest("knmi", "nl")
+	before, beforeETag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -588,7 +588,7 @@ func TestAPublicationWhoseProvenanceCannotBeCheckedLeavesTheForecastInPlace(t *t
 	} else if !strings.Contains(err.Error()+refused.String(), "SHA-256") {
 		t.Errorf("the refusal says something else: %v (%s)", err, refused.String())
 	}
-	after, afterETag, err := store.Manifest("knmi", "nl")
+	after, afterETag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Errorf("the refused payload left the cache unable to say what it holds: %v", err)
 	}
@@ -627,7 +627,7 @@ func TestAPublicationWhoseAccumulationWasRewrittenAfterPublicationLeavesTheForec
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, beforeETag, err := store.Manifest("knmi", "nl")
+	before, beforeETag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -667,7 +667,7 @@ func TestAPublicationWhoseAccumulationWasRewrittenAfterPublicationLeavesTheForec
 	} else if !strings.Contains(err.Error()+refused.String(), "overwritten") {
 		t.Errorf("the refusal says something else: %v (%s)", err, refused.String())
 	}
-	after, afterETag, err := store.Manifest("knmi", "nl")
+	after, afterETag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Errorf("the refused payload left the cache unable to say what it holds: %v", err)
 	}

@@ -5,16 +5,24 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Jasper-Ben/RainVector/internal/provider/knmi/opendata"
+	"github.com/Jasper-Ben/RainVector/internal/server/ingest"
+	"github.com/Jasper-Ben/RainVector/internal/server/storage"
 )
 
 // The ingest command is where the loop, the Open Data client, the key, and
@@ -56,7 +64,7 @@ func TestTheIngestCommandKeepsAStoreCurrent(t *testing.T) {
 		stop()
 		t.Fatalf("the store holds %s, want the pair's snapshot %s\nstdout: %s", got, want, stdout.String())
 	}
-	if !strings.Contains(stdout.String(), "ingesting into "+root) {
+	if !strings.Contains(stdout.String(), "ingesting into directory "+root) {
 		t.Errorf("the command never said what it started doing: %q", stdout.String())
 	}
 
@@ -67,7 +75,7 @@ func TestTheIngestCommandKeepsAStoreCurrent(t *testing.T) {
 	fake.breakWith(`{"message":"gone: X-Amz-Credential=fake-open-data-key"}`)
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		status, _, err := openStore(t, root).IngestStatus()
+		status, _, err := openStore(t, root).IngestStatus(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -133,6 +141,168 @@ func TestTheSecondIngestCommandRefusesTheSameStore(t *testing.T) {
 	}
 }
 
+func TestOldIngestStatusPutIsRefusedAfterBucketTakeover(t *testing.T) {
+	const (
+		claimKey  = "/weather-cache/state/leases/ingest.json"
+		statusKey = "/weather-cache/state/ingest.json"
+	)
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_CONFIG_FILE", "/dev/null")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+
+	submitted, finishPut := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(finishPut) })
+	httpStatus := make(chan int, 1)
+	var stalled atomic.Bool
+	var mu sync.Mutex
+	objects := make(map[string][]byte)
+	shelf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.URL.Path
+		fail := func(status int, code string) {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(status)
+			fmt.Fprintf(w, "<Error><Code>%s</Code></Error>", code)
+		}
+		var body []byte
+		oldReport := false
+		if r.Method == http.MethodPut {
+			var err error
+			body, err = io.ReadAll(r.Body)
+			if err != nil {
+				fail(http.StatusBadRequest, "IncompleteBody")
+				return
+			}
+			if key == statusKey {
+				var report storage.IngestStatus
+				if err := json.Unmarshal(body, &report); err != nil {
+					fail(http.StatusBadRequest, "MalformedJSON")
+					return
+				}
+				oldReport = report.FailuresTotal == 1 && stalled.CompareAndSwap(false, true)
+				if oldReport {
+					close(submitted)
+					// Cancellation by the client cannot recall these bytes.
+					// Test the condition when the bucket actually applies them.
+					<-finishPut
+				}
+			}
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		raw, found := objects[key]
+		tag := func(raw []byte) string { return fmt.Sprintf(`"%x"`, md5.Sum(raw)) }
+		if match := r.Header.Get("If-Match"); match != "" && (!found || match != tag(raw)) ||
+			r.Header.Get("If-None-Match") == "*" && found {
+			fail(http.StatusPreconditionFailed, "PreconditionFailed")
+			if oldReport {
+				httpStatus <- http.StatusPreconditionFailed
+			}
+			return
+		}
+		switch r.Method {
+		case http.MethodHead: // the bucket exists
+		case http.MethodGet:
+			if r.URL.Query().Get("list-type") == "2" {
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprint(w, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+				return
+			}
+			if !found {
+				fail(http.StatusNotFound, "NoSuchKey")
+				return
+			}
+			w.Header().Set("ETag", tag(raw))
+			w.Write(raw)
+		case http.MethodPut:
+			objects[key] = body
+			w.Header().Set("ETag", tag(body))
+			if oldReport {
+				httpStatus <- http.StatusOK
+			}
+		case http.MethodDelete:
+			delete(objects, key)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			fail(http.StatusMethodNotAllowed, "MethodNotAllowed")
+		}
+	}))
+	defer shelf.Close()
+	defer resume()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "provider rejected the listing", http.StatusBadRequest)
+	}))
+	defer api.Close()
+
+	cfg := storage.S3Config{Bucket: "weather-cache", Region: "us-east-1", Endpoint: shelf.URL,
+		PathStyle: true, LeaseTTL: 3 * time.Second}
+	store, err := storage.OpenS3(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.LeaseTTL = time.Minute
+	next, err := storage.OpenS3(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	done := make(chan struct{})
+	var loopErr error
+	go func() {
+		defer close(done)
+		loopErr = ingest.Run(ctx, &ingest.Options{
+			Store: store, Provider: &opendata.Client{BaseURL: api.URL, APIKey: "test"},
+			PollInterval: time.Hour,
+		})
+	}()
+	defer func() { cancel(); resume(); <-done }()
+	select {
+	case <-submitted:
+	case <-done:
+		t.Fatalf("the old ingest returned before submitting its report: %v", loopErr)
+	case <-ctx.Done():
+		t.Fatal("the old ingest did not submit its report")
+	}
+
+	// Move the stored deadline back rather than waiting out the TTL. The
+	// report above is still in flight when the next acquisition claims it.
+	mu.Lock()
+	objects[claimKey] = []byte(`{"holder":"expired","until":"2000-01-01T00:00:00Z"}`)
+	mu.Unlock()
+	winner, err := next.Lease(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer winner.Release()
+	want := storage.IngestStatus{FailuresTotal: 42, LastFailure: "reported by the new holder"}
+	if err := winner.RecordIngest(want); err != nil {
+		t.Fatal(err)
+	}
+	resume()
+	select {
+	case status := <-httpStatus:
+		if status != http.StatusPreconditionFailed {
+			t.Errorf("the submitted PUT got HTTP %d after takeover, want 412", status)
+		}
+	case <-ctx.Done():
+		t.Fatal("the bucket did not answer the old PUT")
+	}
+	select {
+	case <-done:
+		if !errors.Is(loopErr, storage.ErrLeaseHeld) || !strings.Contains(loopErr.Error(), "ingest") {
+			t.Errorf("the old ingest returned %v, want the ingest lease loss", loopErr)
+		}
+	case <-ctx.Done():
+		t.Fatal("the old ingest kept running after takeover")
+	}
+	if got, seen, err := next.IngestStatus(ctx); err != nil || !seen || got != want {
+		t.Errorf("the new holder's status did not survive: got %+v, present %t, err %v", got, seen, err)
+	}
+}
+
 // waitForDigest polls the store until it names a snapshot other than was.
 func waitForDigest(t *testing.T, root, want string) string {
 	t.Helper()
@@ -151,7 +321,7 @@ func waitForDigest(t *testing.T, root, want string) string {
 
 func digestOfStore(t *testing.T, root string) string {
 	t.Helper()
-	manifest, _, err := openStore(t, root).Manifest("knmi", "nl")
+	manifest, _, err := openStore(t, root).Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		return ""
 	}

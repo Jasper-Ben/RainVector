@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: MIT
+#
+# The filesystem store, for the deployment in compose.yaml:
+#
+#   docker compose -f compose.yaml -f store-filesystem.yaml up -d
+#
+# A directory on a named volume, which is what #12 shipped and what a single
+# host runs when nobody has a bucket. The two workloads are unchanged: the same
+# image, the same commands, the same lease — the store is a store, not a shape
+# (ADR 0003).
+#
+# Compose replaces a service's whole command when an overlay names one, so each
+# store file spells the command out rather than editing it. The non-store
+# arguments therefore appear here and in compose.yaml; keep them equal, and the
+# smoke runs this file to be sure they are.
+
+services:
+  cache:
+    command:
+      - serve
+      - --listen
+      - 0.0.0.0:8080
+      # The shelf: a directory, which compose keeps in the named volume below.
+      - --root
+      - ${RAINVECTOR_STORE_ROOT:-/var/lib/rainvector}
+      - --base-url
+      - ${RAINVECTOR_PUBLIC_URL:?set RAINVECTOR_PUBLIC_URL, the https address clients reach this cache at}
+      - --prefix
+      - api/v1
+    volumes:
+      # The shelf itself. Its ownership is the image's business, so a volume
+      # created by compose needs nothing else; a directory bound in from the
+      # host has to be chowned to uid 10001 first, as the README says.
+      - store:/var/lib/rainvector
+
+  ingest:
+    command:
+      - ingest
+      - --root
+      - ${RAINVECTOR_STORE_ROOT:-/var/lib/rainvector}
+      - --key-file
+      - /run/secrets/knmi_open_data_api_key
+      - --notifications
+      - ${RAINVECTOR_INGEST_NOTIFICATIONS:-knmi}
+      - --client-id
+      - ${RAINVECTOR_INGEST_CLIENT_ID:?a session name unique to this deployment}
+    volumes:
+      - store:/var/lib/rainvector
+
+volumes:
+  store:

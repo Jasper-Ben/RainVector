@@ -1,0 +1,28 @@
+{{/*
+SPDX-License-Identifier: MIT
+
+The shelf as a volume, for the deployment that keeps its forecasts on
+a disk it owns.
+*/}}
+{{- if and (eq .Values.storage.backend "filesystem") (not .Values.storage.filesystem.claimName) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rainvector.storeClaimName" . }}
+  labels:
+    {{- include "rainvector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: store
+spec:
+  accessModes:
+    {{- toYaml .Values.storage.filesystem.accessModes | nindent 4 }}
+  resources:
+    requests:
+      # A few gigabytes of objects with a lifetime (DESIGN.md 8.1: a cache is
+      # small enough to be cheap). Ask for what your retention needs instead,
+      # because the cache does not delete on its own initiative: a prune that
+      # cannot write because the volume is full is the outage you created.
+      storage: {{ .Values.storage.filesystem.size | quote }}
+  {{- with .Values.storage.filesystem.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+{{- end }}

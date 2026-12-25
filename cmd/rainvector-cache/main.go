@@ -42,7 +42,7 @@ import (
 // publishCmd puts one forecast snapshot into a store, and is the only command
 // here that touches provider files.
 type publishCmd struct {
-	Root string `required:"" type:"path" help:"Store directory to publish into."`
+	Store storeFlags `embed:""`
 
 	Forecast     string `type:"existingfile" help:"KNMI radar_forecast HDF5 file, the same file trip would read."`
 	Accumulation string `type:"existingfile" help:"Exact-time accumulation file carrying the domain mask (ADR 0008). Required with --forecast."`
@@ -89,7 +89,7 @@ func (cmd *publishCmd) Run(host runContext) error {
 	if err := snapshot.KNMIRadarDomain.Check(opened); err != nil {
 		return fmt.Errorf("refusing to publish this payload: %w", err)
 	}
-	store, err := storage.Open(cmd.Root, nil)
+	store, err := cmd.Store.open(&storage.Options{Logf: logCache})
 	if err != nil {
 		return err
 	}
@@ -166,10 +166,10 @@ func (cmd *publishCmd) payload() ([]byte, error) {
 // serveCmd is the anonymous half: it reads a store and answers, and reads no key
 // and no provider.
 type serveCmd struct {
-	Root    string `required:"" type:"path" help:"Store directory to serve."`
-	Listen  string `default:"127.0.0.1:8080" help:"Address to listen on."`
-	BaseURL string `help:"The address this cache is reachable at, which its documents name. Required to serve beyond loopback, and https there: an anonymous download of CC BY weather has no reason to travel in plaintext."`
-	Prefix  string `default:"" help:"Full path prefix to answer under, including the protocol's own api/v1 segment. Defaults to api/v1, or to the mount path in --base-url with api/v1 inside it."`
+	Store   storeFlags `embed:""`
+	Listen  string     `default:"127.0.0.1:8080" help:"Address to listen on."`
+	BaseURL string     `help:"The address this cache is reachable at, which its documents name. Required to serve beyond loopback, and https there: an anonymous download of CC BY weather has no reason to travel in plaintext."`
+	Prefix  string     `default:"" help:"Full path prefix to answer under, including the protocol's own api/v1 segment. Defaults to api/v1, or to the mount path in --base-url with api/v1 inside it."`
 }
 
 // Run serves a store until the process is asked to stop. It reads no key and
@@ -197,7 +197,7 @@ func (cmd *serveCmd) Run(host runContext) error {
 		}
 		options.BaseURL = base
 	}
-	store, err := storage.Open(cmd.Root, options)
+	store, err := cmd.Store.open(options)
 	if err != nil {
 		return err
 	}
@@ -217,7 +217,7 @@ func (cmd *serveCmd) Run(host runContext) error {
 	defer stop()
 	errs := make(chan error, 1)
 	go func() { errs <- server.ListenAndServe() }()
-	fmt.Fprintf(host.stdout, "serving %s from %s on %s\n", prefix, cmd.Root, cmd.Listen)
+	fmt.Fprintf(host.stdout, "serving %s from %s on %s\n", prefix, store.Shelf(), cmd.Listen)
 	select {
 	case err := <-errs:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -353,15 +353,21 @@ func parseTime(value, flag string) (time.Time, error) {
 // bucket's lifecycle rule, and a cache that deletes on its own initiative is a cache
 // nobody can reason about during an outage (ADR 0005; DESIGN.md: retention).
 type pruneCmd struct {
-	Root string `required:"" type:"path" help:"Store directory to reclaim objects from."`
+	Store storeFlags `embed:""`
 }
 
 func (cmd *pruneCmd) Run(host runContext) error {
-	store, err := storage.Open(cmd.Root, nil)
+	store, err := cmd.Store.open(&storage.Options{Logf: logCache})
 	if err != nil {
 		return err
 	}
-	removed, err := store.Prune()
+	ctx := host.ctx
+	if ctx == nil {
+		notified, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		ctx = notified
+	}
+	removed, err := store.Prune(ctx)
 	if err != nil {
 		return err
 	}
@@ -383,17 +389,23 @@ type runContext struct {
 	ctx    context.Context
 }
 
+// cacheCLI is the whole command set: the four things a cache deployment does,
+// named by what an operator does with them rather than by the packages behind
+// them. A test that the deployment files' flags are the flags this program
+// accepts is written against this type.
+type cacheCLI struct {
+	Publish publishCmd `cmd:"" help:"Publish one forecast snapshot into a cache store."`
+	Serve   serveCmd   `cmd:"" help:"Serve a cache store's catalog, manifests and payloads."`
+	Ingest  ingestCmd  `cmd:"" help:"Keep a cache store current from KNMI's files, forever."`
+	Prune   pruneCmd   `cmd:"" help:"Reclaim stored objects no manifest names any more."`
+}
+
 func run(args []string, stdout io.Writer) error {
 	return runWithContext(nil, args, stdout)
 }
 
 func runWithContext(ctx context.Context, args []string, stdout io.Writer) error {
-	var cli struct {
-		Publish publishCmd `cmd:"" help:"Publish one forecast snapshot into a cache store."`
-		Serve   serveCmd   `cmd:"" help:"Serve a cache store's catalog, manifests and payloads."`
-		Ingest  ingestCmd  `cmd:"" help:"Keep a cache store current from KNMI's files, forever."`
-		Prune   pruneCmd   `cmd:"" help:"Reclaim stored objects no manifest names any more."`
-	}
+	var cli cacheCLI
 	parser, err := kong.New(&cli,
 		kong.Name("rainvector-cache"),
 		kong.Description("Publish and serve RainVector forecast snapshots."),
@@ -416,9 +428,9 @@ func runWithContext(ctx context.Context, args []string, stdout io.Writer) error 
 // (DESIGN.md 4.2). ADR 0003 still splits the processes: this one never
 // listens on a socket, and the serving process needs neither key nor route.
 type ingestCmd struct {
-	Root    string `required:"" type:"path" help:"Store directory to keep current."`
-	APIURL  string `name:"api-url" default:"https://api.dataplatform.knmi.nl" help:"KNMI Open Data endpoint to read listings and bytes from."`
-	KeyFile string `type:"path" help:"File holding the personal KNMI Open Data API key, readable by nobody but its owner. Defaults to rainvector/knmi-open-data-api-key inside the OS configuration directory; KNMI_OPEN_DATA_API_KEY is honoured when no file is configured. The same key authenticates the Notification Service."`
+	Store   storeFlags `embed:""`
+	APIURL  string     `name:"api-url" default:"https://api.dataplatform.knmi.nl" help:"KNMI Open Data endpoint to read listings and bytes from."`
+	KeyFile string     `type:"path" help:"File holding the personal KNMI Open Data API key, readable by nobody but its owner. Defaults to rainvector/knmi-open-data-api-key inside the OS configuration directory; KNMI_OPEN_DATA_API_KEY is honoured when no file is configured. The same key authenticates the Notification Service."`
 
 	// Notifications is the loop's ears, not its authority: knmi subscribes
 	// to KNMI's file events, off polls the listing alone. Both modes act
@@ -457,18 +469,20 @@ func (cmd *ingestCmd) Run(host runContext) error {
 	if err := opendata.EndpointAllowed(cmd.APIURL); err != nil {
 		return err
 	}
-	store, err := storage.Open(cmd.Root, nil)
+	store, err := cmd.Store.open(&storage.Options{Logf: logCache})
 	if err != nil {
 		return err
 	}
-	release, err := store.Lease("ingest")
-	if err != nil {
-		if errors.Is(err, storage.ErrLeaseHeld) {
-			return fmt.Errorf("%w — this store is already being kept current by another ingest process", err)
-		}
-		return err
+	return cmd.ingest(host, store, key)
+}
+
+func (cmd *ingestCmd) ingest(host runContext, store *storage.Store, key string) error {
+	ctx := host.ctx
+	if ctx == nil {
+		notified, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		ctx = notified
 	}
-	defer release()
 
 	// The notification key is resolved only when notifications are on: a
 	// deployment that polls must not be grounded by a stale key file for a
@@ -490,18 +504,10 @@ func (cmd *ingestCmd) Run(host runContext) error {
 
 	logf := cmd.logf
 	if logf == nil {
-		logf = func(format string, args ...any) {
-			fmt.Fprintf(os.Stderr, "rainvector-cache: "+format+"\n", args...)
-		}
+		logf = logCache
 	}
-	ctx := host.ctx
-	if ctx == nil {
-		notified, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		ctx = notified
-	}
-	fmt.Fprintf(host.stdout, "ingesting into %s\n", cmd.Root)
 	return ingest.Run(ctx, &ingest.Options{
+		Started:      func() { fmt.Fprintf(host.stdout, "ingesting into %s\n", store.Shelf()) },
 		Store:        store,
 		Provider:     &opendata.Client{BaseURL: cmd.APIURL, APIKey: key},
 		Subscriber:   subscriber,
@@ -562,9 +568,56 @@ func notificationKey(keyFile, fallback string) (string, error) {
 	return fallback, nil
 }
 
+func logCache(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "rainvector-cache: "+format+"\n", args...)
+}
+
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "rainvector-cache:", err)
 		os.Exit(1)
+	}
+}
+
+// storeFlags is the shelf a command works on, and it is the same on every
+// command: either a directory this host owns, or a bucket that already exists.
+// The two are alternatives rather than settings, which is why naming both is an
+// error and naming neither is one too — a cache that guessed where its forecasts
+// live would be a cache publishing into a shelf nobody chose (ADR 0003).
+type storeFlags struct {
+	// No path mapper: kong's would read an empty value as the working
+	// directory, and an empty value is what a deployment passes when this is
+	// not the store it chose (deploy/compose names both stores from one file,
+	// leaving the other's variables empty). A cache that took its shelf to be
+	// wherever it happened to start would be publishing into nobody's volume.
+	Root string `help:"Store directory to work on: the filesystem shelf, on a host directory or a mounted volume."`
+
+	S3Bucket            string `name:"s3-bucket" help:"Bucket to work on instead of a directory. It has to exist already: a cache never provisions its own storage."`
+	S3Endpoint          string `name:"s3-endpoint" help:"Address of an S3-compatible endpoint that is not Amazon's, as in http://rustfs:9000. Credentials come from the environment or the platform's own mechanism, never from a flag."`
+	S3Region            string `name:"s3-region" default:"us-east-1" help:"Region to sign storage requests in, which a provider that is not Amazon's usually reads as a formality."`
+	S3Prefix            string `name:"s3-prefix" help:"Key prefix this cache's own keys start with, for a bucket that carries more than one cache."`
+	S3PathStyle         bool   `name:"s3-path-style" help:"Address the bucket in the path rather than in the host name: what a provider on a private network usually needs."`
+	S3AllowInsecureHTTP bool   `name:"s3-allow-insecure-http" help:"Say that an http storage endpoint is on a network you control, so that plaintext to it is a choice rather than a default. Credentials are never sent in the clear either way."`
+}
+
+// open is the one place the shelf is chosen, so that no command can read a
+// different store from the one another command wrote.
+func (flags *storeFlags) open(options *storage.Options) (*storage.Store, error) {
+	switch {
+	case flags.Root != "" && flags.S3Bucket != "":
+		return nil, errors.New("one store at a time: this command names both a directory (--root) and a bucket (--s3-bucket)")
+	case flags.S3Bucket != "":
+		return storage.OpenS3(storage.S3Config{
+			Bucket:            flags.S3Bucket,
+			Endpoint:          flags.S3Endpoint,
+			Region:            flags.S3Region,
+			Prefix:            flags.S3Prefix,
+			PathStyle:         flags.S3PathStyle,
+			AllowInsecureHTTP: flags.S3AllowInsecureHTTP,
+		}, options)
+	case flags.Root != "":
+		return storage.Open(flags.Root, options)
+	default:
+		return nil, errors.New("no store: name either a directory (--root) or a bucket (--s3-bucket, with --s3-endpoint where the provider is not Amazon's)")
 	}
 }

@@ -25,6 +25,39 @@ import (
 // and then read the store the way a client will, and break things the way a bad
 // disk, a killed process or a full filesystem would.
 
+func TestDirectoryIngestCannotWriteThroughAReleasedLease(t *testing.T) {
+	store := openTestStore(t)
+	first, err := store.Lease(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release()
+	previous := IngestStatus{FailuresTotal: 7}
+	if err := first.RecordIngest(previous); err != nil {
+		t.Fatal(err)
+	}
+	first.Release()
+
+	next, err := store.Lease(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Release()
+	if got := next.InitialStatus(); got != previous {
+		t.Errorf("the successor inherited %+v, want %+v", got, previous)
+	}
+	want := IngestStatus{FailuresTotal: 8}
+	if err := next.RecordIngest(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.RecordIngest(previous); !errors.Is(err, context.Canceled) {
+		t.Errorf("the released lease's write returned %v, want context.Canceled", err)
+	}
+	if got, seen, err := store.IngestStatus(t.Context()); err != nil || !seen || got != want {
+		t.Errorf("the successor's status did not survive: got %+v, present %t, err %v", got, seen, err)
+	}
+}
+
 func TestPublishedForecastIsReadableWhereItsManifestPoints(t *testing.T) {
 	store := openTestStore(t)
 	payload := tinyPayload(t, nil)
@@ -34,7 +67,7 @@ func TestPublishedForecastIsReadableWhereItsManifestPoints(t *testing.T) {
 		t.Fatalf("publish: %v", err)
 	}
 
-	manifest, validator, err := store.Manifest("knmi", "nl")
+	manifest, validator, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatalf("a store that just published cannot say what it published: %v", err)
 	}
@@ -122,7 +155,7 @@ func TestPublishedManifestNamesTheProviderFiles(t *testing.T) {
 	if _, err := publish(t, store, tinyPayload(t, nil), time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), time.Time{}); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-	manifest, _, err := store.Manifest("knmi", "nl")
+	manifest, _, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,18 +220,18 @@ func TestAPayloadThatDoesNotOpenWritesNothing(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			store := openTestStore(t)
 			payload := test.corrupt(tinyPayload(t, nil))
-			before := tree(t, store.root)
+			before := tree(t, rootOf(t, store))
 			if _, err := snapshot.Open(payload); err == nil {
 				t.Fatalf("this test's damaged payload still opens, so it proves nothing")
 			}
 			if _, err := publish(t, store, payload, time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), time.Time{}); err == nil {
 				t.Fatal("the store published a payload it could not read")
 			}
-			if got := tree(t, store.root); strings.Join(got, "\n") != strings.Join(before, "\n") {
+			if got := tree(t, rootOf(t, store)); strings.Join(got, "\n") != strings.Join(before, "\n") {
 				t.Errorf("a refused publication left files behind:\nbefore:\n%s\nafter:\n%s",
 					strings.Join(before, "\n"), strings.Join(got, "\n"))
 			}
-			if _, _, err := store.Manifest("knmi", "nl"); !errors.Is(err, ErrNothingPublished) {
+			if _, _, err := store.Manifest(t.Context(), "knmi", "nl"); !errors.Is(err, ErrNothingPublished) {
 				t.Errorf("after a refused publication the store claims something is published: %v", err)
 			}
 		})
@@ -220,7 +253,7 @@ func TestAFailedVerificationLeavesThePreviousForecastReadable(t *testing.T) {
 		forecast.Steps[0].Values = func() ([]uint16, error) { return []uint16{9, 9, 9, 9, 9, 9}, nil }
 	})
 	// Stand in the place the next object would go, with bytes that are not it.
-	victim := filepath.Join(store.root, "objects", digestOf(next)+protocol.ObjectExt)
+	victim := pathOf(t, store, objectKey(digestOf(next)))
 	if err := os.WriteFile(victim, []byte("not the forecast anybody ordered"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +265,7 @@ func TestAFailedVerificationLeavesThePreviousForecastReadable(t *testing.T) {
 	if got := pointerFile(t, store); !bytes.Equal(got, pointer) {
 		t.Error("the pointer moved to a payload the store could not verify")
 	}
-	manifest, _, err := store.Manifest("knmi", "nl")
+	manifest, _, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +280,7 @@ func TestAnObjectThatFailsItsNameIsNotServed(t *testing.T) {
 	if _, err := publish(t, store, payload, time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), time.Time{}); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-	path := filepath.Join(store.root, "objects", digestOf(payload)+protocol.ObjectExt)
+	path := pathOf(t, store, objectKey(digestOf(payload)))
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -299,7 +332,7 @@ func TestTwoRegionsCoexistAndAreListed(t *testing.T) {
 		t.Errorf("the catalog says it was published %s, want the newest publication %s", newest, at.Add(time.Hour))
 	}
 	for _, region := range []string{"nl", "de"} {
-		manifest, _, err := store.Manifest("knmi", region)
+		manifest, _, err := store.Manifest(t.Context(), "knmi", region)
 		if err != nil {
 			t.Fatalf("region %s is listed but not served: %v", region, err)
 		}
@@ -337,11 +370,11 @@ func TestOpeningABrokenPointerRefusesToStart(t *testing.T) {
 	if _, err := publish(t, store, tinyPayload(t, nil), time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), time.Time{}); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-	pointer := filepath.Join(store.root, "state", "latest", "knmi", "nl"+documentSuffix)
+	pointer := pathOf(t, store, manifestKey("knmi", "nl"))
 	if err := os.WriteFile(pointer, []byte(`{"protocolVersion":"rainvector-snapshot-v1"`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(store.root, nil); !errors.Is(err, ErrCorrupt) {
+	if _, err := Open(rootOf(t, store), nil); !errors.Is(err, ErrCorrupt) {
 		t.Errorf("a cache whose pointer is nonsense started anyway, or failed for the wrong reason: %v", err)
 	}
 }
@@ -352,7 +385,7 @@ func TestReopeningTheSameTreeReadsIdentically(t *testing.T) {
 		t.Fatalf("publish: %v", err)
 	}
 	first, firstETag := mustManifest(t, store)
-	reopened, err := Open(store.root, nil)
+	reopened, err := Open(rootOf(t, store), nil)
 	if err != nil {
 		t.Fatalf("a cache could not be restarted over its own directory: %v", err)
 	}
@@ -393,7 +426,7 @@ func TestConcurrentPublishesLeaveOneCompleteAnswer(t *testing.T) {
 	}
 	writers.Wait()
 
-	manifest, etag, err := store.Manifest("knmi", "nl")
+	manifest, etag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatalf("after concurrent publications the store cannot say what is current: %v", err)
 	}
@@ -443,7 +476,7 @@ func publish(t *testing.T, store *Store, payload []byte, at, replaces time.Time)
 
 func mustManifest(t *testing.T, store *Store) (protocol.Manifest, string) {
 	t.Helper()
-	manifest, etag, err := store.Manifest("knmi", "nl")
+	manifest, etag, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatalf("reading the manifest: %v", err)
 	}
@@ -452,7 +485,7 @@ func mustManifest(t *testing.T, store *Store) (protocol.Manifest, string) {
 
 func pointerFile(t *testing.T, store *Store) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(store.root, "state", "latest", "knmi", "nl"+documentSuffix))
+	raw, err := os.ReadFile(pathOf(t, store, manifestKey("knmi", "nl")))
 	if err != nil {
 		t.Fatalf("the pointer a publication just wrote cannot be read: %v", err)
 	}
@@ -587,7 +620,7 @@ func TestPublishingAnOlderForecastIsRefused(t *testing.T) {
 	if _, err := publish(t, store, tinyPayload(t, nil), at, time.Time{}); err != nil {
 		t.Fatalf("first publication: %v", err)
 	}
-	manifest, _, err := store.Manifest("knmi", "nl")
+	manifest, _, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -606,7 +639,7 @@ func TestPublishingAnOlderForecastIsRefused(t *testing.T) {
 	if !strings.Contains(err.Error(), "backwards") {
 		t.Errorf("the failure names the wrong problem: %v", err)
 	}
-	after, _, err := store.Manifest("knmi", "nl")
+	after, _, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -646,7 +679,7 @@ func TestAPointerWhoseObjectIsGoneIsCorrupt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := store.Manifest("knmi", "nl"); !errors.Is(err, ErrCorrupt) {
+	if _, _, err := store.Manifest(t.Context(), "knmi", "nl"); !errors.Is(err, ErrCorrupt) {
 		t.Errorf("answering with a manifest whose payload is gone: %v, want ErrCorrupt", err)
 	}
 	if _, _, err := store.Catalog(); !errors.Is(err, ErrCorrupt) {
@@ -677,7 +710,7 @@ func TestAStoreWithAHoleStillOpens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a store with a hole refused to open, which would make it unrecoverable: %v", err)
 	}
-	if _, _, err := reopened.Manifest("knmi", "nl"); !errors.Is(err, ErrCorrupt) {
+	if _, _, err := reopened.Manifest(t.Context(), "knmi", "nl"); !errors.Is(err, ErrCorrupt) {
 		t.Errorf("the hole was not reported where a client asks: %v", err)
 	}
 
@@ -686,7 +719,7 @@ func TestAStoreWithAHoleStillOpens(t *testing.T) {
 	if _, err := publish(t, reopened, tinyPayload(t, nil), time.Date(2026, 12, 13, 7, 5, 0, 0, time.UTC), time.Time{}); err != nil {
 		t.Errorf("republishing the missing object was refused: %v", err)
 	}
-	if _, _, err := reopened.Manifest("knmi", "nl"); err != nil {
+	if _, _, err := reopened.Manifest(t.Context(), "knmi", "nl"); err != nil {
 		t.Errorf("the store is still short of the forecast it points at: %v", err)
 	}
 }
@@ -713,7 +746,7 @@ func TestConcurrentPublishersCannotMoveTheReferenceBackwards(t *testing.T) {
 	}
 
 	for round := 0; round < 8; round++ {
-		manifest, _, err := store.Manifest("knmi", "nl")
+		manifest, _, err := store.Manifest(t.Context(), "knmi", "nl")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -739,7 +772,7 @@ func TestConcurrentPublishersCannotMoveTheReferenceBackwards(t *testing.T) {
 		}()
 		writers.Wait()
 
-		after, _, err := store.Manifest("knmi", "nl")
+		after, _, err := store.Manifest(t.Context(), "knmi", "nl")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1,0 +1,124 @@
+{{/*
+SPDX-License-Identifier: MIT
+
+The serving half: the pods that answer strangers, and the
+checks that keep one of them from ever being told to write.
+*/}}
+{{- if .Values.cache.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rainvector.fullname" . }}
+  labels:
+    {{- include "rainvector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cache
+spec:
+  replicas: {{ .Values.cache.replicas }}
+  strategy:
+    {{- if .Values.workload.combined }}
+    # A pod that carries the writer cannot be rolled the way a reader can: a
+    # new one starting beside the old would have a second writer on the store,
+    # which the store itself forbids. So the old pod goes first, and the
+    # readers lose one pod for the length of one restart (ADR 0003).
+    type: Recreate
+    {{- else }}
+    type: RollingUpdate
+    rollingUpdate:
+      # A new pod is serving before an old one stops: the readers must not
+      # notice the rollout at all, and a cache that answers nothing during an
+      # upgrade is a cache whose clients go back to the origin.
+      maxUnavailable: 0
+      maxSurge: 1
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "rainvector.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: cache
+  template:
+    metadata:
+      labels:
+        {{- include "rainvector.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: cache
+      {{- with .Values.cache.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "rainvector.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: cache
+          image: {{ include "rainvector.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            {{- include "rainvector.storeArgs" . | nindent 12 }}
+            - --listen
+            - {{ .Values.cache.listen | quote }}
+            {{- with .Values.baseUrl }}
+            - --base-url
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ include "rainvector.containerPort" . }}
+              protocol: TCP
+          {{- if or (eq .Values.storage.backend "s3") .Values.cache.extraEnv }}
+          env:
+            {{- include "rainvector.storeEnv" (dict "root" . "serving" true) | nindent 12 }}
+            {{- with .Values.cache.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          # Readiness is the store's, not the process': a cache that is up and
+          # has nothing to serve would take traffic and answer 503, which is
+          # what the load balancer deciding for itself avoids (DESIGN.md 4.4:
+          # an outage is stated, not hidden — and a cache with no forecast
+          # published yet is not an outage, it is a cold start).
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            failureThreshold: 30
+            periodSeconds: 2
+          volumeMounts:
+            {{- include "rainvector.volumeMounts" . | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- with .Values.cache.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        {{- if .Values.workload.combined }}
+        {{- include "rainvector.ingestContainer" . | nindent 8 }}
+        {{- end }}
+      volumes:
+        {{- include "rainvector.volumes" . | nindent 8 }}
+      {{- with .Values.cache.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.cache.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.cache.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

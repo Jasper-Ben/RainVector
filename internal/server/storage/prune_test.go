@@ -3,15 +3,81 @@
 package storage
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
+
+type observedPruneContext struct {
+	context.Context
+	onWait func()
+}
+
+func (ctx observedPruneContext) Done() <-chan struct{} {
+	ctx.onWait()
+	return ctx.Context.Done()
+}
+
+func TestDirectoryPruneCancelsAWaitForThePublicationLock(t *testing.T) {
+	root := t.TempDir()
+	open := func() *Store {
+		t.Helper()
+		store, err := Open(root, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	publisher, pruner := open(), open()
+	held, err := publisher.b.hold(t.Context(), publicationLockName, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.release()
+
+	waiting, done := make(chan struct{}), make(chan error, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		// The first wait on Done is after flock has reported contention.
+		_, err := pruner.Prune(observedPruneContext{ctx, sync.OnceFunc(func() { close(waiting) })})
+		done <- err
+	}()
+	deadline := time.After(5 * time.Second)
+	select {
+	case <-waiting:
+	case err := <-done:
+		t.Fatalf("prune returned before waiting for the publication lock: %v", err)
+	case <-deadline:
+		t.Fatal("prune did not reach the lock wait")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("the cancelled prune returned %v, want context.Canceled", err)
+		}
+	case <-deadline:
+		t.Fatal("prune is still waiting for the publication lock after cancellation")
+	}
+
+	held.release()
+	next, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	if _, err := open().Prune(next); err != nil {
+		t.Errorf("a second store could not prune after the cancelled wait: %v", err)
+	}
+}
 
 // TestObjectsAreKeptWhileTheirGracePeriodRunsOut is ADR 0005's bound turned into a
 // behaviour: the span a store promises a manifest for is how long a superseded object
@@ -33,7 +99,7 @@ func TestObjectsAreKeptWhileTheirGracePeriodRunsOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstObject := store.objectPath(first.Snapshot.SHA256)
+	firstObject := pathOf(t, store, objectKey(first.Snapshot.SHA256))
 	arrive(t, firstObject, clock)
 
 	// A correction moves the pointer to other bytes — three hours after the first
@@ -46,7 +112,7 @@ func TestObjectsAreKeptWhileTheirGracePeriodRunsOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondObject := store.objectPath(second.Snapshot.SHA256)
+	secondObject := pathOf(t, store, objectKey(second.Snapshot.SHA256))
 	arrive(t, secondObject, later)
 	if firstObject == secondObject {
 		t.Fatal("the two payloads are the same bytes, so nothing was superseded")
@@ -56,7 +122,7 @@ func TestObjectsAreKeptWhileTheirGracePeriodRunsOut(t *testing.T) {
 		t.Fatalf("a manifest that promises no span of validity leaves nothing to bound: %v", grace)
 	}
 
-	if removed, err := store.Prune(); err != nil || len(removed) != 0 {
+	if removed, err := store.Prune(t.Context()); err != nil || len(removed) != 0 {
 		t.Fatalf("reclamation ran inside the grace period it is bounded by: removed=%v err=%v", removed, err)
 	}
 	if _, err := os.Stat(firstObject); err != nil {
@@ -64,7 +130,7 @@ func TestObjectsAreKeptWhileTheirGracePeriodRunsOut(t *testing.T) {
 	}
 
 	clock = later.Add(grace + time.Minute)
-	removed, err := store.Prune()
+	removed, err := store.Prune(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +143,7 @@ func TestObjectsAreKeptWhileTheirGracePeriodRunsOut(t *testing.T) {
 	if _, err := os.Stat(secondObject); err != nil {
 		t.Errorf("reclamation took the object that is in service: %v", err)
 	}
-	if _, _, err := store.Manifest("knmi", "nl"); err != nil {
+	if _, _, err := store.Manifest(t.Context(), "knmi", "nl"); err != nil {
 		t.Errorf("the store cannot serve what it points at after reclaiming the rest: %v", err)
 	}
 }
@@ -99,7 +165,7 @@ func TestAnEmptyStoreReclaimsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	removed, err := store.Prune()
+	removed, err := store.Prune(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,12 +213,12 @@ func TestARepublishedPayloadIsLiveAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstObject := store.objectPath(first.Snapshot.SHA256)
+	firstObject := pathOf(t, store, objectKey(first.Snapshot.SHA256))
 	correction, err := publish(t, store, revisedPayload(t), clock.Add(time.Minute), time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	correctionObject := store.objectPath(correction.Snapshot.SHA256)
+	correctionObject := pathOf(t, store, objectKey(correction.Snapshot.SHA256))
 	if firstObject == correctionObject {
 		t.Fatal("the correction is the same bytes as the forecast it corrects")
 	}
@@ -164,7 +230,7 @@ func TestARepublishedPayloadIsLiveAgain(t *testing.T) {
 	}
 
 	clock = clock.Add(24 * time.Hour)
-	removed, err := store.Prune()
+	removed, err := store.Prune(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +243,7 @@ func TestARepublishedPayloadIsLiveAgain(t *testing.T) {
 	if want := filepath.Base(correctionObject); !slices.Contains(removed, want) {
 		t.Errorf("the payload that really is unreachable stayed: removed=%v", removed)
 	}
-	if _, _, err := store.Manifest("knmi", "nl"); err != nil {
+	if _, _, err := store.Manifest(t.Context(), "knmi", "nl"); err != nil {
 		t.Errorf("and the store cannot serve what it points at: %v", err)
 	}
 }
@@ -207,12 +273,12 @@ func TestABackdatedPublicationDoesNotDateItsPredecessorOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	object := store.objectPath(first.Snapshot.SHA256)
+	object := pathOf(t, store, objectKey(first.Snapshot.SHA256))
 	if _, err := publish(t, store, newerPayload(t), clock.Add(-3*24*time.Hour), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 
-	removed, err := store.Prune()
+	removed, err := store.Prune(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +290,7 @@ func TestABackdatedPublicationDoesNotDateItsPredecessorOut(t *testing.T) {
 	}
 
 	clock = clock.Add(21 * time.Minute)
-	removed, err = store.Prune()
+	removed, err = store.Prune(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,13 +315,13 @@ func TestTheLatestSupersessionOfAnObjectIsTheOneThatCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstObject := store.objectPath(first.Snapshot.SHA256)
+	firstObject := pathOf(t, store, objectKey(first.Snapshot.SHA256))
 	clock = clock.Add(time.Minute)
 	correction, err := publish(t, store, revisedPayload(t), clock, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	correctionObject := store.objectPath(correction.Snapshot.SHA256)
+	correctionObject := pathOf(t, store, objectKey(correction.Snapshot.SHA256))
 	clock = clock.Add(3*time.Hour - time.Minute)
 	if _, err := publish(t, store, tinyPayload(t, nil), clock, time.Time{}); err != nil {
 		t.Fatal(err)
@@ -266,7 +332,7 @@ func TestTheLatestSupersessionOfAnObjectIsTheOneThatCounts(t *testing.T) {
 	}
 
 	clock = clock.Add(time.Minute)
-	removed, err := store.Prune()
+	removed, err := store.Prune(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +345,74 @@ func TestTheLatestSupersessionOfAnObjectIsTheOneThatCounts(t *testing.T) {
 	if want := filepath.Base(correctionObject); !slices.Contains(removed, want) {
 		t.Errorf("the object that really has been unreachable for over an hour stayed: %v", removed)
 	}
-	if _, _, err := store.Manifest("knmi", "nl"); err != nil {
+	if _, _, err := store.Manifest(t.Context(), "knmi", "nl"); err != nil {
 		t.Errorf("and the store cannot serve what it points at: %v", err)
+	}
+}
+
+// TestReclamationReadsALedgerFromTheEarlierLayout is an upgrade, not a format
+// preference: a directory store written before DESIGN.md 8.1's layout kept its
+// ledger of replacements in one appended file, and ADR 0005 promises that the
+// payloads that file names go once their grace period has run out. The store that
+// took over the directory keeps notes of its own now, so the test leaves the new
+// notes where an upgraded store would not have them and hands reclamation the
+// file it would find instead.
+func TestReclamationReadsALedgerFromTheEarlierLayout(t *testing.T) {
+	root := t.TempDir()
+	clock := time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)
+	store, err := Open(root, &Options{Now: func() time.Time { return clock }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := publish(t, store, tinyPayload(t, nil), clock, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstObject := pathOf(t, store, objectKey(first.Snapshot.SHA256))
+	arrive(t, firstObject, clock)
+	clock = clock.Add(3 * time.Hour)
+	second, err := publish(t, store, newerPayload(t), clock, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace the new notes with the old on-disk format, including a torn append.
+	if err := os.RemoveAll(filepath.Join(root, "state", "superseded")); err != nil {
+		t.Fatal(err)
+	}
+	record := fmt.Appendf(nil, "{\"digest\":%q,\"at\":%q}\n{\"digest\":", first.Snapshot.SHA256, clock.Format(time.RFC3339))
+	ledger := filepath.Join(root, "state", "superseded.jsonl")
+	if err := os.WriteFile(ledger, record, documentPermissions); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(root, &Options{Now: func() time.Time { return clock }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grace := second.Snapshot.Expires.Sub(second.Snapshot.PublishedAt)
+	clock = clock.Add(grace - time.Minute)
+	if removed, err := store.Prune(t.Context()); err != nil || len(removed) != 0 {
+		t.Fatalf("reclaimed within the grace period: removed=%v err=%v", removed, err)
+	}
+
+	clock = clock.Add(2 * time.Minute)
+	removed, err := store.Prune(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Base(firstObject); !slices.Contains(removed, want) {
+		t.Errorf("a payload whose only record of replacement is the earlier ledger was not reclaimed: %v", removed)
+	}
+	if _, err := os.Stat(firstObject); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the reclaimed payload should no longer exist: %v", err)
+	}
+	if _, err := os.Stat(pathOf(t, store, objectKey(second.Snapshot.SHA256))); err != nil {
+		t.Errorf("the payload on offer went with it: %v", err)
+	}
+	if removed, err := store.Prune(t.Context()); err != nil || len(removed) != 0 {
+		t.Errorf("repeated reclamation reported a removal: removed=%v err=%v", removed, err)
+	}
+	if raw, err := os.ReadFile(ledger); err != nil || !bytes.Equal(raw, record) {
+		t.Errorf("reclamation changed the legacy ledger: %q, err=%v", raw, err)
 	}
 }

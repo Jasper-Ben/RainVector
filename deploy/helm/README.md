@@ -1,0 +1,234 @@
+<!-- SPDX-License-Identifier: MIT -->
+
+# A RainVector cache on Kubernetes
+
+The same cache as `deploy/compose`, deployed as pods: one program that
+publishes and serves a region's forecast, a writer that talks to the
+provider and a server that answers readers, coordinated by a lease inside
+the store rather than by anything the cluster offers (ADR 0003). No CRD, no
+operator, no RBAC, no ServiceAccount token the cache reads — a cache has no
+use for the Kubernetes API. What Kubernetes adds is the front door (an
+Ingress instead of the compose proxy container), replicas for the serving
+half, and rollouts.
+
+Two questions are configured separately, because the product keeps them
+separate: **where the workloads run** and **where the forecasts live**.
+
+|                     | store: `filesystem` (a volume)      | store: `s3` (a bucket)                       |
+| ------------------- | ----------------------------------- | -------------------------------------------- |
+| one pod, both halves | `workload.combined: true` — the default, needs no shared-storage driver | legal, and rarely why you would |
+| two Deployments      | needs `ReadWriteMany` in `storage.filesystem.accessModes` | `workload.combined: false` — the shape a bucket cache runs |
+
+## What the installation asks for
+
+Least privilege here is a short list, because a cache needs almost nothing from
+Kubernetes and a little from the shelf:
+
+- **Nothing from the API server.** The chart creates no Role and no
+  RoleBinding, and its ServiceAccount sets `automountServiceAccountToken: false`
+  — no process in these pods holds a credential for this cluster, so there is no
+  token in them to leak and nothing this deployment can do to the cluster beyond
+  what `kubectl` does on your side.
+- **The Secrets it is pointed at, which it never creates**: the provider key
+  (writing half only), and the storage credentials. Values carry their names,
+  never their contents. The serving half can be pointed at a *different*
+  credentials Secret — `storage.s3.servingCredentialsSecret` — because
+  DESIGN.md 8.1 keeps the write credential with the publisher and asks that what
+  answers strangers can only read; what makes that identity read-only is the
+  bucket policy, which is why the calls it needs are listed below. Left empty,
+  both halves use the one Secret, which is correct for a policy written on a
+  single identity and unavoidable for `workload.combined: true`, where the
+  serving half is the writing half.
+- **A pinned image, by tag or by digest**: `image.digest` names
+  `repository@digest` and wins over `image.tag`, so a rollout can be re-run and
+  mean the same image twice.
+- **Bounded scratch**: `workload.scratch.sizeLimit`, because a payload lands as a
+  temporary file and an unbounded temporary is a disk the cache fills.
+- **A bucket policy that covers these calls**: `s3:GetObject` and
+  `s3:PutObject` on the objects and documents, `s3:DeleteObject` for the lease
+  and for pruning, `s3:ListBucket` (the `list-type=2` listing `prune` walks),
+  `s3:HeadBucket`/`s3:GetBucketLocation` for the check at startup, and
+  conditional writes — `If-None-Match` on a PUT for the single-writer claim, and
+  `If-Match` on a DELETE for taking one over and releasing it. An endpoint that
+  honours the first but not the second is refused at the lease rather than run
+  on, because a delete that ignores a version tag is how a slow writer deletes
+  the lease the fast one just won.
+- **No cluster-wide anything**: no clusterroles, no `hostPath`, no privileged
+  containers; the volumes are a claim the chart creates or an emptyDir.
+
+What this repository's own smoke does *not* verify is a two-identity split — a
+read-only serving half and a write-capable writing half, each with its own
+credential. It is a supported shape (both halves take their credentials from
+whatever Secret you name, so two Secrets are as easy as one), and RustFS, the
+endpoint these checks run against, has no IAM to express it with: one root key
+pair, no policies. So the check proves that both halves name the shelf and the
+credentials they were given, and that they work with a bucket they were given
+access to; that the access is *narrow* is a property of the policy you write,
+which is why it is spelled out above instead.
+
+## The four installs
+
+Create the two Secrets first; the chart names them and never creates them,
+exactly as compose mounts files you created:
+
+```sh
+kubectl -n rainvector create secret generic knmi-open-data-key \
+  --from-literal=KNMI_OPEN_DATA_API_KEY="$KEY"
+kubectl -n rainvector create secret generic shelf-credentials \
+  --from-literal=access_key_id="$AWS_ACCESS_KEY_ID" \
+  --from-literal=secret_access_key="$AWS_SECRET_ACCESS_KEY"
+```
+
+Then, for whatever combination you meant. Each names `baseUrl`: the chart will
+not render without an https address, because the containers bind `0.0.0.0` and
+the cache itself refuses to publish documents whose addresses it does not know
+(`cmd/rainvector-cache/main.go`, `checkTransport`). Where an Ingress exists, the
+address and `ingress.path` have to say the same path.
+
+```sh
+# 1. volume, one pod: a cache on one node, inside Kubernetes. A default
+#    StorageClass and these two values are enough.
+helm install rv ./rainvector -n rainvector \
+  --set ingest.apiKeySecret=knmi-open-data-key \
+  --set baseUrl=https://cache.example
+
+# 2. volume, two Deployments: the serving half scales, the writer does not,
+#    so the volume has to be one both pods may mount.
+helm install rv ./rainvector -n rainvector \
+  --set ingest.apiKeySecret=knmi-open-data-key \
+  --set baseUrl=https://cache.example \
+  --set workload.combined=false \
+  --set storage.filesystem.accessModes[0]=ReadWriteMany \
+  --set storage.filesystem.size=50Gi
+
+# 3. bucket, two Deployments: what a bucket cache runs. The bucket exists
+#    already — created by whoever owns storage, with whatever versioning
+#    and lifecycle rules they want; the cache never provisions it
+#    (DESIGN.md 8.2, ADR 0005).
+helm install rv ./rainvector -n rainvector \
+  --set ingest.apiKeySecret=knmi-open-data-key \
+  --set storage.backend=s3 \
+  --set storage.s3.bucket=snapshots \
+  --set storage.s3.endpoint=https://s3.eu-central-1.example \
+  --set storage.s3.credentialsSecret=shelf-credentials \
+  --set workload.combined=false \
+  --set baseUrl=https://cache.example/knmi \
+  --set ingress.enabled=true --set ingress.className=ingress-nginx \
+  --set ingress.host=cache.example --set ingress.path=/knmi
+
+# 4. bucket behind a plain-http endpoint on the cluster network (RustFS,
+#    MinIO, Ceph RGW in a namespace of their own):
+helm install rv ./rainvector -n rainvector \
+  --set ingest.apiKeySecret=knmi-open-data-key \
+  --set storage.backend=s3 --set storage.s3.bucket=snapshots \
+  --set storage.s3.endpoint=http://rustfs.storage.svc:9000 \
+  --set storage.s3.allowInsecureHTTP=true \
+  --set storage.s3.credentialsSecret=shelf-credentials \
+  --set workload.combined=false \
+  --set baseUrl=https://cache.example
+```
+
+Amazon's own endpoint is the case where `storage.s3.endpoint` stays empty
+and `storage.s3.region` does the work; the credential chain is the SDK's, so
+a bucket a node role may write needs no `credentialsSecret` at all.
+`storage.s3.pathStyle` is on because a private-network provider addresses
+buckets in the path; a hyperscaler's public endpoint usually wants it off.
+
+## What the chart refuses at install
+
+Rendering is where these are caught, not the rollout — a misconfiguration
+that reaches the cluster comes back as a crash-looping pod, and a
+crash-looping pod is read as a broken product rather than a values file:
+
+- `storage.backend` that is neither `filesystem` nor `s3`.
+- `storage.backend: s3` with no `storage.s3.bucket`: nothing else in the
+  chart decides where the forecasts are.
+- `storage.backend: filesystem` with `workload.combined: false` and no
+  `ReadWriteMany` in `storage.filesystem.accessModes`: two pods that need
+  one volume, on a volume one node may mount, is a writer that cannot start.
+- `workload.combined: true` with `cache.replicas` above 1: the writer is in
+  every replica, and the store would spend its time refusing them.
+- `ingress.enabled` with no `ingress.host`: a rule matching nothing.
+- `ingress.path` of `/`: a cache answers its protocol beneath the prefix it
+  was mounted at, and answers `/metrics` and `/readyz` at the root of its own
+  listener, so a rule matching `/` publishes a cache's traffic counters to
+  whoever finds the host name. Mount it at a path, which is what `baseUrl`
+  already says it is served at.
+- no `baseUrl` at all, or one that is not https: the containers answer beyond
+  their own pod, so the cache has to be told where it answers (see above);
+- a `baseUrl` whose path differs from `ingress.path`: the documents a cache
+  publishes and the doors it answers at have to state the same fact
+  (docs/protocol.md).
+
+`bash tools/helm-check.sh` renders the four shapes above, holds each
+manifest against the Kubernetes schemas when `kubeconform` is on hand, and
+asserts each refusal. A run that cannot reach the schemas fails, the same as a
+run that finds a disagreement: validating against nothing is not a pass. A
+machine that genuinely has no network — the flake's sandbox, where the 200 MB
+schema tree would have to be an input of its own — says so by name with
+`HELM_CHECK_ALLOW_OFFLINE=1`, which the flake sets, and the run then reports
+that it checked the rendering and the refusals and not the schemas. A validator
+that exits without a finding is treated as a disagreement: a check that says
+nothing is not a check that passed.
+`nix flake check` runs it as `checks.chart`.
+
+## The writing half is one pod, always
+
+`workload.combined: false` renders the writer with `replicas: 1` and
+`strategy: Recreate`, and no `--scale` changes that intent: a second writer
+would find the store's lease held and say so in its log and exit. That
+refusal, in a log line, is the store working — the sequence a rolling update
+depends on is the old pod releasing the lease and the new one taking it,
+which is why a rollout is seconds rather than the lease's 90 seconds. A
+writer that refuses because its predecessor was killed rather than stopped
+waits out the remaining TTL and then proceeds: an expired claim is taken
+over, because a pod that is never coming back must not lock its replacement
+out of the store forever (ADR 0003).
+
+Readiness for the serving half means *there is something to serve*: a cold
+cache answers `/readyz` with 503 and stays out of the Ingress's rotation
+until its first publication, and `/metrics` — Prometheus text, including
+`rainvector_ingest_last_success_seconds`, the freshness gauge an operator
+wants — is read from the pod, not from the public listener (docs/protocol.md
+keeps the public listener to the protocol). `metrics.serviceMonitor: true`
+renders a ServiceMonitor for a cluster running the Prometheus Operator.
+
+## Checked against a real cluster
+
+`bash tools/helm-smoke.sh` (from the repository root) installs this chart
+into a `kind` cluster and drives the contract end to end: a bucket (RustFS)
+with the two halves apart behind an nginx front door with TLS, a publication
+by the real ingestion loop, retrieval through the prefix by the real client,
+a restart of each half that loses nothing, credentials that do not work
+named rather than swallowed, the bucket stopped and started again, a second
+writer tried and refused, a provider outage served as stale-but-served, and
+finally the *same chart* installed with `storage.backend=filesystem` and
+`workload.combined=true` so that the volume shape is not a rendering
+exercise. It needs `kind`, `helm`, `kubectl` and a container runtime it may
+drive (`sudo env KIND_EXPERIMENTAL_PROVIDER=podman kind …` where rootless
+user namespaces are unavailable); it builds its own images, creates its own
+cluster, and deletes what it created unless `KEEP_CLUSTER=1`.
+
+It is not in `nix flake check`: the check sandbox has no network to pull a
+node image with, and nesting a Kubernetes inside a virtual machine to fetch
+one is a different project's problem. `checks.chart` is the automated half;
+this is the half that runs where a cluster can be built.
+
+## Notes for the record
+
+- There is deliberately no `values.schema.json`. Every rule above is a
+  `fail` or `required` in `templates/_helpers.tpl`, which is where a chart
+  states what it will not render; a second declaration in a schema is a
+  second place for the rules to disagree, and the messages above are written
+  to be the answer rather than a pointer.
+- The pods run as uid 10001 with a read-only root filesystem and no
+  capabilities, as in compose. A provisioned volume needs to be writable by
+  that uid, which `podSecurityContext.fsGroup` is there to arrange; an
+  existing `claimName` is your job, as the compose README says of a bind
+  mount.
+- `provider`, `dataset`, `datasetVersion` and `region` in `values.yaml` are
+  labels and documentation, not configuration: one release is one cache, and
+  a second provider is a second release with its own store underneath.
+- Retention runs where the store is, with the same command:
+  `kubectl exec deploy/rv-rainvector-ingest -- /usr/local/bin/rainvector-cache prune`
+  plus the store flags, on whatever schedule you keep.

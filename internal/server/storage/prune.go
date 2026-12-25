@@ -3,22 +3,23 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+	"io/fs"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 )
 
-// supersededFile is the store's note of what it replaced and when, which is what
-// makes reclamation safe to reason about: an object's arrival says when a forecast
-// was published, and only this record says when it stopped being the one on offer.
-const supersededFile = "superseded.jsonl"
+// The superseded notes are what makes reclamation safe to reason about: an
+// object's arrival says when a forecast was published, and only these notes say
+// when it stopped being the one on offer. They are one key each rather than one
+// appended file because a bucket cannot append to an object it already has
+// (ADR 0003) — and because a note that is its own key is a note that can be
+// forgotten on its own, which is what reclamation does once its object has gone.
 
 // supersession is one forecast replaced by another, at the moment of replacement.
 type supersession struct {
@@ -32,7 +33,7 @@ type supersession struct {
 // for a replacement whose rename then failed — is harmless, because the object it
 // names is still referenced and the reference is checked again before anything is
 // removed (ADR 0005).
-func (s *Store) noteSuperseded(digest string, at time.Time) error {
+func (s *Store) noteSuperseded(ctx context.Context, digest string, at time.Time) error {
 	if digest == "" {
 		return nil
 	}
@@ -40,50 +41,74 @@ func (s *Store) noteSuperseded(digest string, at time.Time) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(s.root, stateDir), directoryPermissions); err != nil {
-		return err
-	}
-	log, err := os.OpenFile(filepath.Join(s.root, stateDir, supersededFile), os.O_CREATE|os.O_WRONLY|os.O_APPEND, documentPermissions)
-	if err != nil {
-		return err
-	}
-	if _, err := log.Write(append(record, '\n')); err != nil {
-		log.Close()
-		return fmt.Errorf("storage: the superseded forecast could not be noted down: %w", err)
-	}
-	// Closed, and so handed to the filesystem, before the pointer that replaces this
-	// object is renamed into place.
-	if err := log.Close(); err != nil {
-		return fmt.Errorf("storage: the superseded forecast could not be noted down: %w", err)
+	// Written before the pointer that replaces this object is moved into place,
+	// so a note exists for every replacement that can happen — and a note whose
+	// move then failed names an object that is still referenced, which is the
+	// direction reclamation checks before it removes anything.
+	if err := s.b.put(ctx, supersededKey(digest, at), append(record, '\n')); err != nil {
+		return fmt.Errorf("storage: the superseded forecast could not be noted down on %s: %w", s.b.shelf(), err)
 	}
 	return nil
 }
 
-// supersessions reads the record of what has been replaced. A line that cannot be
-// read is skipped rather than fatal: the note is a convenience for reclamation, and
-// an unreadable one means an object is kept, which is the safe direction for a store
-// whose objects are named by their content.
-func (s *Store) supersessions() ([]supersession, error) {
-	raw, err := os.ReadFile(filepath.Join(s.root, stateDir, supersededFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
+// supersessions reads the notes of what has been replaced, oldest moment first. A
+// note that cannot be read is skipped rather than fatal: the note is a convenience
+// for reclamation, and an unreadable one means an object is kept, which is the
+// safe direction for a store whose objects are named by their content.
+//
+// The notes are one per replacement under state/superseded/, which is where
+// DESIGN.md 8.1 puts its own documents. A directory store last written before
+// that layout keeps the same history in one append-only file, which
+// supersessions reads along with the notes so that reclamation keeps its promise
+// across the change (ADR 0005).
+func (s *Store) supersessions(ctx context.Context) ([]supersession, error) {
+	keys, err := s.b.list(ctx, supersededPrefix())
 	if err != nil {
 		return nil, err
 	}
+	// The key begins with the moment it describes, so listing is already the
+	// order reclamation wants; it is stated here rather than trusted.
+	slices.Sort(keys)
 	var found []supersession
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
+	for _, key := range keys {
+		raw, err := s.b.get(ctx, key)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue // a note the shelf will not give back keeps its object
 		}
 		var one supersession
-		if err := json.Unmarshal([]byte(line), &one); err != nil || one.Digest == "" || one.At.IsZero() {
+		if err := json.Unmarshal(raw, &one); err != nil || one.Digest == "" || one.At.IsZero() {
 			continue
 		}
 		found = append(found, one)
 	}
+	// A store that predates the one-note-per-key layout kept this history in one
+	// appended file, which no note-keeping code reads any more. Reading it is not
+	// nostalgia: ADR 0005's reclamation contract is that a replaced payload goes
+	// when its grace period runs out, and a store upgraded from that layout has
+	// payloads whose only record of replacement is in that file. Lines that do not
+	// parse are skipped — a torn final line is what an interrupted publication
+	// leaves behind — and the file is never rewritten, so a note whose object has
+	// gone simply names nothing next time round.
+	if older, ok := s.b.(legacyLedger); ok {
+		legacy, err := older.legacySupersessions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		found = append(found, legacy...)
+	}
+	slices.SortFunc(found, func(a, b supersession) int { return a.At.Compare(b.At) })
 	return found, nil
+}
+
+// legacyLedger is the backend that once kept the ledger of replacements as one
+// append-only file rather than as notes, and can still read what it wrote. Only a
+// directory store ever had such a file: the bucket layout was written after the
+// change, so a bucket has nothing older than its own notes to report.
+type legacyLedger interface {
+	legacySupersessions(ctx context.Context) ([]supersession, error)
 }
 
 // Prune removes the payloads this store has replaced once the grace period that kept
@@ -99,22 +124,23 @@ func (s *Store) supersessions() ([]supersession, error) {
 //
 // An object a manifest names is never removed, whatever the record says about it, so
 // a payload that was replaced and then published again — the same bytes offered as a
-// correction — is simply live again, and its supersession is retired. The lock is the
-// one publishers take, so no object can be listed as unreachable and then reclaimed
-// out from under a publication that is reusing it.
+// correction — is simply live again. The lock is the one publishers take: on a
+// bucket it can expire while a prune walks the shelf, so every delete asks again
+// whether this acquisition can still act on the manifests it read.
 //
 // Reclamation is a command an operator runs, not a job the store starts: a cache that
 // deletes on its own initiative is a cache nobody can reason about at three in the
 // morning, and a retention schedule belongs with the deployment that owns the disk
 // (DESIGN.md: retention).
-func (s *Store) Prune() ([]string, error) {
-	unlock, err := s.lock(publicationLockName)
+func (s *Store) Prune(ctx context.Context) ([]string, error) {
+	lock, err := s.b.hold(ctx, publicationLockName, true)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+	defer lock.release()
+	work := lock.work
 
-	referenced, grace, err := s.promises()
+	referenced, grace, err := s.promises(work)
 	if err != nil {
 		return nil, err
 	}
@@ -124,16 +150,20 @@ func (s *Store) Prune() ([]string, error) {
 		// same mistake as a reaper with an invented number.
 		return nil, nil
 	}
-	replaced, err := s.supersessions()
+	// One decision per payload, measured from the newest moment it was
+	// replaced: a digest can be superseded, published again and superseded a
+	// second time, and it is the second replacement that says when it stopped
+	// being reachable — the first note's moment is history by then. The digests
+	// are decided in sorted order so that a run reports the same list twice.
+	replaced, err := s.supersessions(work)
 	if err != nil {
 		return nil, err
 	}
-	// One entry per object, at the latest moment it was replaced: a digest can be
-	// superseded, published again and superseded a second time, and it is the second
-	// replacement that says when it stopped being reachable, not the first. The
-	// digests are walked in order so that a run reports the same list twice.
 	latest := make(map[string]time.Time, len(replaced))
 	for _, one := range replaced {
+		if !protocol.IsDigest(one.Digest) {
+			continue // not a digest this store could have written: nothing to reclaim
+		}
 		if at, known := latest[one.Digest]; !known || one.At.After(at) {
 			latest[one.Digest] = one.At
 		}
@@ -145,68 +175,57 @@ func (s *Store) Prune() ([]string, error) {
 	slices.Sort(digests)
 
 	var removed []string
-	var kept []supersession
+	gone := make(map[string]bool, len(digests))
 	for _, digest := range digests {
-		name, err := protocol.ObjectPath(digest)
-		if err != nil {
-			continue // not a digest this store could have written: nothing to reclaim
-		}
-		object := filepath.Base(name)
-		if referenced[object] {
+		if referenced[digest] {
 			continue // live again, and a later replacement will note it again
 		}
-		at := latest[digest]
-		if s.now().Before(at.Add(grace)) {
-			// Still inside the promise that made it reachable. The note is rewritten
-			// with the one moment that matters rather than every supersession it has
-			// been through.
-			kept = append(kept, supersession{Digest: digest, At: at})
+		if s.now().Before(latest[digest].Add(grace)) {
+			continue // still inside the promise that made it reachable
+		}
+		if err := lock.verify(work); err != nil {
+			return removed, err
+		}
+		err := s.b.remove(work, objectKey(digest))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return removed, fmt.Errorf("storage: reclaiming %s from %s: %w", digest, s.b.shelf(), err)
+		}
+		gone[digest] = true
+		if err != nil {
+			continue // the legacy ledger can still name an already reclaimed payload
+		}
+		// What an operator reads back is the payload's own name, which is the
+		// same on either shelf and is what an ls or a bucket listing will show.
+		removed = append(removed, digest+protocol.ObjectExt)
+	}
+	// The notes of reclaimed payloads go with them, so the store's memory of what
+	// it replaced stays no longer than the shelf's memory of holding it.
+	for _, one := range replaced {
+		if !gone[one.Digest] {
 			continue
 		}
-		if err := os.Remove(filepath.Join(s.root, objectsDir, object)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return removed, fmt.Errorf("storage: reclaiming %s: %w", digest, err)
-		}
-		removed = append(removed, object)
-	}
-	if len(kept) != len(replaced) {
-		if err := s.rewriteSuperseded(kept); err != nil {
+		if err := lock.verify(work); err != nil {
 			return removed, err
+		}
+		if err := s.b.remove(work, supersededKey(one.Digest, one.At)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return removed, fmt.Errorf("storage: forgetting the supersession of %s: %w", one.Digest, err)
 		}
 	}
 	return removed, nil
 }
 
-// rewriteSuperseded replaces the note with what still matters: entries whose object is
-// in service again are retired, and entries already reclaimed are gone, so the note
-// stays no longer than the store's own memory requires.
-func (s *Store) rewriteSuperseded(kept []supersession) error {
-	var raw []byte
-	for _, one := range kept {
-		record, err := json.Marshal(one)
-		if err != nil {
-			return err
-		}
-		raw = append(raw, append(record, '\n')...)
-	}
-	return writeAtomic(filepath.Join(s.root, stateDir, supersededFile), raw, documentPermissions)
-}
-
-// promises are the objects the store's manifests name and how long a promise of
-// this store stays open: the widest span between publication and expiry that any
-// manifest in it issues.
-func (s *Store) promises() (map[string]bool, time.Duration, error) {
-	current, err := s.pointers()
+// promises are the objects the store's manifests name, by digest, and how long a
+// promise of this store stays open: the widest span between publication and
+// expiry that any manifest in it issues.
+func (s *Store) promises(ctx context.Context) (map[string]bool, time.Duration, error) {
+	current, err := s.pointers(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
 	referenced := make(map[string]bool, len(current))
 	var grace time.Duration
 	for _, one := range current {
-		name, err := protocol.ObjectPath(one.manifest.Snapshot.SHA256)
-		if err != nil {
-			return nil, 0, err
-		}
-		referenced[filepath.Base(name)] = true
+		referenced[one.manifest.Snapshot.SHA256] = true
 		if open := one.manifest.Snapshot.Expires.Sub(one.manifest.Snapshot.PublishedAt); open > grace {
 			grace = open
 		}

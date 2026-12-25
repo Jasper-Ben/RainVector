@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
 #
-# A private RainVector cache on one host: persistent filesystem storage, TLS
-# and optional Basic Auth at the proxy (ADR 0004), no Kubernetes and no
-# object storage (ADR 0003). Read deploy/compose/README.md before the first
-# `up`; `.env.example` and the secrets directory say what to fill in.
+# A private RainVector cache on one host: TLS and optional Basic Auth at the
+# proxy (ADR 0004), no Kubernetes (ADR 0003), and either store underneath —
+# a directory on this host, or a bucket on an S3-compatible endpoint. Which
+# one is a setting in `.env`, not a different file: the same two workloads run
+# either way, and the proxy, the network and the restart behaviour are the
+# same in both. Read deploy/compose/README.md before the first `up`;
+# `.env.example` and the secrets directory say what to fill in.
 #
 # The workload runs non-root (the image's user, uid 10001), answers only on
 # the private network, and gets bounded resources so a cache cannot grow
@@ -21,10 +24,14 @@ services:
     # The variable exists so a test run can build its own tag instead of
     # replacing the one this deployment runs on.
     image: ${RAINVECTOR_CACHE_IMAGE:-localhost/rainvector-cache:local}
+    # The store arguments are not here: they come from the store file named on
+    # the command line (store-filesystem.yaml or store-s3.yaml), because which
+    # shelf a cache writes to is a decision of the deployment, not of the
+    # program. Compose *replaces* a command rather than adding to it, so a store
+    # file repeats the arguments below — which is also why the two files read as
+    # complete deployment statements.
     command:
       - serve
-      - --root
-      - /var/lib/rainvector
       - --listen
       - 0.0.0.0:8080
       # The https address clients will be configured with. Serving beyond
@@ -35,8 +42,8 @@ services:
       - ${RAINVECTOR_PUBLIC_URL:?set RAINVECTOR_PUBLIC_URL, the https address clients reach this cache at}
       - --prefix
       - api/v1
+    # No store volume here either; the store file mounts what its shelf needs.
     volumes:
-      - store:/var/lib/rainvector
       # An explicit mode: a runtime that copies the mountpoint's own
       # permissions would hand the workload a /tmp it cannot write in,
       # and this process is not that mountpoint's owner. The long form is
@@ -61,10 +68,10 @@ services:
 
   ingest:
     image: ${RAINVECTOR_CACHE_IMAGE:-localhost/rainvector-cache:local}
+    # Store arguments from the store file, as in the serving half: the two
+    # workloads must not be able to name different shelves.
     command:
       - ingest
-      - --root
-      - /var/lib/rainvector
       - --key-file
       - /run/secrets/knmi_open_data_api_key
       - --notifications
@@ -75,9 +82,11 @@ services:
       # so there is no shared default to fall back to.
       - ${RAINVECTOR_INGEST_CLIENT_ID:?a session name unique to this deployment}
     secrets:
+      # The provider's key lives here, on the writer alone: the process that
+      # answers strangers never reads it (ADR 0003). A bucket's own credentials
+      # are the store file's to mount.
       - knmi_open_data_api_key
     volumes:
-      - store:/var/lib/rainvector
       # An explicit mode: a runtime that copies the mountpoint's own
       # permissions would hand the workload a /tmp it cannot write in,
       # and this process is not that mountpoint's owner. The long form is
@@ -158,9 +167,6 @@ services:
     mem_limit: 256m
     cpus: 1.0
     pids_limit: 256
-
-volumes:
-  store:
 
 networks:
   edge:

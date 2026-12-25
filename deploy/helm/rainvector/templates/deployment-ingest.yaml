@@ -1,0 +1,63 @@
+{{/*
+SPDX-License-Identifier: MIT
+
+The writing half: one pod, its lease, and the fixtures a
+developer can point it at.
+*/}}
+{{- if and .Values.ingest.enabled (not .Values.workload.combined) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rainvector.fullname" . }}-ingest
+  labels:
+    {{- include "rainvector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest
+spec:
+  # One, and one is not a knob. The store itself decides which process may
+  # publish, and a second writer refuses its own lease and exits: a rollout
+  # that briefly ran two would spend it crash-looping one container and
+  # saying nothing about why. Recreate rather than RollingUpdate for the same
+  # reason — the old writer is stopped before the new one starts, and the
+  # store's lease is released by the process that held it rather than waited
+  # out (ADR 0003).
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "rainvector.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: ingest
+  template:
+    metadata:
+      labels:
+        {{- include "rainvector.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: ingest
+      {{- with .Values.ingest.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "rainvector.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        {{- include "rainvector.ingestContainer" . | nindent 8 }}
+      volumes:
+        {{- include "rainvector.volumes" . | nindent 8 }}
+      {{- with .Values.ingest.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.ingest.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.ingest.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

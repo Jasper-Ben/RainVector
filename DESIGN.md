@@ -10,7 +10,7 @@
 | Primary clients | Android, OsmAnd companion integration, CLI |
 | Languages | Go (core and backend), Kotlin (Android) |
 | Licensing | MIT |
-| Backend deployment | Kubernetes via Helm; external S3-compatible object storage |
+| Backend deployment | Kubernetes via Helm or Docker Compose on one host; filesystem or S3-compatible object storage (ADR 0003) |
 | Planned distribution | GitHub Releases; Android inclusion in the main F-Droid repository (later) |
 
 ## 1. Overview
@@ -63,8 +63,8 @@ flowchart TD
         ING[Provider ingestion] --> NORM[Decode and normalize]
         NORM --> PUB[Validate and publish immutable snapshots]
     end
-    PUB --> S3[S3-compatible object storage]
-    S3 --> HTTP[HTTPS distribution / optional CDN]
+    PUB --> STORE[Filesystem or S3-compatible object storage]
+    STORE --> HTTP[HTTPS distribution / optional CDN]
     HTTP --> CACHE
     KNMI -->|Direct mode: personal API key| DIRECT
     subgraph DEVICE[User device - MIT]
@@ -382,30 +382,36 @@ A native OsmAnd plugin is not the initial architecture: it would require upstrea
 | Resource exhaustion | Cache limits, request timeouts, bounded work and download concurrency, CDN or rate limits for public distribution |
 | Misleading forecasts | Display unknown intervals, source and age; never guarantee dry travel or substitute for official warnings |
 
-### 8.1 Backend deployment: Kubernetes and S3-compatible storage
+### 8.1 Backend deployment: two placement shapes, two stores
 
-The primary supported backend deployment is an OCI container installed through a Helm chart. An externally provisioned S3-compatible bucket is the durable store for normalized forecasts and manifests. The chart does not provision an object storage server or require AWS-specific services. A local development adapter may use the filesystem or an S3-compatible test service, but a production deployment does not require persistent Kubernetes volumes, a database, Redis or a message broker.
+A cache is placed in one of two ways and rests on one of two stores, and the two choices are independent (ADR 0003):
+
+- **Placement** — an OCI container installed through a first-party Helm chart on Kubernetes, or Docker Compose on one host ([`deploy/compose/`](../deploy/compose/)). Neither shape pulls in a database, Redis or a message broker, and neither provisions its own weather storage: a bucket is used as an existing resource, and a filesystem store is used as an existing directory or volume.
+- **Store** — a filesystem directory, or an externally provisioned S3-compatible bucket. The chart and the Compose file each select between the two. A bucket-backed Kubernetes deployment needs no persistent volume (the reason a bucket is in this design) and a bucket-backed single host needs no volume or mount; a filesystem-backed deployment needs neither an account nor an endpoint, and on Kubernetes shares one volume across its workloads.
+
+The parts, and what each promises, are the same under either pairing:
 
 - **Ingestion:** one active writer, `rainvector-cache ingest`: the KNMI Notification Service subscription (MQTT over TLS, via Paho) with the Open Data listing as the authority, bounded fallback polling, and a store-level lease so an overlapping rollout refuses rather than double-publishes. Prevent overlapping publishers during rollout (initially use a single-replica Deployment with `Recreate`); introduce leader election only if required later.
 - **Distribution:** the Go HTTP service reads the published objects and exposes the stable public API. It may run independently as a horizontally scalable, read-only workload; a CDN or separate HTTPS origin can serve immutable data when needed. A single combined worker/service is acceptable initially.
-- **Storage:** configure endpoint URL, bucket, region/signing region, key prefix and path-style versus virtual-host addressing. Use a standard S3 client (AWS SDK for Go v2 is a candidate [13]), TLS and a provider-compatible credential mechanism. Keep write credentials with the publisher and grant serving components read-only access. Do not expose credentials or unrestricted bucket listing to clients.
-- **Publication:** write the content-addressed payload first, verify its integrity/availability, and only then replace the small `latest.json` object with a complete PUT. Never depend on filesystem rename semantics. Confirm read-after-write behavior and retry safely on the chosen S3 implementation; retain the previous manifest on failure. Single-writer ordering must prevent an older forecast from superseding a newer one.
+- **Storage:** for the filesystem store, one directory tree shared by the two workloads. For the bucket store, configure endpoint URL, bucket, region/signing region, key prefix and path-style versus virtual-host addressing through AWS SDK for Go v2 [13], with TLS and the provider's own credential mechanism (environment, IAM role or workload identity). Keep write credentials with the publisher and grant serving components read-only access. Do not expose credentials or unrestricted bucket listing to clients.
+- **Publication:** write the content-addressed payload first, verify its integrity/availability, and only then replace the small `latest.json` pointer — by rename on a filesystem, by complete PUT on a bucket, which is why one rule cannot be assumed across the two. Confirm read-after-write behavior and retry safely on the chosen S3 implementation; retain the previous manifest on failure. Single-writer ordering comes from a store lease: a kernel lock on a directory, a conditional create plus renewal on a bucket.
 - **Retention:** retain every payload a manifest names, and for a grace period after it is replaced — measured from the replacement, not from when the bytes were written — derived from the expiry span the store's own manifests promise rather than from a second number to keep in sync; clean up only objects that no manifest names once that period has run out. Avoid expiring current manifests or their objects. Use lifecycle rules only where they preserve these guarantees. Persist nothing sensitive in the bucket.
 - **Caching:** short-lived or revalidated latest manifests; long-lived immutable payloads with ETags/checksums. Serve old snapshots explicitly as stale during upstream outages. Keep optional in-memory or bounded ephemeral cache for hot objects.
 
-Illustrative object keys (relative to a configurable prefix):
+Store keys (relative to a configurable prefix), the same layout whichever store holds it:
 
 ```text
-v1/catalog.json
-v1/forecasts/knmi/nl/latest.json
-v1/objects/<sha256>.bin.zst
+objects/<sha256>.bin.zz                 the immutable payload; its name is its digest
+state/latest/<provider>/<region>.json   the pointer Publish moves
+state/superseded/…                      the moment each object stopped being current
+state/leases/… , state/ingest.json      the single-writer lease and the ingest loop's report
 ```
 
 ### 8.2 Helm chart
 
-Maintain a first-party chart in `deploy/helm/rainvector/`. The chart exposes configuration for the image tag/digest, S3 endpoint and bucket, existing Kubernetes Secrets for S3 and KNMI credentials (or workload identity where supported), provider settings, retention, resources, security context, service and optional ingress, and metrics. Do not place real secrets in Helm values or rendered ConfigMaps. Support a non-root container, read-only root filesystem with bounded temporary storage, dropped capabilities, health probes and optional NetworkPolicy and ServiceMonitor resources. Use a dedicated ServiceAccount; only request Kubernetes API access if a future coordination feature requires it.
+Maintain a first-party chart in `deploy/helm/rainvector/`. The chart exposes configuration for the image tag/digest, the store backend (`filesystem` with a volume claim, or `s3` with an endpoint, bucket, prefix and addressing style), existing Kubernetes Secrets for S3 and KNMI credentials (or workload identity where supported), whether ingestion and serving run as two workloads or one, the public base URL including any ingress path prefix, provider settings, resources, security context, service and optional ingress, and metrics. Do not place real secrets in Helm values or rendered ConfigMaps. Support a non-root container, read-only root filesystem with bounded temporary storage, dropped capabilities, health probes and optional NetworkPolicy and ServiceMonitor resources. Use a dedicated ServiceAccount; no chart component asks for Kubernetes API access, because the single-writer promise is a store lease rather than a `Lease` object.
 
-Helm CI should lint and render the chart, validate manifests, and exercise an end-to-end install against an S3-compatible test endpoint. Test restart recovery, object publication ordering, missing credentials, stale data and storage outages. The chosen S3 providers must pass integration tests; API compatibility is a requirement, not an assumption of identical behavior across implementations.
+The local driver lints and renders the chart and holds every rendered manifest against the Kubernetes API schemas, which is a `nix flake check` wherever the schemas can be fetched; a sandbox that cannot fetch them runs the same check and says out loud that it validated the rendering and the eight refusals and nothing else, because validating against an empty schema set is a pass that means nothing. The end-to-end install on a real cluster against a controlled S3-compatible endpoint (RustFS, chosen for being one container with no account and no license gate) is `tools/helm-smoke.sh`, driven on a machine with a container runtime: the flake sandbox has no network to fetch a node image with, so it cannot be the place a pod ever starts. What the sandbox does hold is a virtual machine, and inside it the compose deployment is driven on both stores — the directory store on a volume, and a bucket served by RustFS started in that same machine — so the pairing that needs no cluster is checked by `nix flake check` on any machine with a hypervisor, and only the Kubernetes half waits for a developer's runtime. Both store backends are installed there, and restart recovery, single-writer rollout, missing credentials, upstream staleness and storage outages are checked there rather than asserted here. API compatibility is a requirement, not an assumption: an endpoint this deployment has not been run against says nothing about this chart.
 
 ### 8.3 Observability and self-hosting
 
@@ -446,8 +452,8 @@ Dependency direction, whatever the tree looks like: the calculation core imports
 | Area | Preferred approach |
 | --- | --- |
 | Backend HTTP | Go `net/http`, `log/slog` |
-| Object storage | S3-compatible API; evaluate AWS SDK for Go v2 |
-| Deployment | OCI image and first-party Helm chart |
+| Object storage | Filesystem directory or S3-compatible API through AWS SDK for Go v2; either under either deployment shape (ADR 0003) |
+| Deployment | OCI image and first-party Helm chart, or Docker Compose on one host |
 | HDF5 | Pure-Go `scigolib/hdf5` [9], verified against real KNMI files on desktop with `CGO_ENABLED=0`; a freely licensed Android-compatible native fallback stays open until decoding is measured on a device (ADR 0007) |
 | Projection | Own polar stereographic transform in `internal/geo`, verified cell for cell against PROJ 9.9 golden vectors |
 | GPX | Standard XML decoder or `gpxgo` after dependency review |
@@ -507,7 +513,7 @@ The desktop side of that measurement exists: opening a 25-step product's metadat
 | --- | --- | --- |
 | 0 — Feasibility | Go KNMI HDF5 decoder and projection proof of concept | Actual file decoded correctly against reference tools; format and interval semantics verified — met on desktop (2026-12-20); on-device decoding still open |
 | 1 — Core / CLI | GPX evaluation, synthetic grids, departure optimizer | Analytical tests pass; missing coverage handled explicitly; offline CLI works |
-| 2 — Weather distribution / deployment | Ingestion service, versioned grid format, S3 storage, Helm chart, local client cache | Automated ingestion and safe manifest publishing; Helm installation and S3 restart recovery verified; route-free HTTP traffic |
+| 2 — Weather distribution / deployment | Ingestion service, versioned grid format, both stores, both deployment shapes, local client cache | Automated ingestion and safe manifest publishing; Compose and Helm installation and restart recovery verified on both stores; route-free HTTP traffic |
 | 3 — Android | Kotlin UI, gomobile bindings, GPX import, hosted/self-hosted/direct provider modes and custom cache URL settings | Runs without Google Play Services; saved routes stay local; self-hosted mode works with a user-entered URL and no public-cache dependency; direct mode works without RainVector infrastructure; credentials protected; mobile performance measured; provider-policy gate resolved before public distribution |
 | 4 — OsmAnd | GPX handoff and AIDL integration | Supported version matrix and fallback established; at least one useful widget or callback integration |
 | 5 — Extensions | Longer-horizon providers, live recalculation, optional route alternatives | Provider terms validated; uncertainty and coverage behavior tested |
@@ -536,7 +542,7 @@ The CLI downloads the regional grid if necessary and performs all route calculat
 | Mobile bindings and F-Droid | Validate reproducible AAR and NDK build in a supported F-Droid build environment |
 | Forecast uncertainty | Deterministic nowcast initially; no invented rain probabilities; evaluate against observations later |
 | Longer trips | No full-journey optimum without full data coverage; evaluate regional model providers |
-| Hosting and retention | S3-compatible storage and Helm selected; validate provider consistency, retention and storage costs |
+| Hosting and retention | Both stores under both deployment shapes; validate provider consistency, retention and storage costs per provider |
 | Public release channels | GitHub Releases and F-Droid planned for later; licence and toolchain compliance required now |
 | Project name and identifiers | RainVector working name; availability/trademark checks pending |
 

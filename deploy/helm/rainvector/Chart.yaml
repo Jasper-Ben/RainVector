@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+#
+# What this chart is, and the versions it was written against.
+apiVersion: v2
+name: rainvector
+description: |
+  A RainVector forecast cache: the serving half that answers strangers over
+  HTTPS, and the ingest half that holds a KNMI Open Data key and keeps the
+  store current. One provider per release; the store underneath is either a
+  volume this cluster provisions or an S3-compatible bucket that already
+  exists (ADR 0003).
+type: application
+# The chart's own version.
+version: 0.1.0
+# The cache this chart deploys. It is a released RainVector, not a rolling
+# tag, so that a rollout can be repeated and mean the same thing (DESIGN.md
+# 8.2: the cluster's own versioning applies to the chart and its images).
+appVersion: "0.2.0"
+keywords:
+  - rainvector
+  - weather
+  - forecast
+  - cache
+  - knmi
+home: https://github.com/Jasper-Ben/RainVector
+sources:
+  - https://github.com/Jasper-Ben/RainVector
+annotations:
+  artifacthub.io/license: MIT
+  artifacthub.io/category: integration-delivery
+  # No chart here asks for Kubernetes API access: the single writer of a
+  # store is a lease inside that store, not a cluster object (ADR 0003).
+  artifacthub.io/containsSecurityAlerts: "false"

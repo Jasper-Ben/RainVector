@@ -294,7 +294,7 @@ func openStore(t *testing.T, root string) *storage.Store {
 // currentDigest reads what the store serves for knmi/nl right now, or "".
 func currentDigest(t *testing.T, store *storage.Store) string {
 	t.Helper()
-	manifest, _, err := store.Manifest("knmi", "nl")
+	manifest, _, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		return ""
 	}
@@ -346,7 +346,7 @@ func TestAnEventPublishesTheForecastItNames(t *testing.T) {
 	if got != digestOfPayloadOf(t, p) {
 		t.Errorf("the published payload is %s, want the forecast the event named", got)
 	}
-	manifest, _, err := store.Manifest("knmi", "nl")
+	manifest, _, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +569,7 @@ func TestTheProviderIsAskedWhenItCorrectsAPublishedFile(t *testing.T) {
 	if second == first {
 		t.Fatal("the correction did not become a new snapshot")
 	}
-	manifest, _, err := store.Manifest("knmi", "nl")
+	manifest, _, err := store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -882,7 +882,7 @@ func TestTheSecondIngestRefusesTheSameStore(t *testing.T) {
 	firstDone := make(chan error, 1)
 	go func() {
 		firstDone <- ingest.Run(firstCtx, &ingest.Options{
-			Store: store, Provider: fake, Subscriber: source, LeaseName: "ingest",
+			Store: store, Provider: fake, Subscriber: source,
 		})
 	}()
 	waitFor(t, "", func() string { return currentDigest(t, store) })
@@ -890,7 +890,7 @@ func TestTheSecondIngestRefusesTheSameStore(t *testing.T) {
 	second := make(chan error, 1)
 	go func() {
 		second <- ingest.Run(context.Background(), &ingest.Options{
-			Store: store, Provider: newFakeKNMI(), LeaseName: "ingest",
+			Store: store, Provider: newFakeKNMI(),
 			PollInterval: time.Hour,
 		})
 	}()
@@ -907,17 +907,26 @@ func TestTheSecondIngestRefusesTheSameStore(t *testing.T) {
 		t.Errorf("the first Run: %v", err)
 	}
 	// With the lease's holder gone, a successor takes over.
-	third := make(chan error, 1)
+	thirdCtx, thirdStop := context.WithCancel(t.Context())
+	defer thirdStop()
+	started, third := make(chan struct{}), make(chan error, 1)
 	go func() {
-		third <- ingest.Run(context.Background(), &ingest.Options{
-			Store: store, Provider: newFakeKNMI(), LeaseName: "ingest",
+		third <- ingest.Run(thirdCtx, &ingest.Options{
+			Store: store, Provider: newFakeKNMI(),
 			PollInterval: time.Hour,
+			Started:      func() { close(started) },
 		})
 	}()
 	select {
+	case <-started:
 	case err := <-third:
 		t.Fatalf("a successor could not take the lease from a finished holder: %v", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
+		t.Fatal("a successor did not finish acquiring the lease")
+	}
+	thirdStop()
+	if err := <-third; err != nil {
+		t.Errorf("shutting down the successor: %v", err)
 	}
 }
 
@@ -955,7 +964,7 @@ func TestTheLoopWritesItsReportIntoTheStore(t *testing.T) {
 	source.publish(ingest.Event{Dataset: "radar_forecast", Version: "2.0", Name: p.forecastName})
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		status, _, err := store.IngestStatus()
+		status, _, err := store.IngestStatus(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -972,7 +981,7 @@ func TestTheLoopWritesItsReportIntoTheStore(t *testing.T) {
 		t.Errorf("Run: %v", err)
 	}
 
-	status, seen, err := store.IngestStatus()
+	status, seen, err := store.IngestStatus(t.Context())
 	if err != nil || !seen {
 		t.Fatalf("status: seen=%v err=%v", seen, err)
 	}

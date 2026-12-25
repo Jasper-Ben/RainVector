@@ -163,7 +163,7 @@ func (c *cache) handler() http.Handler {
 
 func (c *cache) current(t *testing.T) (protocol.Manifest, string) {
 	t.Helper()
-	manifest, validator, err := c.store.Manifest("knmi", "nl")
+	manifest, validator, err := c.store.Manifest(t.Context(), "knmi", "nl")
 	if err != nil {
 		t.Fatalf("reading the published manifest: %v", err)
 	}

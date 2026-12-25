@@ -3,20 +3,13 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"time"
 )
-
-// ingestStatusFile is the ingestion loop's own page of the store: not part of
-// what any client is served, but written into the store because the ingest
-// process and the serving process share a directory and nothing else
-// (ADR 0003), and the store is the only channel they have.
-const ingestStatusFile = "ingest.json"
 
 // IngestStatus is the aggregate report of the ingestion loop: totals and
 // timestamps, no per-fetch diary. Reasons are the loop's own sentences; the
@@ -44,39 +37,134 @@ type IngestStatus struct {
 	LastFailure   string    `json:"lastFailure,omitempty"`
 }
 
-// RecordIngest writes the status. The writing is an atomic rename, so a
-// reader — the serving process, an operator — never sees half an answer, and
-// the writer never needs the publication lock: this file is evidence of a
-// loop's own rounds, and a store whose status is momentarily stale has lost
-// nothing a client can ask for.
-func (s *Store) RecordIngest(status IngestStatus) error {
-	raw, err := json.MarshalIndent(status, "", "  ")
+// IngestLease is one acquisition of the store's ingest lease.
+type IngestLease struct {
+	work    context.Context
+	release func()
+	initial IngestStatus
+	record  func(IngestStatus) error
+}
+
+const ingestLeaseName = "ingest"
+
+// Context ends when the caller stops, the lease is released, or the lease is
+// lost. In the last case, its cause matches ErrLeaseHeld and names the lease.
+func (l *IngestLease) Context() context.Context { return l.work }
+
+// Release lets the next process take the ingest lease.
+func (l *IngestLease) Release() { l.release() }
+
+// InitialStatus returns the counters the acquisition inherited from the shelf.
+func (l *IngestLease) InitialStatus() IngestStatus { return l.initial }
+
+// RecordIngest writes the status whole. A directory keeps the flock through
+// the rename; a bucket claims a new status version on acquisition and writes
+// against the version read, so a late PUT cannot overwrite its successor.
+func (l *IngestLease) RecordIngest(status IngestStatus) error { return l.record(status) }
+
+// The acquisition changes the bucket version even when the counters do not
+// change. An empty page can be claimed before there is anything to report.
+type statusDocument struct {
+	*IngestStatus
+	Acquisition string `json:"acquisition,omitempty"`
+}
+
+func (d statusDocument) encode() ([]byte, error) {
+	raw, err := json.MarshalIndent(d, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	raw = append(raw, '\n')
-	if err := os.MkdirAll(filepath.Join(s.root, stateDir), directoryPermissions); err != nil {
-		return err
+	return append(raw, '\n'), nil
+}
+
+func decodeStatus(raw []byte, err error) (statusDocument, error) {
+	if errors.Is(err, fs.ErrNotExist) {
+		return statusDocument{}, nil
 	}
-	return writeAtomic(filepath.Join(s.root, stateDir, ingestStatusFile), raw, documentPermissions)
+	if err != nil {
+		return statusDocument{}, fmt.Errorf("storage: the ingest status could not be read: %w", err)
+	}
+	var doc statusDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return statusDocument{}, fmt.Errorf("storage: the ingest status is not readable: %w", err)
+	}
+	return doc, nil
 }
 
 // IngestStatus reads what the ingestion loop last reported. The second
 // result says whether it reported anything at all yet; a store that has
 // never run ingestion is not a broken one.
-func (s *Store) IngestStatus() (IngestStatus, bool, error) {
-	raw, err := os.ReadFile(filepath.Join(s.root, stateDir, ingestStatusFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		return IngestStatus{}, false, nil
+func (s *Store) IngestStatus(ctx context.Context) (IngestStatus, bool, error) {
+	return readIngestStatus(ctx, s.b)
+}
+
+func readIngestStatus(ctx context.Context, shelf backend) (IngestStatus, bool, error) {
+	doc, err := decodeStatus(shelf.get(ctx, statusKey()))
+	if err != nil || doc.IngestStatus == nil {
+		return IngestStatus{}, false, err
 	}
-	if err != nil {
-		return IngestStatus{}, false, fmt.Errorf("storage: the ingest status could not be read: %w", err)
+	return *doc.IngestStatus, true, nil
+}
+
+// claimStatus inherits the report and advances its version before the new
+// holder starts counting. If an old PUT lands first, the conditional write
+// fails and we inherit that report instead of starting from stale totals.
+func (b *bucket) claimStatus(work context.Context, verify func(context.Context) error, acquisition string) (IngestStatus, func(IngestStatus) error, error) {
+	read := func() (statusDocument, string, error) {
+		raw, tag, err := b.read(work, statusKey())
+		if err == nil && tag == "" {
+			return statusDocument{}, "", fmt.Errorf("storage: the ingest status on %s has no version tag: %w", b.shelf(), ErrCorrupt)
+		}
+		doc, err := decodeStatus(raw, err)
+		return doc, tag, err
 	}
-	var status IngestStatus
-	if err := json.Unmarshal(raw, &status); err != nil {
-		return IngestStatus{}, false, fmt.Errorf("storage: the ingest status is not readable: %w", err)
+	put := func(doc statusDocument, tag string) error {
+		raw, err := doc.encode()
+		if err != nil {
+			return err
+		}
+		// Read the report tag first, then check the lease. A stale
+		// acquisition must never send a PUT with its successor's tag.
+		if err := verify(work); err != nil {
+			return err
+		}
+		if tag != "" {
+			return b.putMatch(work, statusKey(), raw, tag)
+		}
+		return b.putNew(work, statusKey(), raw)
 	}
-	return status, true, nil
+	for {
+		doc, tag, err := read()
+		if err != nil {
+			return IngestStatus{}, nil, err
+		}
+		doc.Acquisition = acquisition
+		if err := put(doc, tag); err != nil {
+			if errors.Is(err, errVersionMoved) {
+				continue
+			}
+			return IngestStatus{}, nil, err
+		}
+		var initial IngestStatus
+		if doc.IngestStatus != nil {
+			initial = *doc.IngestStatus
+		}
+		return initial, func(status IngestStatus) error {
+			current, tag, err := read()
+			if err != nil {
+				return err
+			}
+			if current.Acquisition != acquisition {
+				// The other writer's page is visible already. Check the
+				// claim to carry the loss to the rest of the loop immediately.
+				if err := verify(work); err != nil {
+					return err
+				}
+				return fmt.Errorf("storage: the ingest status on %s belongs to a different acquisition: %w", b.shelf(), ErrCorrupt)
+			}
+			return put(statusDocument{IngestStatus: &status, Acquisition: acquisition}, tag)
+		}, nil
+	}
 }
 
 // Now is the store's own clock, exposed for the questions that are only

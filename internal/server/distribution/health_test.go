@@ -252,7 +252,12 @@ func TestHealthEndpointsSayNothingOnAQuery(t *testing.T) {
 // answer shows both halves of the cache.
 func TestMetricsTellTheIngestHalfToo(t *testing.T) {
 	c, _ := publishWithClock(t, time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC))
-	if err := c.store.RecordIngest(storage.IngestStatus{
+	held, err := c.store.Lease(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	if err := held.RecordIngest(storage.IngestStatus{
 		PublishedTotal: 7,
 		FailuresTotal:  2,
 		LastPublished:  time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC),

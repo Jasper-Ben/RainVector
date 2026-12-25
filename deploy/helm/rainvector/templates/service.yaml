@@ -1,0 +1,29 @@
+{{/*
+SPDX-License-Identifier: MIT
+
+The ports, one per half, so that a stranger is never routed to the
+process that writes.
+*/}}
+{{- if .Values.cache.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rainvector.fullname" . }}
+  labels:
+    {{- include "rainvector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cache
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "rainvector.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: cache
+{{- end }}

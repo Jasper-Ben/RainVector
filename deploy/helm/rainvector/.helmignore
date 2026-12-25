@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+#
+# Nothing in a chart directory belongs in the package: the chart is the
+# templates, the values and this file list.
+*.orig
+*.swp
+.DS_Store
+*.tgz

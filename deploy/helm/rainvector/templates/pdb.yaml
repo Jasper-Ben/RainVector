@@ -1,0 +1,42 @@
+{{/*
+SPDX-License-Identifier: MIT
+
+How much of each half may be missing at once.
+*/}}
+{{- if and .Values.ingest.enabled (not .Values.workload.combined) }}
+{{- /* Losing the writer is survivable: the store keeps serving what it has,
+and the lease dies with the pod. Duplicating it is not, which is why the
+Deployment is Reproduce… recreate below rather than this policy, and why this
+one asks for nothing: it only says that an eviction may take the writer away. */ -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "rainvector.fullname" . }}-ingest
+  labels:
+    {{- include "rainvector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest
+spec:
+  minAvailable: 0
+  selector:
+    matchLabels:
+      {{- include "rainvector.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: ingest
+{{- end }}
+{{- if and .Values.cache.enabled (gt (int .Values.cache.replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "rainvector.fullname" . }}-cache
+  labels:
+    {{- include "rainvector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cache
+spec:
+  # A cache that answers nothing while a node drains is a cache whose clients
+  # fall back to the origin, which is the whole reason it exists to prevent.
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "rainvector.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: cache
+{{- end }}
