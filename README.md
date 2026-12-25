@@ -247,9 +247,13 @@ Two of the three shells still need something a shell cannot install:
   *using* the components to build with and forbids redistributing them: taking
   the shell is the operator's own acceptance of those terms, recorded as the
   licence files beside the SDK. Gradle then resolves the AndroidX and Kotlin
-  artifacts `android/app/build.gradle.kts` names, verified against the hashes
-  in `android/gradle/verification-metadata.xml`, so the app build needs network
-  as well. `nix build .#devShells.x86_64-linux.android.passthru.toolchainCheck`
+  artifacts `android/app/build.gradle.kts` names, so the app build needs network
+  as well — and it checks every file of every one of them, pom and Gradle Module
+  Metadata alike, against `android/gradle/verification-metadata.xml`, which is
+  why a resolved component the lock does not name stops a first build before any
+  compiler runs. That review is what
+  [android/DEPENDENCIES.md](android/DEPENDENCIES.md) records.
+  `nix build .#devShells.x86_64-linux.android.passthru.toolchainCheck`
   asks only whether the installed toolchain is the one the build pins, without
   the NDK and without Gradle's dependency graph.
   Two things belong to the machine rather than the shell. The Kotlin compiler
@@ -261,9 +265,9 @@ Two of the three shells still need something a shell cannot install:
   what a normal Linux host runs. Where it cannot, set
   `android.aapt2FromMavenOverride` to the `aapt2` beside the shell's own
   build-tools — in `~/.gradle/gradle.properties`, since `tools/android-build.sh`
-  hands Gradle no arguments of its own. The override was run both ways: to the
-  same APK with the shell's binary, and to a named refusal when the path does
-  not exist, so the property is what AGP obeys.
+  hands Gradle no arguments of its own, and it is the property AGP obeys: an
+  unusable path there fails the resource tasks by name rather than falling back
+  to the Maven download.
 
 ### Android (cache-only preview)
 
