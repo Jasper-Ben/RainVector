@@ -4,11 +4,17 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: ANDROID_SERIAL=<target> nix develop --command bash tools/knmi-android-verify.sh [--system LABEL]
+Usage: ANDROID_SERIAL=<target> nix develop .#android --command bash tools/knmi-android-verify.sh [--system LABEL]
 
-Select a booted and authorized ADB target. Set ANDROID_NDK_HOME to the NDK root
-for an x86_64 target. Use --system to record the operator-confirmed OS/microG
-setup (e.g. 'AOSP (no microG)' or 'CalyxOS with microG').
+Select a booted and authorized ADB target running API 30 or newer. The .#android
+shell supplies adb, the pinned Go toolchain and ANDROID_NDK_HOME. That shell is
+x86_64-linux only: an x86_64 target links through the NDK host compiler under
+toolchains/llvm/prebuilt, and the pinned r27 ships a linux-x86_64 one and no
+other, so with this pin an x86_64 target needs an x86_64 host. An arm64-v8a
+target needs no NDK at all, so it runs anywhere — on aarch64, run it from the
+default shell with adb from that machine's own android-tools. Use --system to
+record the operator-confirmed OS/microG setup (e.g. 'AOSP (no microG)' or
+'CalyxOS with microG').
 EOF
 }
 
@@ -26,8 +32,8 @@ case $# in
 esac
 
 : "${ANDROID_SERIAL:?select an authorized ADB target using ANDROID_SERIAL}"
-command -v adb >/dev/null || fail 'put Android SDK Platform-Tools adb on PATH'
-command -v go >/dev/null || fail 'run the harness via nix develop --command as shown in --help'
+command -v adb >/dev/null || fail 'no adb on PATH: enter nix develop .#android, or on aarch64 install android-tools — --help shows which shell this host has'
+command -v go >/dev/null || fail 'no go on PATH: run the harness through the shell --help names for this host'
 export LC_ALL=C GOTOOLCHAIN=local GOFLAGS= GOENV=off GOWORK=off
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."

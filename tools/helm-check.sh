@@ -12,7 +12,7 @@
 #
 # Run from the repository root:
 #
-#   nix develop --command bash tools/helm-check.sh
+#   nix develop .#deploy --command bash tools/helm-check.sh
 #
 # Overrides:
 #   HELM_BIN                    helm to use (default: helm)
@@ -29,7 +29,7 @@ CHART=$REPO/deploy/helm/rainvector
 HELM=${HELM_BIN:-helm}
 KUBECONFORM=${KUBECONFORM_BIN:-kubeconform}
 
-command -v "$HELM" >/dev/null || die 'no helm: pass HELM_BIN or use nix develop'
+command -v "$HELM" >/dev/null || die 'no helm: pass HELM_BIN or use nix develop .#deploy'
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 

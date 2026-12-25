@@ -273,7 +273,8 @@ external links, or a larger-than-RAM product would need support checked first.
 ## Reproducing
 
 ```sh
-nix develop                          # go_1_27, git, python3 + h5py + pyproj
+nix develop                          # go_1_27, git, python3 + h5py + pyproj, and
+                                     # the command set tools/*.sh is written against
 go run ./cmd/rvfeas fetch --file RAD_NL25_RAC_FM_202612200040.h5   # needs KNMI_OPEN_DATA_API_KEY
 for f in RAD_NL25_RAC_FM_202612200040 RAD_NL25_RAC_FM_202612130600 RAD_NL25_RAC_RT_202612130600; do
   python tools/knmi_reference/reference.py \

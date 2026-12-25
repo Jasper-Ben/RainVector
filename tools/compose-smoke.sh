@@ -12,7 +12,7 @@
 #
 # Run from anywhere with a Compose-compatible runtime reachable:
 #
-#   nix develop --command bash tools/compose-smoke.sh   # go builds the CLI
+#   nix develop .#deploy --command bash tools/compose-smoke.sh   # go builds the CLI
 #   sudo podman compose ...                             # where rootless fails:
 #   SUDO=sudo bash tools/compose-smoke.sh
 #

@@ -214,6 +214,27 @@ which the smoke never exercises), and inside the flake check the images
 are built by Nix rather than by these Dockerfiles — the host run builds
 them the Dockerfile way, so run it once per deployment change.
 
+It needs the same thing an operator's cache needs from the machine: a
+**working** container runtime, not merely its command line. `nix develop
+.#deploy` installs `podman`, `podman-compose`, `curl` and `openssl`, and the
+Go toolchain the smoke builds its CLI with; the storage, the network and — for
+a rootless run — the user namespaces come from the host, and where rootless
+Podman cannot get them, `SUDO=sudo` is the script's own way of being told to
+ask for privilege. That variable is needed even where rootless Podman works
+without it, for one thing that has nothing to do with containers: the smoke
+hands its API key to uid 10001, the uid the workload runs as, and only root can
+hand a file to a uid that is not one's own. Where `sudo` would otherwise reset
+`PATH`, `sudo env PATH="$PATH"` is what carries the shell's tools across, since
+`env` sets the variable after `sudo` has applied its own. Building the images
+also reaches the registry names in `compose.yaml`
+(`golang:1.27-alpine`, `nginx:1.29-alpine`), which is why the offline driver in
+the flake check passes `--no-build` and its own images instead.
+
+Where this page says `docker compose` it means the Compose front end of
+whatever runtime the machine has; `podman compose` is the same command with the
+runtime the shell installs. `aws s3api`, used once below to create a bucket, is
+the operator's own tool and is in none of these shells.
+
 It drives the directory store, which is what this deployment runs by
 default. Point the same script at the other store file and every check below
 runs against a bucket instead — `SMOKE_STORE_FILE` is the same file an operator

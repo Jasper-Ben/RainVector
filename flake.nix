@@ -210,6 +210,162 @@
             touch $out
           '';
 
+      # The command set every script under tools/ is written against, named
+      # rather than inherited. `mkShellNoCC` does bring a command set of its own
+      # — the coreutils, gawk, gnused, gnugrep, diffutils, findutils, tar, gzip,
+      # bash and `file` of the stdenv it is built against answer from the store
+      # even when nothing is asked of the shell — but that is not the whole set
+      # the scripts reach for. `ps` and `watch` come from procps, `which` from
+      # which, and `unshare` from util-linux, which is how the Go tests run the
+      # offline half of a check that otherwise skips, and none of those four is
+      # in a bare shell: `nix develop` keeps the host's `PATH` behind its own, so
+      # each would be whatever the machine happens to carry, which is the
+      # disagreement the rest of this flake exists to prevent. The rest are
+      # repeated here so the list says what a workflow gets instead of leaving
+      # part of it to be inferred from whatever stdenv's version happens to
+      # bundle, and the archivers are here because an operator inspecting a
+      # deployment reaches for them in the same shell.
+      shellTools = pkgs:
+        with pkgs;
+        [
+          bashInteractive
+          coreutils
+          diffutils
+          # `unshare --map-root-user --net`, which is how the Go tests check that
+          # a client that cannot reach a network behaves as they say it does;
+          # without it those tests skip, and a skip is not a pass.
+          util-linux
+          file
+          findutils
+          gawk
+          gnugrep
+          gnutar
+          gnused
+          gzip
+          procps
+          which
+        ];
+
+      # The Android toolchain the app build is pinned to (DESIGN.md 11.1,
+      # tools/android-build.sh): the SDK platform and build-tools the Gradle
+      # configuration names, the NDK revision the script reads out of
+      # source.properties, platform-tools for the ADB harness, and a Gradle and
+      # JDK that the script's own version gates accept.
+      #
+      # These are host tools, so they come from the pinned nixpkgs: `gradle` and
+      # `go_1_27` are the versions themselves, and the Android team's packaging
+      # of Google's downloads makes the layout the build expects — platforms,
+      # build-tools and NDK side by side under one SDK root, with the license
+      # files written rather than an interactive `sdkmanager` asked to accept
+      # them. Google's licence permits using these components to build and
+      # forbids redistributing them, which is why they are fetched from
+      # dl.google.com by URL under a nixpkgs instance that permits unfree
+      # packages, and why entering this shell counts as accepting Google's terms
+      # on the operator's own behalf.
+      #
+      # Google ships the pinned build-tools and platform-tools as x86-64
+      # executables, and NDK r27 carries a `linux-x86_64` host toolchain and no
+      # other, so the packaging step needs a host that runs x86-64 binaries. The
+      # shell is therefore offered on x86_64-linux, where every binary in it runs
+      # natively; the alternative on an aarch64 machine is an x86_64 host rather
+      # than a different pin, as the note beside this list says.
+      androidPackages = system:
+        import nixpkgs {
+          inherit system;
+          config = {
+            # A licence predicate scoped to the Android components would be the
+            # narrower way to say this, and it does not work: what the licence
+            # gate reads is the configuration of the package set that composes
+            # the components, which is why a second instance is imported at all
+            # rather than the pinned one overridden — and the components are
+            # named after the archives they download, so naming them here would
+            # break the shell on an upstream rename rather than widen it. This
+            # is therefore a statement about what the instance may fetch, not
+            # about what it does: the Go toolchain, Gradle, the JDK and Git that
+            # join the SDK in the shell are free packages, and they arrive in
+            # the same store paths every other output uses.
+            allowUnfree = true;
+            android_sdk.accept_license = true;
+          };
+        };
+
+      # The components the build pins, one argument set with the NDK left to the
+      # caller: compileSdk and buildToolsVersion come from
+      # android/app/build.gradle.kts, ndkVersion from tools/android-build.sh's
+      # header. Neither the emulator nor system images takes part in a build
+      # from this checkout, and they are the gigabytes of the SDK.
+      androidComponents = withNdk: {
+        platformVersions = [ "35" ];
+        buildToolsVersions = [ "37.0.0" ];
+        ndkVersion = "27.2.12479018";
+        includeNDK = withNdk;
+        includeEmulator = false;
+        includeSystemImages = false;
+        includeCmake = false;
+        includeExtras = [ ];
+      };
+
+      androidSdk = pkgs: withNdk: (pkgs.androidenv.composeAndroidPackages (androidComponents withNdk)).androidsdk;
+
+      # That SDK, pointed at the way tools/android-build.sh reads it: the SDK
+      # root, the NDK inside it, and a JDK on JAVA_HOME. `adb` joins PATH from
+      # inside the SDK, which is where tools/knmi-android-verify.sh looks for it.
+      androidShell = system:
+        let
+          pkgs = androidPackages system;
+          sdk = androidSdk pkgs true;
+        in
+        pkgs.mkShellNoCC {
+          packages = with pkgs; [
+            # The pin tools/android-build.sh compares `go env GOVERSION` to.
+            go_1_27
+            git
+            # The pin its Gradle gate compares `gradle --version` to, and a JDK
+            # for the Kotlin compiler and AGP, which want 17 or 21.
+            gradle
+            jdk21
+            sdk
+          ] ++ shellTools pkgs;
+          JAVA_HOME = pkgs.jdk21.home;
+          ANDROID_HOME = "${sdk}/libexec/android-sdk";
+          ANDROID_SDK_ROOT = "${sdk}/libexec/android-sdk";
+          ANDROID_NDK_HOME = "${sdk}/libexec/android-sdk/ndk/27.2.12479018";
+          shellHook = ''export PATH="$ANDROID_HOME/platform-tools:$PATH"'';
+          # The toolchain held to the build's pins, reachable as
+          # `nix build .#devShells.<system>.android.passthru.toolchainCheck`,
+          # and deliberately not in `checks`: it fetches Google's unfree
+          # downloads, and `nix flake check` builds every check it has.
+          passthru.toolchainCheck = androidToolchainCheck system;
+        };
+
+      # What tools/android-build.sh would refuse a build over, checked rather
+      # than asserted: the Go and Gradle versions it gates on, a build-tools and
+      # a platform-tools binary actually executed on this host, and the SDK
+      # platform its compileSdk names present on disk. The NDK revision is the
+      # one thing deliberately not checked here: reading it means unpacking a
+      # gigabyte-scale archive for ten bytes of `source.properties`, and the
+      # build itself reads that file and refuses every revision but the one its
+      # header names.
+      androidToolchainCheck = system:
+        let
+          pkgs = androidPackages system;
+          sdk = androidSdk pkgs false;
+        in
+        pkgs.runCommand "rainvector-android-toolchain" {
+          nativeBuildInputs = with pkgs; [ go_1_27 gradle jdk21 ];
+        } ''
+          set -euo pipefail
+          export HOME=$TMPDIR GRADLE_USER_HOME=$TMPDIR/gradle
+          sdk=${sdk}/libexec/android-sdk
+          [[ $(go env GOVERSION) == go1.27.4 ]]
+          # aapt2 reports its version on stderr, so both streams are read.
+          [[ $($sdk/build-tools/37.0.0/aapt2 version 2>&1) == "Android Asset Packaging Tool"* ]]
+          [[ $($sdk/platform-tools/adb version 2>&1) == "Android Debug Bridge version"* ]]
+          [[ -f $sdk/platforms/android-35/android.jar ]]
+          [[ $(gradle --version | sed -nE 's/^Gradle ([0-9.]+).*/\1/p') == 8.14.9 ]]
+          touch $out
+        '';
+
       # The compose smoke check: tools/compose-smoke.sh driving the
       # deployment of deploy/compose inside a virtual machine with a real
       # container runtime, real publication and retrieval and real
@@ -391,37 +547,85 @@
         };
     in
     {
-      # Go for the product code; Python with h5py and pyproj for the independent
-      # reference reader used by the KNMI feasibility checks.
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShellNoCC {
-          packages = with pkgs; [
-            go_1_27
-            git
-            # The deployment tools, because both placement shapes are
-            # first-class (ADR 0003): the chart check and the smokes drive
-            # them, and a Kubernetes deployment has to be debuggable from the
-            # same shell that edits it.
-            kubernetes-helm
-            kubeconform
-            kubectl
-            kind
-            (python3.withPackages (
-              ps: [
-                ps.h5py
-                ps.numpy
-                ps.pyproj
-              ]
-            ))
-          ];
-        };
-      });
+      # Three shells, because the three workflows the repository supports need
+      # toolchains of very different sizes. `nix flake check` evaluates all of
+      # them for the current system and builds none: a shell is a place to work,
+      # not a check. What the checks actually run is stated beside them below.
+      devShells = forAllSystems (
+        pkgs:
+        {
+          # Go for the product code — tools/check.sh, and every `go run` the
+          # README shows — with the Python reference reader (h5py, pyproj) the
+          # KNMI feasibility notes use beside it.
+          default = pkgs.mkShellNoCC {
+            packages = with pkgs; [
+              go_1_27
+              git
+              (python3.withPackages (
+                ps: [
+                  ps.h5py
+                  ps.numpy
+                  ps.pyproj
+                ]
+              ))
+            ] ++ shellTools pkgs;
+          };
+
+          # The deployment workflows of ADR 0003: the chart check, and the two
+          # host smokes that start a real deployment. The Go toolchain rides
+          # along because compose-smoke.sh builds the CLI it drives unless told
+          # where one already is. What a container runtime needs from the host
+          # — /dev/fuse, a network stack, rootless subuid ranges, or the
+          # privilege to run rootful — no shell can install; see
+          # deploy/compose/README.md and deploy/helm/README.md.
+          deploy = pkgs.mkShellNoCC {
+            packages = with pkgs; [
+              go_1_27
+              git
+              # The chart half: helm renders, kubeconform validates.
+              kubernetes-helm
+              kubeconform
+              # The cluster half: kind builds it, kubectl drives it, and the
+              # smoke drives both.
+              kind
+              kubectl
+              # The runtime and the Compose front end the smokes ask for.
+              podman
+              podman-compose
+              # The smokes speak HTTPS and S3 with these two, and issue their
+              # own certificate with the second. The bucket smoke's permission
+              # probes sign with `curl --aws-sigv4`, which works because this
+              # curl was built with signing support; an operator's own curl on
+              # PATH is not guaranteed to have it.
+              curl
+              openssl
+            ] ++ shellTools pkgs;
+          };
+        }
+        // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isx86_64) {
+          # The app build of tools/android-build.sh: the SDK, NDK, Gradle, JDK
+          # and adb it pins, named by the variables it reads. Offered on
+          # x86_64-linux only, because the pinned build-tools and platform-tools
+          # are x86_64 binaries and NDK r27 carries no linux-arm64 host
+          # toolchain — see the note above androidPackages.
+          android = androidShell pkgs.stdenv.system;
+        }
+      );
 
       # The local test driver: `nix flake check` builds and tests the Go
-      # module for the current system, and runs the compose smoke check on
-      # x86_64 Linux, where the deployment can boot a real container
-      # runtime. It exits non-zero when a build, a test or the deployment
-      # itself fails.
+      # module for the current system, runs the chart check on Linux, and runs
+      # the compose smoke check on x86_64 Linux, where the deployment can boot a
+      # real container runtime. It exits non-zero when a build, a test or the
+      # deployment itself fails.
+      #
+      # Neither the Android toolchain nor a cluster is in here. The SDK and NDK
+      # are Google's unfree downloads, so they are fetched only by whoever asks
+      # for the shell that needs them; `nix build
+      # .#devShells.<system>.android.passthru.toolchainCheck` holds that
+      # toolchain to the build's pins without making every check run pay for it.
+      # And `tools/helm-smoke.sh` installs the chart into a cluster that a build
+      # sandbox has no network to boot: `checks.chart` is the half that can run
+      # in one.
       checks = forAllSystems (
         pkgs:
         {

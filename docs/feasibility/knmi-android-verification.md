@@ -9,16 +9,22 @@ in an app, provider downloads or a release performance target.
 
 ## Run
 
-From the repository root on Linux, with Nix and Android SDK Platform-Tools
-(`adb` on `PATH`), select an already booted, authorized target. Give the harness
-the target selector from `adb devices` privately and label the OS and microG
-setup you actually confirmed. With `target_selector` set to that selector and
-`ndk_root` set to the installed NDK directory for an x86_64 target, run:
+From the repository root on Linux, with Nix, select an already booted and
+authorized target running **API 30 or newer** — `adb devices` lists what is
+connected, and the harness refuses anything older. `nix develop .#android`
+supplies `adb`, the pinned Go toolchain and `ANDROID_NDK_HOME`, so no SDK
+installation of your own is involved. Give the harness the target selector from
+`adb devices` privately and label the OS and microG setup you actually
+confirmed. With `target_selector` set to that selector, run:
 
 ```sh
-ANDROID_SERIAL="$target_selector" ANDROID_NDK_HOME="$ndk_root" \
-  nix develop --command bash tools/knmi-android-verify.sh --system 'AOSP (no microG)'
+ANDROID_SERIAL="$target_selector" \
+  nix develop .#android --command bash tools/knmi-android-verify.sh --system 'AOSP (no microG)'
 ```
+
+The one variable that shell cannot choose for you is the device: nothing here
+enters a shell to plug one in, and an unauthorized or API 29 target fails the
+run's first check rather than its last.
 
 For a phone, use USB ADB, select that phone and change the label (for example
 `CalyxOS with microG` if confirmed). The label is not auto-detected. Neither
@@ -45,6 +51,16 @@ harness requires Android API **30 or newer** and targets the device's primary
 NDK linking on `x86_64` is a Go toolchain requirement, not a native HDF5
 dependency. The Android linker setup follows the [Go platform policy](https://go.dev/src/internal/platform/supported.go?m=text)
 and [NDK toolchain conventions](https://developer.android.com/ndk/guides/other_build_systems).
+The pinned NDK r27 carries a `linux-x86_64` host toolchain and no
+`linux-arm64` one, so an x86_64 target needs an x86_64 host — the harness looks
+for `toolchains/llvm/prebuilt/linux-arm64` too and would use one, but r27 ships
+no such directory. `nix develop .#android` is offered on x86_64-linux only. On
+an aarch64 machine there are two ways to run this: the `arm64-v8a` row needs no
+NDK at all, so `nix develop` (the Go shell) with the machine's own `adb` —
+nixpkgs' `android-tools`, which builds for aarch64 — verifies it, and the x86_64
+row is run from an x86_64 host, in a container or a VM if the machine is not one.
+The harness reads `ANDROID_NDK_HOME` from the environment either way and refuses
+an x86_64 target whose compiler it cannot find.
 
 ## Read and record the evidence
 

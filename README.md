@@ -187,8 +187,83 @@ bash tools/check.sh
 ```
 
 There is deliberately no CI workflow in the repository: both commands above are
-the whole contract, and `nix develop` adds the Python reference readers the
-[feasibility notes](docs/feasibility/) use on top of the same Go toolchain.
+the whole contract.
+
+### Three shells, three toolchains
+
+The [flake](flake.nix) offers one shell per workflow, because the toolchains
+those workflows need differ in size by two orders of magnitude and in licence.
+`nix develop` with no argument is the first of them, and it is the only one a Go
+change needs:
+
+| Shell | Ask for it | What it installs | What it runs |
+| --- | --- | --- | --- |
+| — | `nix develop` | Go 1.27.4, Git, Python with h5py, numpy and pyproj | `bash tools/check.sh`; the reference readers of the [feasibility notes](docs/feasibility/) |
+| `deploy` | `nix develop .#deploy` | Helm, kubeconform, kubectl, kind, Podman, podman-compose, curl, OpenSSL, and the Go and Git above | `bash tools/helm-check.sh`, `bash tools/compose-smoke.sh`, `bash tools/helm-smoke.sh` |
+| `android` | `nix develop .#android` | Go 1.27.4, Gradle 8.14.9, JDK 21, the Android SDK's platform 35 with build-tools 37.0.0 and platform-tools, NDK 27.2.12479018 | `bash tools/android-build.sh`, and `tools/knmi-android-verify.sh` against a device |
+
+All three carry the command set the scripts in [`tools/`](tools/) are written
+against — the flake's `shellTools` list. A Nix dev shell already brings the GNU
+core set from its own stdenv, so it is the four the list adds beyond stdenv that
+decide whether a run means what it says: `ps` and `watch`, `which`, and
+`unshare`, the last of them how the Go tests run the offline half of a check
+that silently skips without it. `nix develop` keeps the host's `PATH` behind its
+own, so anything the shell does not name is whatever the machine happens to
+carry.
+
+A shell installing a tool is not the same claim as `nix flake check` running a
+check. The flake's checks are the Go build and test (both Linux systems), the
+chart check (both) and the compose smoke (x86_64, in a virtual machine) —
+`checks.chart` really does lint, render and validate the chart, with `helm` and
+`kubeconform` from its own derivation rather than from a shell. Nothing in
+`nix flake check` starts a shell, builds an APK, boots a cluster or fetches the
+Android SDK; entering a shell is what downloads its tools, and the flake
+evaluates every shell it offers without building any of them. To see which
+systems a check runs on, `nix flake show` is the answer, and `--all-systems`
+builds nothing that the check itself would.
+
+Two of the three shells still need something a shell cannot install:
+
+- **`deploy`** needs a *working* container runtime, not only its command: the
+  smokes build images, publish ports and restart containers. Where rootless
+  Podman cannot (user namespaces unavailable, or the host simply wants
+  privilege), the scripts take `SUDO=sudo`, and where `sudo` would reset `PATH`
+  it is `sudo env PATH="$PATH"` that keeps the shell's own tools in the run —
+  `env` sets the variable after `sudo` has applied its own.
+  `tools/helm-smoke.sh` also pulls a `kindest/node` node image and a RustFS
+  image, so that run needs network too.
+  Each run makes its own cluster or compose project and takes it down again at
+  the end; `CLUSTER_REUSE=1` and `KEEP_CLUSTER=1` are how
+  `tools/helm-smoke.sh` is told to work on a cluster you already had, and to
+  leave it standing when it finishes.
+- **`android`** is offered on `x86_64-linux` only, because that is where its
+  binaries run: Google publishes the pinned build-tools and platform-tools as
+  x86-64 executables, and NDK r27 ships a `linux-x86_64` host toolchain and no
+  other. On an aarch64 machine the alternative is an x86_64 host to build
+  from — a runner, a container, a VM — and not a different pin; building the
+  APK is the part that cannot move, while the `arm64-v8a` half of the device
+  harness runs anywhere. The first entry downloads the SDK and NDK (well over
+  a gigabyte) from Google's own server under the SDK licence, which permits
+  *using* the components to build with and forbids redistributing them: taking
+  the shell is the operator's own acceptance of those terms, recorded as the
+  licence files beside the SDK. Gradle then resolves the AndroidX and Kotlin
+  artifacts `android/app/build.gradle.kts` names, verified against the hashes
+  in `android/gradle/verification-metadata.xml`, so the app build needs network
+  as well. `nix build .#devShells.x86_64-linux.android.passthru.toolchainCheck`
+  asks only whether the installed toolchain is the one the build pins, without
+  the NDK and without Gradle's dependency graph.
+  Two things belong to the machine rather than the shell. The Kotlin compiler
+  memory-maps the jars it reads, so a checkout on a filesystem that cannot do
+  that — a hypervisor's shared folder is the usual case — fails
+  `:app:compileDebugKotlin` with an I/O error no Nix expression can fix; build
+  from a checkout on a filesystem that can map a file. And Gradle fetches
+  `aapt2` from Google's Maven repository as an ordinary glibc binary, which is
+  what a normal Linux host runs. Where it cannot, set
+  `android.aapt2FromMavenOverride` to the `aapt2` beside the shell's own
+  build-tools — in `~/.gradle/gradle.properties`, since `tools/android-build.sh`
+  hands Gradle no arguments of its own. The override was run both ways: to the
+  same APK with the shell's binary, and to a named refusal when the path does
+  not exist, so the property is what AGP obeys.
 
 ### Android (cache-only preview)
 
@@ -212,14 +287,23 @@ Confirming the weather source on first launch is what makes the refresh path
 possible at all; before that the app contacts nothing.
 
 ```sh
-bash tools/android-build.sh debug   # AAR from this checkout, then the APK
+nix develop .#android --command bash tools/android-build.sh debug
 ```
 
 The script names the exact toolchain it accepts — Go, Gradle, NDK, and the
 `gomobile` revision are pinned in its header, and a build with any other
-version says so instead of quietly producing something different; the
-Android SDK must hold the pinned platform and build-tools, and a JDK must be
-on `PATH`. Nothing downloaded ever stands in for the bindings. Direct and self-hosted weather sources arrive with their
+version says so instead of quietly producing something different. The shell
+above is what satisfies that gate: it exports `ANDROID_HOME`,
+`ANDROID_NDK_HOME` and `JAVA_HOME`, and puts Gradle and `adb` on `PATH`. Outside
+it, the same variables have to point at an SDK with `platforms/android-35` and
+build-tools 37.0.0, an NDK at revision 27.2.12479018, a JDK 17 or 21, and
+Gradle 8.14.9. Nothing downloaded ever stands in for the bindings: the AAR is
+`gomobile` over this checkout, and the APK carries the `libgojni.so` each of
+its four ABIs was linked from. A device is not needed to build;
+[`tools/knmi-android-verify.sh`](tools/knmi-android-verify.sh) is what needs
+one, and it needs an authorized API 30 or newer target, whose NDK requirement
+differs by ABI ([the verification note](docs/feasibility/knmi-android-verification.md)
+says which). Direct and self-hosted weather sources arrive with their
 own tickets ([#17, #18](https://github.com/Jasper-Ben/RainVector/issues/17));
 this preview labels itself cache-only.
 

@@ -37,6 +37,39 @@ repeated whenever any version changes. `gradle/verification-metadata.xml`
 pins every resolved artifact by SHA-256, so an unexpected or substituted
 binary fails the build even when its licence would have been acceptable.
 
+## The toolchain the build runs on
+
+Recorded beside the dependencies rather than among them, because none of it
+reaches the APK: these are the programs `nix develop .#android` puts on the
+build machine, where DESIGN.md 11.1 asks for exactly this — a pinned Go,
+gomobile and Android SDK/NDK, with the AAR built from this checkout's source
+and never downloaded.
+
+| Tool | Version | Licence | Where it comes from |
+| --- | --- | --- | --- |
+| Go | 1.27.4 | BSD-3-Clause | nixpkgs `go_1_27` |
+| Gradle | 8.14.9 | Apache-2.0 | nixpkgs `gradle` |
+| OpenJDK | 21 | GPL-2.0 with Classpath Exception | nixpkgs `jdk21` |
+| Android SDK: platform 35, build-tools 37.0.0, platform-tools | — | Android SDK Licence Agreement | nixpkgs `androidenv`, fetching Google's archives |
+| Android NDK | 27.2.12479018 | Android SDK Licence Agreement (its LLVM, Python and other components carry their own notices) | the same composition |
+
+The SDK Licence permits using these components to build software and forbids
+redistributing them, which is why the flake fetches them from Google's own
+server at shell-entry rather than carrying anything, and why entering that
+shell is the operator's own acceptance of the terms — see the note in
+[../README.md](../README.md). Two things are worth keeping apart here, because
+DESIGN.md 11.1 asks for both. None of these programs is a dependency the
+application resolves, links or ships, which is the rule that decides
+eligibility and the one this file exists to keep checkable. And the toolchain a
+developer's shell happens to provide is not the toolchain an F-Droid build
+uses: that build runs in F-Droid's own container against their own SDK, and the
+obligation this repository carries towards it is the one in the same clause —
+the AAR is built from this checkout during the build, never downloaded — so no
+opaque binary is in the artifact whoever's SDK ran. Building the APK the way an
+F-Droid submission would, on a Debian build host under their metadata, is
+issue #33's subject rather than this table's; what the shells had to change for
+#29 is that they no longer pretend the toolchain is somewhere else.
+
 No Google Play Services, Firebase, or map SDK appears or may appear here
 (DESIGN.md 11.1, issue #14 criterion 1); the app asks for no permission
 beyond `INTERNET` and ships no telemetry. Compose and androidx are the AOSP

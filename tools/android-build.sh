@@ -12,6 +12,10 @@
 #   ANDROID_NDK_HOME (or $ANDROID_HOME/ndk)  NDK used by gomobile's cgo link
 #   JAVA_HOME                          JDK 17 or 21
 #   GRADLE_BIN                         gradle launcher (default: gradle on PATH)
+#
+# `nix develop .#android --command bash tools/android-build.sh debug` sets the
+# first three, puts `gradle` and `adb` on PATH, and needs nothing else; outside
+# that shell the variables above are the whole contract, with the same pins.
 set -euo pipefail
 
 fail() { printf 'android-build: %s\n' "$*" >&2; exit 1; }

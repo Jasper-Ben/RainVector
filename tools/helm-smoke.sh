@@ -30,7 +30,7 @@
 #
 # Run from anywhere with a working cluster driver:
 #
-#   nix develop --command bash tools/helm-smoke.sh
+#   nix develop .#deploy --command bash tools/helm-smoke.sh
 #   SUDO=sudo bash tools/helm-smoke.sh          # where rootless podman fails
 #
 # Where privilege is needed, note that sudo resets the environment: the tools
@@ -128,7 +128,7 @@ SHELF_READER=rainvector-reader
 SHELF_READER_PASS=smoke-reader-key-for-the-shelf-only
 
 for tool in "$KIND" "$KUBECTL" "$HELM"; do
-    command -v "$tool" >/dev/null || die "no $tool on PATH; nix develop has them"
+    command -v "$tool" >/dev/null || die "no $tool on PATH; nix develop .#deploy has them"
 done
 # The runtime kind drives, and the privilege it needs. Rootless podman cannot
 # create the user namespaces a node needs on every host; SUDO=sudo is how this

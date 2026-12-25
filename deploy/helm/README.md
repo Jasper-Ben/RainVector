@@ -205,8 +205,33 @@ cluster, and deletes what it created unless `KEEP_CLUSTER=1`.
 
 It is not in `nix flake check`: the check sandbox has no network to pull a
 node image with, and nesting a Kubernetes inside a virtual machine to fetch
-one is a different project's problem. `checks.chart` is the automated half;
-this is the half that runs where a cluster can be built.
+one is a different project's problem. `checks.chart` is the automated half —
+it really does run, linting and rendering the chart and validating the rendered
+manifests with `kubeconform`, from a derivation that carries those tools. It is
+`tools/helm-check.sh` that runs there, so the one exception below — the
+`ServiceMonitor`, which kubeconform has no upstream schema for and which is
+therefore checked structurally instead — is the automated half's own rule, not a
+gap in it. This is the half that runs where a cluster can be built.
+
+`nix develop .#deploy` is the shell for it: `kind`, `kubectl`, `helm` and
+Podman, plus the Go toolchain that builds the two workload binaries. The script
+drives the container CLI `RUNTIME_CMD` names and tells kind to use Podman
+specifically, because that is the one it can hand a `sudo` prefix to; a rootless
+Podman that cannot create user namespaces is the `SUDO=sudo` case above, and
+where `sudo` resets `PATH`, the run wants `env PATH="$PATH"` in front of it.
+What no shell can install is the images. Kind fetches its node image
+(`docker.io/kindest/node:v1.37.0`), the run loads the RustFS and nginx images,
+and it builds the three workload images from this checkout. Where no registry is
+reachable, every one of them has to be there already and under the name the run
+will ask for: `KIND_NODE_IMAGE`, `SHELF_IMAGE` and `FRONT_IMAGE` (with
+`TOOL_IMAGE`, which follows `FRONT_IMAGE` unless set apart), and the workload
+trio, whose three names are independent of one another — `SMOKE_CACHE_IMAGE`,
+`SMOKE_PROVIDER_IMAGE` and `SMOKE_CLIENT_IMAGE`, defaulting to
+`localhost/rainvector-helm-smoke:local`, `localhost/rainvector-testprovider-helm-smoke:local`
+and `localhost/rainvector-helm-smoke-client:local`. Setting `SMOKE_CACHE_IMAGE`
+is what stops the builds, and it renames only the cache, so the other two have to
+be preloaded under their own names or named apart as well. A run with no network
+is those six images already in the machine's store and nothing else asked for.
 
 ## Notes for the record
 
