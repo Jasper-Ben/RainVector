@@ -327,9 +327,7 @@ func compare(t *testing.T, flags compareFlags) []string {
 		"compare",
 		"--gpx", writeStraightGPX(t),
 		"--speed", "15",
-		testdata + "RAD_NL25_RAC_FM_202612130600.h5",
-		"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
-		"--revisions", testdata + "domain-mask-revisions.json",
+		"--snapshot", publishedPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5"),
 	}, compareArguments(flags)...)
 }
 

@@ -762,6 +762,80 @@ func TestAPayloadTwoCachesInstalledIsNotTidiedAway(t *testing.T) {
 	}
 }
 
+func TestCacheRefreshLeavesDirectSnapshotAlone(t *testing.T) {
+	const key = "knmi-shared-payload-key"
+	fmName, rtName, fmBytes, rtBytes, fmCreated, fmModified, rtCreated, rtModified, _, _ := knmiFixturePair(t)
+	provider := newKNMIFake(t, key)
+	provider.set("radar_forecast", "2.0", fmName, &fakeFile{body: fmBytes, created: fmCreated, lastModified: fmModified})
+	provider.set("nl_rdr_data_rtcor_5m", "1.0", rtName, &fakeFile{body: rtBytes, created: rtCreated, lastModified: rtModified})
+	t.Setenv("KNMI_OPEN_DATA_API_KEY", key)
+	correction := correctedPayload(t)
+
+	for _, test := range []struct {
+		name    string
+		damaged bool
+	}{
+		{name: "readable direct record"},
+		{name: "damaged direct record", damaged: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cache := serveForecastPair(t, fmName, rtName)
+			defer cache.close()
+
+			var out bytes.Buffer
+			if err := run([]string{"refresh", "--dir", dir, "--api-url", provider.server.URL}, &out); err != nil {
+				t.Fatalf("direct refresh: %v\n%s", err, out.String())
+			}
+			recordPath := filepath.Join(dir, directStateFileName)
+			before := readDirectRecord(t, recordPath)
+			shared := before.Snapshot.File
+			cacheArgs := []string{"refresh", "--cache", cache.address(), "--dir", dir}
+			out.Reset()
+			if err := run(cacheArgs, &out); err != nil {
+				t.Fatalf("first cache refresh: %v\n%s", err, out.String())
+			}
+			if got := recordFor(t, dir, cache.address()).File; shared == "" || got != shared {
+				t.Fatalf("direct and cache refreshes should name the same payload: %q and %q", shared, got)
+			}
+
+			recordBytes, err := os.ReadFile(recordPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.damaged {
+				// The record still names the shared payload but can no longer be parsed.
+				recordBytes = append(recordBytes, '!')
+				if err := os.WriteFile(recordPath, recordBytes, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			cache.offer(correction)
+			out.Reset()
+			if err := run(cacheArgs, &out); err != nil {
+				t.Fatalf("cache refresh after a correction: %v\n%s", err, out.String())
+			}
+			if got := recordFor(t, dir, cache.address()).File; got == "" || got == shared {
+				t.Fatalf("the cache has not moved to its corrected payload:\n%s", out.String())
+			}
+			if after, err := os.ReadFile(recordPath); err != nil || !bytes.Equal(after, recordBytes) {
+				t.Errorf("the cache refresh did not leave the direct record unchanged: %v", err)
+			}
+			path := filepath.Join(dir, shared)
+			if digest, err := digestFile(path); err != nil || digest != before.Snapshot.SHA256 {
+				t.Errorf("the cache refresh left the direct record naming an unusable payload: digest=%q, err=%v", digest, err)
+			}
+
+			out.Reset()
+			if err := run([]string{"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
+				"--depart", "2026-12-13T06:00:00Z", "--now", "2026-12-13T06:00:00Z", "--snapshot", path}, &out); err != nil {
+				t.Errorf("the direct snapshot cannot answer a trip offline: %v\n%s", err, out.String())
+			}
+		})
+	}
+}
+
 // TestACacheThatOfferedBytesAnotherCacheDeliveredRecordsThem is the other half of a
 // directory shared between two operators: the second cache offers bytes the first one
 // already delivered, so there is nothing to download and the answer says `current`. The

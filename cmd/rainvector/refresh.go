@@ -4,8 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +12,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
@@ -22,6 +19,7 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi/opendata"
+	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
 // refreshCmd asks KNMI directly for a newer forecast with the user's own
@@ -51,7 +49,7 @@ const (
 	discoveryPage        = 1000
 	maxCandidates        = 4
 	forecastNamePrefix   = "RAD_NL25_RAC_FM_"
-	revisionsFileName    = "revisions.json"
+	directStateFileName  = "direct.json"
 	maxSecretFileBytes   = 4096
 	maxStateFileBytes    = 1 << 20
 	defaultKeyFileName   = "knmi-open-data-api-key"
@@ -85,10 +83,19 @@ func (cmd *refreshCmd) Run(host runContext) error {
 		if err != nil {
 			return err
 		}
-		// The refresh's rules belong to cacheclient, which the Android
-		// binding calls too; this command only says the outcome in its
-		// own voice.
-		result, err := cacheclient.Refresh(ctx, client, dir)
+		// Only the CLI has a direct record, but it can name the same
+		// bytes as a cache. Check it while cacheclient holds the lock.
+		result, err := cacheclient.Refresh(ctx, client, dir, func(file string) bool {
+			state, note := readInstalled(dir)
+			if note != "" {
+				return digestAddressedPayloadName.MatchString(file) // an unreadable record may still own this payload
+			}
+			if state.Snapshot.File != file {
+				return false
+			}
+			_, err := os.Stat(filepath.Join(dir, file))
+			return err == nil
+		})
 		if result.Verb != "" {
 			printCacheAnswer(result.Verb, host.stdout, dir, result.State)
 		}
@@ -112,10 +119,12 @@ func (cmd *refreshCmd) Run(host runContext) error {
 }
 
 // refresh installs the newest forecast-and-mask pair whose publication
-// records are originals and whose bytes pair cleanly. A candidate that fails
-// on evidence leaves the installed files untouched and sends the search one
-// file back in time; a network failure ends the run, keeping the last usable
-// forecast (DESIGN.md 4.2, docs/feasibility/knmi-domain-mask.md).
+// records are originals and whose bytes pair cleanly, normalized into a
+// snapshot payload: the pair's own bytes are not retained (ADR 0005). A
+// candidate that fails on evidence leaves the installed snapshot untouched
+// and sends the search one file back in time; a network failure ends the
+// run, keeping the last usable forecast (DESIGN.md 4.2,
+// docs/feasibility/knmi-domain-mask.md).
 func (cmd *refreshCmd) refresh(ctx context.Context, client *opendata.Client, dir string, out io.Writer) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -125,29 +134,18 @@ func (cmd *refreshCmd) refresh(ctx context.Context, client *opendata.Client, dir
 		return err
 	}
 	defer unlock()
+	pruneProviderStages(dir)
 	state, note := readInstalled(dir)
-	// A commit interrupted between replacing the pair's files and writing
-	// their records leaves its staging copies behind — a finished install
-	// removes them. Before this run reads or trusts anything in the
-	// directory, the sweep below decides from the committed records
-	// whether each survivor heals the pair or is the debris of a commit
-	// that already completed (#11).
-	// Recovery news is told when it is learned, before anything is
-	// returned: a provider outage, or a sweep that died halfway, must not
-	// bury what already changed on disk — including which copies this run
-	// restored and which it left standing (#11).
-	sweepNotes, sweepErr := recoverInterruptedCommit(dir, state)
-	for _, s := range sweepNotes {
-		fmt.Fprintln(out, s)
-	}
-	if sweepErr != nil {
-		return sweepErr
-	}
 	var notes []string
 	if note != "" {
 		notes = append(notes, note)
 	}
-	installed, installedReference, haveInstalled := installedPair(state)
+	// The floor a new snapshot must clear is the age of the one this
+	// directory's direct record answers with; a cache refresh's payloads
+	// may share the directory but form their own source namespace (ADR
+	// 0005's staleness rule, issue #26).
+	installedReference := state.Snapshot.Reference
+	haveInstalled := state.Snapshot.File != ""
 	candidates, err := client.ListNewest(ctx, knmi.RadarForecastDataset, knmi.RadarForecastVersion, forecastNamePrefix, discoveryPage)
 	if err != nil {
 		return err
@@ -162,7 +160,7 @@ func (cmd *refreshCmd) refresh(ctx context.Context, client *opendata.Client, dir
 		if !ok {
 			continue // not a file of this product; nothing was listed to guess about
 		}
-		if installed != "" && reference.Before(installedReference) {
+		if !installedReference.IsZero() && reference.Before(installedReference) {
 			// Never move the installed snapshot back in time (ADR 0005):
 			// an older file, however sound, is not what this command is
 			// for once a newer one stands installed.
@@ -183,7 +181,7 @@ func (cmd *refreshCmd) refresh(ctx context.Context, client *opendata.Client, dir
 			if len(notes) > 0 {
 				verb = "keeping" // newer files exist but none of them is sound evidence
 			}
-			printAnswer(verb, out, dir, candidate.Name, companion, reference)
+			printAnswer(verb, out, dir, state.Snapshot, candidate.Name, companion)
 			printNotes(out, notes)
 			return nil
 		}
@@ -197,9 +195,10 @@ func (cmd *refreshCmd) refresh(ctx context.Context, client *opendata.Client, dir
 				notes = append(notes, fmt.Sprintf("%s: KNMI corrected this file after publication; installing it on this retrieval's bracketed records", name))
 			}
 		}
-		err = installPair(ctx, client, dir, state, candidate, mask)
+		installed, err := installPair(ctx, client, dir, state.Snapshot.File, candidate, mask)
 		if err == nil {
-			printAnswer("refreshed", out, dir, candidate.Name, companion, reference)
+			pruneReplaced(dir, state.Snapshot.File, installed.File)
+			printAnswer("refreshed", out, dir, installed, candidate.Name, companion)
 			printNotes(out, notes)
 			return nil
 		}
@@ -212,9 +211,9 @@ func (cmd *refreshCmd) refresh(ctx context.Context, client *opendata.Client, dir
 	}
 	if haveInstalled {
 		if sound, reason := installedSound(dir, state); !sound {
-			return fmt.Errorf("no newer KNMI file could be installed and the installed weather is not sound: %s", reason)
+			return fmt.Errorf("no newer KNMI file could be installed and the installed snapshot is not sound: %s", reason)
 		}
-		printAnswer("keeping", out, dir, installed, companionName(installedReference), installedReference)
+		printAnswer("keeping", out, dir, state.Snapshot, installedForecastName(state), companionName(state.Snapshot.Reference))
 		printNotes(out, notes)
 		return nil
 	}
@@ -227,18 +226,20 @@ func (cmd *refreshCmd) refresh(ctx context.Context, client *opendata.Client, dir
 
 // installPair downloads one candidate pair, proves it before installing:
 // the provider's records unchanged across the retrieval, the forecast
-// naming the downloaded accumulation as its mask, and the pair surviving the
-// domain-mask pairing the evaluator demands. Only then are the bytes put in
-// place and the records recorded (DESIGN.md 4.2 step 3, ADR 0005's rule of
-// content before manifest).
-func installPair(ctx context.Context, client *opendata.Client, dir string, state installedState, forecast, mask opendata.File) error {
+// naming the downloaded accumulation as its mask, and the pair surviving
+// the domain-mask pairing the evaluator demands. Only then is the pair
+// normalized with the publisher's own encoder and moved to its digest-
+// addressed name before updating the record (DESIGN.md 4.2 step 3, ADR
+// 0005's rule of content before manifest and its direct-access retention
+// rule). It returns what the install put in place.
+func installPair(ctx context.Context, client *opendata.Client, dir, previousFile string, forecast, mask opendata.File) (installedSnapshot, error) {
 	forecastBytes, err := client.Download(ctx, knmi.RadarForecastDataset, knmi.RadarForecastVersion, forecast.Name)
 	if err != nil {
-		return err
+		return installedSnapshot{}, err
 	}
 	maskBytes, err := client.Download(ctx, knmi.DomainMaskDataset, knmi.DomainMaskVersion, mask.Name)
 	if err != nil {
-		return err
+		return installedSnapshot{}, err
 	}
 	// A file that the provider overwrote during the download has no
 	// identity at all: both records are re-read and compared.
@@ -248,371 +249,293 @@ func installPair(ctx context.Context, client *opendata.Client, dir string, state
 	}{{knmi.RadarForecastDataset, knmi.RadarForecastVersion, forecast}, {knmi.DomainMaskDataset, knmi.DomainMaskVersion, mask}} {
 		now, err := client.Lookup(ctx, ask.dataset, ask.version, ask.want.Name)
 		if err != nil {
-			return err
+			return installedSnapshot{}, err
 		}
 		if !now.Created.Equal(ask.want.Created) || !now.LastModified.Equal(ask.want.LastModified) || now.Size != ask.want.Size {
-			return evidencef("%s: KNMI published a different revision of this file while it was downloading", ask.want.Name)
+			return installedSnapshot{}, evidencef("%s: KNMI published a different revision of this file while it was downloading", ask.want.Name)
 		}
 	}
 
+	// The provider's bytes are read from staging and never kept: they are
+	// the input to the normalization, not what this machine retains.
 	staged := fsutil.StagingName(dir, forecast.Name)
 	if err := os.WriteFile(staged, forecastBytes, installedPermissions); err != nil {
-		return err
+		return installedSnapshot{}, err
 	}
 	defer os.Remove(staged)
 	stagedMask := fsutil.StagingName(dir, mask.Name)
 	if err := os.WriteFile(stagedMask, maskBytes, installedPermissions); err != nil {
-		return err
+		return installedSnapshot{}, err
 	}
 	defer os.Remove(stagedMask)
 
 	product, err := knmi.Open(staged)
 	if err != nil {
-		return evidencef("%v", err)
+		return installedSnapshot{}, evidencef("%v", err)
 	}
+	// The provenance must name its files by the names KNMI publishes them
+	// under, not by the staging paths this install happened to open.
+	product.Source.Name = forecast.Name
 	companion, err := product.DomainMaskFilename()
 	if err != nil {
-		return evidencef("%s: %v", forecast.Name, err)
+		return installedSnapshot{}, evidencef("%s: %v", forecast.Name, err)
 	}
 	if companion != mask.Name {
-		return evidencef("%s says its accumulation is %s, but KNMI supplied %s", forecast.Name, companion, mask.Name)
+		return installedSnapshot{}, evidencef("%s says its accumulation is %s, but KNMI supplied %s", forecast.Name, companion, mask.Name)
 	}
 	observation, err := knmi.Open(stagedMask)
 	if err != nil {
-		return evidencef("%v", err)
+		return installedSnapshot{}, evidencef("%v", err)
 	}
+	observation.Source.Name = mask.Name
 	masked, err := product.WithDomainMask(observation, providerRevision(forecast), providerRevision(mask))
 	if err != nil {
-		return evidencef("%s and %s cannot be paired: %v", forecast.Name, mask.Name, err)
+		return installedSnapshot{}, evidencef("%s and %s cannot be paired: %v", forecast.Name, mask.Name, err)
 	}
-	// Decode every raster before publishing, so a damaged later step is a
-	// refused candidate rather than a surprise in the middle of a trip
-	// (DESIGN.md 4.2 step 3 decodes the staging snapshot whole).
-	for step := range product.Steps {
-		if _, err := masked.Values(step); err != nil {
-			return evidencef("%s step %d cannot be decoded: %v", forecast.Name, step+1, err)
-		}
-	}
-
-	// The install commits as one act. What the pair replaces is first
-	// moved aside under a staging name, so any failure below can put the
-	// previous pair back exactly as it was — ADR 0005's promise that a
-	// failed refresh preserves what worked, honoured for same-name
-	// corrections too. A crash (rather than a returned error) between the
-	// moves leaves a named file simply missing, which every check refuses
-	// and the next refresh heals: the window pays for the promise in a
-	// gap, never in a silently mismatched pair.
-	installed := map[string]installedFile{
-		forecast.Name: newInstalledFile(forecast, forecastBytes),
-		mask.Name:     newInstalledFile(mask, maskBytes),
-	}
-	if err := commitPair(dir, []pairSwap{{mask.Name, stagedMask}, {forecast.Name, staged}}, func() error {
-		return writeInstalled(dir, installed)
-	}); err != nil {
-		return err
-	}
-	pruneReplaced(dir, state, installed)
-	return nil
-}
-
-// pairSwap names one file the commit moves into place and the staged bytes
-// that carry it.
-type pairSwap struct {
-	name, staged string
-}
-
-// commitPair copies whatever each swap replaces into a staging copy,
-// moves the staged bytes into place over the live file — an atomic
-// replace, so a reader never sees the file missing — runs the commit
-// step, and on any failure renames the copies back over the new bytes.
-// The live pair is therefore always readable: briefly of two generations
-// during the commit, fully old again after a returned error, and mixed
-// only across a crash — which the next refresh sweeps back at its start
-// (recoverInterruptedCommit), needing no provider, because the copies a
-// completed install removes are exactly what an interrupted one leaves.
-// An evaluation that happens to straddle the rename pair may refuse once
-// and succeed on its next read.
-func commitPair(dir string, swaps []pairSwap, commit func() error) error {
-	type kept struct {
-		live, copy string
-		added      bool // no previous file: rollback removes, not restores
-	}
-	var done []kept
-	fail := func(problem error) error {
-		var lost []string
-		for i := len(done) - 1; i >= 0; i-- {
-			k := done[i]
-			if k.added {
-				if err := os.Remove(k.live); err != nil && !errors.Is(err, os.ErrNotExist) {
-					lost = append(lost, k.live)
-				}
-				continue
-			}
-			if err := os.Rename(k.copy, k.live); err != nil {
-				lost = append(lost, k.copy)
-			}
-		}
-		if len(lost) > 0 {
-			return fmt.Errorf("%w; and the previous bytes did not go back: they remain at %s, where a copy of this directory can restore them by hand", problem, strings.Join(lost, ", "))
-		}
-		return problem
-	}
-	for _, f := range swaps {
-		live := filepath.Join(dir, f.name)
-		k := kept{live: live, added: true}
-		if _, err := os.Stat(live); err == nil {
-			k.copy = fsutil.StagingName(dir, f.name+".previous")
-			k.added = false
-			if err := copyFile(live, k.copy); err != nil {
-				return fail(err)
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fail(err)
-		}
-		if err := os.Rename(f.staged, live); err != nil {
-			if k.copy != "" {
-				// Nothing was replaced, so the copy guards
-				// bytes still in place; it is not a rollback
-				// subject and must not linger.
-				_ = os.Remove(k.copy)
-			}
-			return fail(err)
-		}
-		done = append(done, k)
-	}
-	if err := commit(); err != nil {
-		return fail(err)
-	}
-	for _, k := range done {
-		if k.copy != "" {
-			_ = os.Remove(k.copy)
-		}
-	}
-	return nil
-}
-
-// copyFile duplicates a file under a new name, for a commit that must be
-// able to put the old bytes back.
-func copyFile(from, to string) error {
-	source, err := os.Open(from)
+	// One normalization with the cache publisher: these bytes are what an
+	// ingestion run would have published for this same pair (ADR 0005).
+	normalized, err := snapshot.KNMI(product, masked)
 	if err != nil {
-		return err
+		return installedSnapshot{}, evidencef("%s cannot become a snapshot: %v", forecast.Name, err)
 	}
-	defer source.Close()
-	// O_EXCL is safe because the name is unique per attempt, and it is
-	// what keeps a recovery-preserved backup of another process from
-	// being truncated here, symlink tricks included.
-	destination, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NONBLOCK, installedPermissions)
+	payload, err := snapshot.Encode(normalized)
 	if err != nil {
-		return err
+		return installedSnapshot{}, evidencef("%s cannot become a snapshot: %v", forecast.Name, err)
 	}
-	_, copyErr := io.Copy(destination, source)
-	closeErr := destination.Close()
-	if copyErr != nil {
-		os.Remove(to)
-		return copyErr
+	digest := snapshot.PayloadDigest(payload)
+	name := snapshot.PayloadFileName(digest)
+	stagedPayload := fsutil.StagingName(dir, name)
+	if err := os.WriteFile(stagedPayload, payload, installedPermissions); err != nil {
+		return installedSnapshot{}, err
 	}
-	return closeErr
+	defer os.Remove(stagedPayload)
+	// The staged payload proves itself before anything points at it:
+	// opening it re-checks the body digest it declares, and every step
+	// must decode — the same rule the cache path applies to a payload it
+	// downloaded. A snapshot that cannot be read back is a refused
+	// candidate, never an installed surprise.
+	raw, err := fsutil.ReadLimited(stagedPayload, snapshot.MaxPayloadBytes)
+	if err != nil {
+		return installedSnapshot{}, err
+	}
+	opened, err := snapshot.Open(raw)
+	if err != nil {
+		return installedSnapshot{}, evidencef("the snapshot made from %s cannot be read back: %v", forecast.Name, err)
+	}
+	// V1 requires the whole Netherlands domain and horizon. A shortened
+	// forecast can pass its internal checks without replacing a full one.
+	if err := snapshot.KNMIRadarDomain.Check(opened); err != nil {
+		return installedSnapshot{}, evidencef("the snapshot made from %s is not what this region publishes: %v", forecast.Name, err)
+	}
+	grid := opened.Weather()
+	for step := range grid.Steps {
+		if _, err := grid.Steps[step].Values(); err != nil {
+			return installedSnapshot{}, evidencef("the snapshot made from %s cannot decode step %d: %v", forecast.Name, step+1, err)
+		}
+	}
+
+	// Reading back a valid snapshot alone does not prove that the bytes
+	// on disk are the ones this digest-addressed name promises.
+	got, err := fsutil.FileDigest(stagedPayload)
+	if err != nil {
+		return installedSnapshot{}, err
+	}
+	if got != digest {
+		return installedSnapshot{}, evidencef("the snapshot made from %s has a digest mismatch on disk: got %s, want %s", forecast.Name, got, digest)
+	}
+
+	// A crash between renaming the payload and writing the record leaves
+	// the old snapshot named and usable. Without a record, the new file
+	// is indistinguishable from a user's copy; a later install of the
+	// same bytes can adopt it under the same name.
+	path := filepath.Join(dir, name)
+	_, statErr := os.Lstat(path)
+	if err := os.Rename(stagedPayload, path); err != nil {
+		return installedSnapshot{}, err
+	}
+	next := directRecord{
+		Snapshot: installedSnapshot{
+			File:      name,
+			SHA256:    digest,
+			Reference: opened.ReferenceTime(),
+		},
+		Sources: map[string]installedSource{
+			forecast.Name: newInstalledSource(forecast),
+			mask.Name:     newInstalledSource(mask),
+		},
+	}
+	if err := writeInstalled(dir, next); err != nil {
+		// A returned failure can undo this rename only if it introduced
+		// a file no record needs. A copy already at this name is not ours
+		// to remove, and a same-digest reinstall may have repaired a file.
+		if name != previousFile && os.IsNotExist(statErr) && !cacheMayNeedPayload(dir, name) {
+			os.Remove(path)
+		}
+		return installedSnapshot{}, err
+	}
+	return next.Snapshot, nil
 }
 
-// stagedCommitName matches the staging copies commitPair writes while an
-// install is in flight.
-var stagedCommitName = regexp.MustCompile(`^\.(.+\.h5)\.previous\.\d+(?:-\d+)?\.part$`)
+// Both publisher objects and files installed by refresh name the digest
+// of their bytes. The prefix tells the formats apart, not who owns a file.
+var digestAddressedPayloadName = regexp.MustCompile(`^(?:snapshot-)?([0-9a-f]{64})\.bin\.zz$`)
 
-// recoverInterruptedCommit decides what each surviving staging copy means
-// against the committed records, before this run trusts any file in the
-// directory. A completed install removes its copies, so a survivor is
-// residue of a crash — but which crash decides the treatment:
-//
-//   - The live file already answers the records: the commit completed and
-//     only cleanup died, so the copy is stale, whatever bytes it holds,
-//     and is removed rather than restored over good content.
-//   - The live file does not answer the records but the copy does: the
-//     commit died between the file replacement and the record write (or
-//     left the file corrupted), and the copy — the bytes the records
-//     describe as this installation's predecessor — is renamed back,
-//     atomically, needing no provider.
-//   - Neither answers the records: a torn copy beside bytes the records
-//     already disown. Nothing local can be trusted; the copy is removed
-//     and the provider re-download, if one can be had, is the healer.
-//
-// Nothing is deleted or renamed that a digest comparison has not
-// positively established, and a directory whose records state no digests
-// at all is left entirely as found: an unattested copy cannot be told
-// from a torn one, and a wrong guess could replace complete bytes with
-// half ones.
-//
-// A copy from a directory other than this one cannot appear, because the
-// sweep lists this directory literally rather than through a pattern that
-// a --dir containing glob metacharacters could widen (#11).
-func recoverInterruptedCommit(dir string, state installedState) ([]string, error) {
-	var notes []string
+// Only the two provider datasets' fsutil.StagingName files are ours to
+// reclaim; the user's ordinary HDF5 files are not ours to touch.
+var providerStagingName = regexp.MustCompile(`^\.RAD_NL25_RAC_(FM|RT)_[0-9]{12}\.h5\.[0-9]+-[0-9]+\.part$`)
+
+// Under the directory lock, before any downloads, a provider stage can
+// only belong to an interrupted refresh. It cannot belong to a cache book.
+func pruneProviderStages(dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return
 	}
 	for _, entry := range entries {
-		match := stagedCommitName.FindStringSubmatch(entry.Name())
-		if match == nil || !entry.Type().IsRegular() {
-			continue
+		if entry.Type().IsRegular() && providerStagingName.MatchString(entry.Name()) {
+			os.Remove(filepath.Join(dir, entry.Name()))
 		}
-		name, piece := match[1], filepath.Join(dir, entry.Name())
-		live := filepath.Join(dir, name)
-		record, known := state[name]
-		if !known || record.SHA256 == "" {
-			// No committed digest to decide by — the state file is
-			// absent or predates local attestation. A torn copy and a
-			// whole one are indistinguishable from here, and restoring
-			// the wrong guess could replace complete bytes with half
-			// ones, so the sweep leaves everything as found and says
-			// what it left.
-			notes = append(notes, fmt.Sprintf("%s: a previous install left %s behind, and no recorded digest can tell its bytes from a torn copy; neither file was touched", name, entry.Name()))
-			continue
-		}
-		liveDigest, liveErr := fsutil.FileDigest(live)
-		pieceDigest, pieceErr := fsutil.FileDigest(piece)
-		switch {
-		case liveErr == nil && liveDigest == record.SHA256:
-			_ = os.Remove(piece) // the commit completed; the copy is debris
-		case pieceErr == nil && pieceDigest == record.SHA256:
-			if err := os.Rename(piece, live); err != nil {
-				return notes, fmt.Errorf("recovering the interrupted install of %s: %w", name, err)
-			}
-			notes = append(notes, fmt.Sprintf("%s: an interrupted install was rolled back from its backup", name))
-		case liveErr == nil && pieceErr == nil:
-			_ = os.Remove(piece) // neither answers the records: a torn write
-		default:
-			// A file that could not be read is not established stale:
-			// a transient error must not destroy the one copy that
-			// might still heal this pair.
-			notes = append(notes, fmt.Sprintf("%s: a previous install left %s behind and its bytes could not be read to decide; nothing was removed, and a later refresh will compare them again", name, entry.Name()))
-			continue
-		}
-	}
-	return notes, nil
-}
-
-var providerFileName = regexp.MustCompile(`^RAD_NL25_RAC_(FM|RT)_\d{12}\.h5$`)
-
-// pruneReplaced removes the files the previous snapshot was made of. Only
-// provider-shaped names the state itself recorded are touched; the manifest
-// was already replaced, so a failure here leaves surplus files, never
-// missing ones.
-func pruneReplaced(dir string, state installedState, installed map[string]installedFile) {
-	for name := range state {
-		if _, keep := installed[name]; keep || !providerFileName.MatchString(name) {
-			continue
-		}
-		os.Remove(filepath.Join(dir, name))
 	}
 }
 
-// installedFile is one file's entry in the local revisions record. It is
-// readable by trip and compare's --revisions flag as-is (the extra digest is
-// ignored there) and it is what lets a refresh recognise an unchanged
-// listing without downloading anything.
-type installedFile struct {
+// The previous direct record is our only evidence that a payload reached
+// this directory by way of a direct refresh. A cache can still need that
+// file, even if its book is unreadable (issue #1 story 40).
+func pruneReplaced(dir, replaced, keep string) {
+	if replaced == keep || !strings.HasPrefix(replaced, "snapshot-") || !digestAddressedPayloadName.MatchString(replaced) {
+		return
+	}
+	if cacheMayNeedPayload(dir, replaced) {
+		return
+	}
+	path := filepath.Join(dir, replaced)
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		os.Remove(path)
+	}
+}
+
+func cacheMayNeedPayload(dir, file string) bool {
+	book, note := cacheclient.ReadBook(dir)
+	return note != "" || book.References(file, "")
+}
+
+// directRecord is direct mode's install record: the one snapshot payload
+// that answers for this directory's weather, and the provider publication
+// records those bytes were normalized from. The full provenance — dataset
+// names and versions, file identifiers, provider revision records, source
+// content hashes and the normalization version — lives inside the payload
+// itself; the record adds only the local bookkeeping that lets a refresh
+// answer "current" or "keeping" without reading the weather (ADR 0005,
+// issue #26). A pre-cutover revisions.json is not read: direct-mode caches
+// are not migrated, and one explicit refresh populates the new layout.
+type directRecord struct {
+	Snapshot installedSnapshot          `json:"snapshot"`
+	Sources  map[string]installedSource `json:"sources"`
+}
+
+// installedSnapshot is the installed snapshot: named after its own digest,
+// and weighed against that digest before a refresh calls it current or
+// sound.
+type installedSnapshot struct {
+	File      string    `json:"file"`
+	SHA256    string    `json:"sha256"`
+	Reference time.Time `json:"reference"`
+}
+
+// installedSource is one provider file's publication record, kept beside
+// the snapshot it was made from so a refresh can tell an unchanged listing
+// from a correction without downloading. Bracketed attests that a
+// corrected file's bytes were fetched between two unchanged record reads —
+// the same fact the payload's provenance states (#11).
+type installedSource struct {
 	Size         int64     `json:"size"`
 	Created      time.Time `json:"created"`
 	LastModified time.Time `json:"lastModified"`
-	SHA256       string    `json:"sha256"`
-
-	// Bracketed attests that this file's bytes were fetched between two
-	// unchanged record reads — the fact a corrected file's offline evaluation
-	// runs on, because its record alone can no longer speak for its bytes.
-	Bracketed bool `json:"bracketed,omitempty"`
+	Bracketed    bool      `json:"bracketed,omitempty"`
 }
 
-type installedState = map[string]installedFile
-
-func newInstalledFile(file opendata.File, bytes []byte) installedFile {
-	digest := sha256.Sum256(bytes)
-	return installedFile{
+func newInstalledSource(file opendata.File) installedSource {
+	return installedSource{
 		Size:         file.Size,
 		Created:      file.Created,
 		LastModified: file.LastModified,
-		SHA256:       hex.EncodeToString(digest[:]),
 		Bracketed:    !file.Original(),
 	}
 }
 
 // installedCurrent compares the provider's current records with the
-// installed ones and checks the bytes still match their recorded digest.
-func installedCurrent(dir string, state installedState, forecast, mask opendata.File) bool {
-	forecastFile, okForecast := state[forecast.Name]
-	maskFile, okMask := state[mask.Name]
-	if !okForecast || !okMask || forecastFile.SHA256 == "" || maskFile.SHA256 == "" {
+// installed ones, and asks the installed payload's file — not the source
+// files, which are no longer here — whether it still matches its recorded
+// digest.
+func installedCurrent(dir string, state directRecord, forecast, mask opendata.File) bool {
+	if state.Snapshot.File == "" || state.Snapshot.SHA256 == "" {
 		return false
 	}
-	for _, pair := range []struct {
-		file  opendata.File
-		state installedFile
-	}{{forecast, forecastFile}, {mask, maskFile}} {
-		if pair.state.Size != pair.file.Size ||
-			!pair.state.Created.Equal(pair.file.Created) ||
-			!pair.state.LastModified.Equal(pair.file.LastModified) {
-			return false
-		}
-		digest, err := fsutil.FileDigest(filepath.Join(dir, pair.file.Name))
-		if err != nil || digest != pair.state.SHA256 {
+	for _, ask := range []opendata.File{forecast, mask} {
+		record, ok := state.Sources[ask.Name]
+		if !ok || record.Size != ask.Size ||
+			!record.Created.Equal(ask.Created) || !record.LastModified.Equal(ask.LastModified) {
 			return false
 		}
 	}
-	return true
+	digest, err := fsutil.FileDigest(filepath.Join(dir, state.Snapshot.File))
+	return err == nil && digest == state.Snapshot.SHA256
 }
 
-func readInstalled(dir string) (installedState, string) {
-	raw, err := fsutil.ReadLimited(filepath.Join(dir, revisionsFileName), maxStateFileBytes)
+func readInstalled(dir string) (directRecord, string) {
+	raw, err := fsutil.ReadLimited(filepath.Join(dir, directStateFileName), maxStateFileBytes)
 	if os.IsNotExist(err) {
-		return installedState{}, ""
+		return directRecord{}, ""
 	}
 	if err != nil {
-		return installedState{}, fmt.Sprintf("%s could not be read (%v); installed files will be verified again", revisionsFileName, err)
+		return directRecord{}, fmt.Sprintf("%s could not be read (%v); installed files will be verified again", directStateFileName, err)
 	}
-	var state installedState
+	var state directRecord
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return installedState{}, fmt.Sprintf("%s could not be parsed (%v); installed files will be verified again", revisionsFileName, err)
+		return directRecord{}, fmt.Sprintf("%s could not be parsed (%v); installed files will be verified again", directStateFileName, err)
 	}
 	return state, ""
 }
 
-func writeInstalled(dir string, state installedState) error {
+func writeInstalled(dir string, state directRecord) error {
 	raw, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-	staged := fsutil.StagingName(dir, revisionsFileName)
+	staged := fsutil.StagingName(dir, directStateFileName)
+	defer os.Remove(staged)
 	if err := os.WriteFile(staged, raw, installedPermissions); err != nil {
 		return err
 	}
-	return os.Rename(staged, filepath.Join(dir, revisionsFileName))
+	return os.Rename(staged, filepath.Join(dir, directStateFileName))
 }
 
-// installedPair reports the forecast file a usable state installed, so a
-// failing refresh can name what it is keeping and never install an older
-// snapshot beside it.
-func installedPair(state installedState) (name string, reference time.Time, ok bool) {
-	for fileName := range state {
-		if at, sound := forecastTime(fileName); sound {
-			return fileName, at, true
+// installedForecastName names the provider file the record says the
+// installed snapshot was made from, so a keeping answer can say what it is
+// keeping the weather of.
+func installedForecastName(state directRecord) string {
+	for name := range state.Sources {
+		if forecastFileName.MatchString(name) {
+			return name
 		}
 	}
-	return "", time.Time{}, false
+	return ""
 }
 
-// installedSound checks that every file a state records is still present
-// and still matches its digest — the claim "keeping" is only honest if it
-// describes files that are really there.
-func installedSound(dir string, state installedState) (bool, string) {
-	for name, record := range state {
-		digest, err := fsutil.FileDigest(filepath.Join(dir, name))
-		if err != nil {
-			return false, fmt.Sprintf("%s is missing (%v)", name, err)
-		}
-		if digest != record.SHA256 {
-			return false, fmt.Sprintf("%s no longer matches its recorded digest", name)
-		}
+// installedSound checks that the recorded snapshot is still present and
+// still the bytes it names — the claim "keeping" is only honest if it
+// describes a snapshot that is really there.
+func installedSound(dir string, state directRecord) (bool, string) {
+	if state.Snapshot.File == "" {
+		return false, "no snapshot is recorded here"
+	}
+	digest, err := fsutil.FileDigest(filepath.Join(dir, state.Snapshot.File))
+	if err != nil {
+		return false, fmt.Sprintf("%s is missing (%v)", state.Snapshot.File, err)
+	}
+	if digest != state.Snapshot.SHA256 {
+		return false, fmt.Sprintf("%s no longer matches its recorded digest", state.Snapshot.File)
 	}
 	return true, ""
 }
@@ -665,11 +588,11 @@ func companionName(reference time.Time) string {
 	return "RAD_NL25_RAC_RT_" + reference.UTC().Format("200601021504") + ".h5"
 }
 
-func printAnswer(verb string, out io.Writer, dir, forecast, mask string, reference time.Time) {
-	fmt.Fprintf(out, "%s %s reference=%s age=%s\n", verb, forecast, formatTime(reference), wallClock().Sub(reference).Truncate(time.Second))
-	fmt.Fprintf(out, "forecast=%s\n", filepath.Join(dir, forecast))
-	fmt.Fprintf(out, "accumulation=%s\n", filepath.Join(dir, mask))
-	fmt.Fprintf(out, "revisions=%s\n", filepath.Join(dir, revisionsFileName))
+func printAnswer(verb string, out io.Writer, dir string, payload installedSnapshot, forecast, mask string) {
+	fmt.Fprintf(out, "%s snapshot reference=%s age=%s\n", verb, formatTime(payload.Reference), wallClock().Sub(payload.Reference).Truncate(time.Second))
+	fmt.Fprintf(out, "snapshot=%s\n", filepath.Join(dir, payload.File))
+	fmt.Fprintf(out, "sources=%s %s\n", forecast, mask)
+	fmt.Fprintf(out, "record=%s\n", filepath.Join(dir, directStateFileName))
 }
 
 func printNotes(out io.Writer, notes []string) {

@@ -10,7 +10,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,7 +23,6 @@ import (
 
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
 	"github.com/Jasper-Ben/RainVector/internal/fsutil"
-	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
 	"github.com/Jasper-Ben/RainVector/internal/route"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 	"github.com/Jasper-Ben/RainVector/internal/weather"
@@ -154,16 +152,13 @@ func (flags evaluationFlags) options(answer time.Time) (forecast.Options, error)
 }
 
 // snapshotFlags name the one forecast a command evaluates. Nothing here fetches
-// anything: the files are already on this machine, placed there by an explicit
-// refresh — either the provider's own pair (issue #7) or a snapshot a cache
-// published (issue #9). Exactly one of the two, never a mixture: a comparison
-// that sampled part of its forecast from one source and part from another would
-// be comparing two forecasts.
+// anything: the payload is already on this machine, placed there by an explicit
+// refresh — direct or from a cache (issues #26 and #9) — or written by the
+// publisher. Offline evaluation has this one input: the provider's HDF5 pair
+// is what a refresh reads on its way in, never something a trip re-pairs on
+// every open (ADR 0005: one snapshot reader).
 type snapshotFlags struct {
-	Forecast     string `arg:"" optional:"" type:"existingfile" help:"KNMI radar_forecast HDF5 file, or name --snapshot instead."`
-	Snapshot     string `type:"existingfile" help:"An installed snapshot payload (rainvector-snapshot-v1) rather than provider files."`
-	Accumulation string `type:"existingfile" help:"Exact-time precipitation accumulation carrying the domain mask (ADR 0008)."`
-	Revisions    string `type:"existingfile" help:"JSON map of KNMI Open Data revision records, required with --accumulation."`
+	Snapshot string `type:"existingfile" help:"An installed snapshot payload (rainvector-snapshot-v1); refresh names the file it installed."`
 }
 
 // decoded is a forecast read once and then only sampled. Every candidate of a
@@ -171,64 +166,36 @@ type snapshotFlags struct {
 // comparison partway through (DESIGN.md 6.4). Decoding leaves no file handle
 // behind, so it is weather in memory and nothing that needs releasing.
 type decoded struct {
-	grid *weather.Grid
+	grid   *weather.Grid
+	digest string
 }
 
-// open decodes the forecast the flags name: a provider pair and the mask it
-// must be paired with, or the payload a cache published.
+// open decodes the installed snapshot the flag names. The payload's own
+// checks protect its structure and samples, but only its digest-addressed
+// name can tell us it hasn't been replaced by another valid snapshot
+// (issue #9, ADR 0005).
 func (flags snapshotFlags) open() (*decoded, error) {
-	switch {
-	case flags.Snapshot != "" && flags.Forecast != "":
-		return nil, errors.New("name one forecast source: provider files or --snapshot, not both")
-	case flags.Snapshot != "":
-		payload, err := fsutil.ReadLimited(flags.Snapshot, snapshot.MaxPayloadBytes)
-		if err != nil {
-			return nil, err
-		}
-		opened, err := snapshot.Open(payload)
-		if err != nil {
-			return nil, err
-		}
-		return &decoded{grid: opened.Weather()}, nil
-	case flags.Forecast == "":
-		return nil, errors.New("name a forecast: provider files, or --snapshot with an installed snapshot")
+	if flags.Snapshot == "" {
+		return nil, errors.New("name a snapshot: --snapshot with a file refresh or rainvector-cache publish installed")
 	}
-	product, err := knmi.Open(flags.Forecast)
+	payload, err := fsutil.ReadLimited(flags.Snapshot, snapshot.MaxPayloadBytes)
 	if err != nil {
 		return nil, err
 	}
-	if flags.Accumulation == "" {
-		companion, _ := product.DomainMaskFilename()
-		return nil, fmt.Errorf("%s requires its domain mask: pass --accumulation with %s (ADR 0008)", product.Source.Name, companion)
+	digest := snapshot.PayloadDigest(payload)
+	name := filepath.Base(flags.Snapshot)
+	if match := digestAddressedPayloadName.FindStringSubmatch(name); match != nil && digest != match[1] {
+		return nil, fmt.Errorf("%s: snapshot digest mismatch: file hashes to %s, name says %s", name, digest, match[1])
 	}
-	observation, err := knmi.Open(flags.Accumulation)
+	opened, err := snapshot.Open(payload)
 	if err != nil {
 		return nil, err
 	}
-	if flags.Revisions == "" {
-		return nil, errors.New("pairing requires --revisions with KNMI Open Data file records")
-	}
-	raw, err := fsutil.ReadLimited(flags.Revisions, maxRevisionsBytes)
-	if err != nil {
-		return nil, err
-	}
-	var revisions map[string]knmi.FileRevision
-	if err := json.Unmarshal(raw, &revisions); err != nil {
-		return nil, fmt.Errorf("read KNMI file revisions: %w", err)
-	}
-	// The digest rule lives in the pairing check itself, against the
-	// bytes actually decoded — not a re-read of a path an intervening
-	// refresh could have replaced (issue #11).
-	masked, err := product.WithDomainMask(observation,
-		revisions[product.Source.Name], revisions[observation.Source.Name])
-	if err != nil {
-		return nil, err
-	}
-	grid, err := weather.KNMI(product, masked)
-	if err != nil {
-		return nil, err
-	}
-	return &decoded{grid: grid}, nil
+	return &decoded{grid: opened.Weather(), digest: digest}, nil
+}
+
+func (s *decoded) printDigest(out io.Writer) {
+	fmt.Fprintf(out, "digest=%s\n", s.digest)
 }
 
 // validity is the span of predictions in the snapshot, which the answer
@@ -297,6 +264,7 @@ func (cmd *tripCmd) Run(host runContext) error {
 			result.RainMM, result.WetDuration, result.PeakRateMMPerHour, coverage, result.CoveredDuration, result.TotalDuration)
 	}
 	fmt.Fprintf(stdout, "forecast reference=%s age=%s\n", formatTime(result.ReferenceTime), result.ForecastAge)
+	snap.printDigest(stdout)
 	validFrom, validTo := snap.validity()
 	measuredFrom, measuredTo := snap.measured()
 	fmt.Fprintf(stdout, "valid=%s..%s\n", formatTime(validFrom), formatTime(validTo))
@@ -309,10 +277,7 @@ func (cmd *tripCmd) Run(host runContext) error {
 
 // Input size limits: the files are read whole, so they must be bounded
 // before they are read (DESIGN.md 8).
-const (
-	maxRouteBytes     = 32 << 20
-	maxRevisionsBytes = 1 << 20
-)
+const maxRouteBytes = 32 << 20
 
 // wallClock is the one reading of the clock behind an answer: every "now" in
 // the arguments — a departure, a window endpoint — names this instant, so an

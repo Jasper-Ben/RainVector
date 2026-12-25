@@ -481,3 +481,12 @@ func PayloadDigest(payload []byte) string {
 	digest := sha256.Sum256(payload)
 	return hex.EncodeToString(digest[:])
 }
+
+// PayloadFileName names a payload file after what it is rather than when it
+// arrived: the digest of its own bytes, held under the extension the protocol
+// gives payloads (docs/protocol.md). Two refreshes of one forecast agree on
+// the file without consulting each other, and a stale copy is recognisable
+// without reading it.
+func PayloadFileName(digest string) string {
+	return "snapshot-" + digest + ".bin.zz"
+}

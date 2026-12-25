@@ -73,6 +73,7 @@ func (cmd *compareCmd) Run(host runContext) error {
 	}
 	fmt.Fprintf(stdout, "reference=%s age=%s %s\n",
 		formatTime(comparison.ReferenceTime), comparison.ForecastAge, current)
+	snap.printDigest(stdout)
 	validFrom, validTo := snap.validity()
 	fmt.Fprintf(stdout, "valid=%s..%s\n", formatTime(validFrom), formatTime(validTo))
 	measuredFrom, measuredTo := snap.measured()

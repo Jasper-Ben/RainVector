@@ -12,12 +12,12 @@ import (
 	"time"
 )
 
-// offlineForecast is the forecast every test in this file evaluates: files
-// already in testdata, so nothing here can reach a network.
-var offlineForecast = []string{
-	testdata + "RAD_NL25_RAC_FM_202612130600.h5",
-	"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
-	"--revisions", testdata + "domain-mask-revisions.json",
+// offlineForecast is the forecast every test in this file evaluates: an
+// installed snapshot built from files already in testdata, so nothing here
+// can reach a network.
+func offlineForecast(t *testing.T) []string {
+	t.Helper()
+	return []string{"--snapshot", publishedPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")}
 }
 
 func writeGPX(t *testing.T, content string) string {
@@ -50,7 +50,7 @@ func TestTripRefusesDisconnectedSegments(t *testing.T) {
 	err := run(append([]string{
 		"trip", "--gpx", writeGPX(t, twoSegmentsGPX), "--speed", "15",
 		"--depart", "2026-12-13T06:00:00Z",
-	}, offlineForecast...), &stdout)
+	}, offlineForecast(t)...), &stdout)
 	if err == nil {
 		t.Fatalf("two disconnected segments were evaluated as one trip:\n%s", stdout.String())
 	}
@@ -69,7 +69,7 @@ func TestTripSelectsOneSegment(t *testing.T) {
 	travelOf := func(t *testing.T, arguments []string) (time.Duration, string) {
 		t.Helper()
 		var stdout bytes.Buffer
-		if err := run(append(arguments, offlineForecast...), &stdout); err != nil {
+		if err := run(append(arguments, offlineForecast(t)...), &stdout); err != nil {
 			t.Fatalf("trip %v: %v", arguments, err)
 		}
 		out := stdout.String()
@@ -111,7 +111,7 @@ func TestTripRefusesASegmentTheFileDoesNotHold(t *testing.T) {
 		err := run(append([]string{
 			"trip", "--gpx", writeGPX(t, twoSegmentsGPX), "--speed", "15", "--segment", named,
 			"--depart", "2026-12-13T06:00:00Z",
-		}, offlineForecast...), &stdout)
+		}, offlineForecast(t)...), &stdout)
 		if err == nil || !strings.Contains(err.Error(), wants) {
 			t.Errorf("--segment %s of two segments: err = %v, want it to say %q\n%s", named, err, wants, stdout.String())
 		}
@@ -144,7 +144,7 @@ func TestTripRecordedTimingsLeaveTheRecordingInThePast(t *testing.T) {
 	if err := run(append([]string{
 		"trip", "--gpx", gpx, "--recorded-timings",
 		"--depart", "2026-12-13T06:00:00Z", "--now", "2026-12-13T06:00:00Z",
-	}, offlineForecast...), &stdout); err != nil {
+	}, offlineForecast(t)...), &stdout); err != nil {
 		t.Fatalf("trip: %v\n%s", err, stdout.String())
 	}
 	out := stdout.String()
@@ -167,7 +167,7 @@ func TestTripRecordedTimingsLeaveTheRecordingInThePast(t *testing.T) {
 	stdout.Reset()
 	err := run(append([]string{
 		"trip", "--gpx", gpx, "--recorded-timings", "--now", "2026-12-13T06:00:00Z",
-	}, offlineForecast...), &stdout)
+	}, offlineForecast(t)...), &stdout)
 	after := time.Now()
 	if err != nil {
 		t.Fatalf("trip at now: %v\n%s", err, stdout.String())
@@ -197,7 +197,7 @@ func TestTripNamesExactlyOneTiming(t *testing.T) {
 	for _, tc := range cases {
 		var stdout bytes.Buffer
 		arguments := append([]string{"trip", "--gpx", writeGPX(t, rideGPX("2019-06-01"))}, tc.about...)
-		err := run(append(append(arguments, "--depart", "2026-12-13T06:00:00Z"), offlineForecast...), &stdout)
+		err := run(append(append(arguments, "--depart", "2026-12-13T06:00:00Z"), offlineForecast(t)...), &stdout)
 		if err == nil || !strings.Contains(err.Error(), tc.wants) {
 			t.Errorf("%s: err = %v, want it to say %q\n%s", tc.name, err, tc.wants, stdout.String())
 		}
@@ -221,7 +221,7 @@ func TestTripTimesAPathWhoseClockIsBrokenAtASpeed(t *testing.T) {
 	err := run(append([]string{
 		"trip", "--gpx", broken, "--recorded-timings",
 		"--depart", "2026-12-13T06:00:00Z",
-	}, offlineForecast...), &refused)
+	}, offlineForecast(t)...), &refused)
 	if err == nil || !strings.Contains(err.Error(), "--speed") {
 		t.Fatalf("err = %v, want the refusal to name the timing that is left\n%s", err, refused.String())
 	}
@@ -229,7 +229,7 @@ func TestTripTimesAPathWhoseClockIsBrokenAtASpeed(t *testing.T) {
 	if err := run(append([]string{
 		"trip", "--gpx", broken, "--speed", "20",
 		"--depart", "2026-12-13T06:00:00Z",
-	}, offlineForecast...), &accepted); err != nil {
+	}, offlineForecast(t)...), &accepted); err != nil {
 		t.Errorf("--speed on the same file: %v\n%s", err, accepted.String())
 	}
 }
@@ -245,7 +245,7 @@ func TestRecordedStopChangesTheRain(t *testing.T) {
 		arguments := append([]string{"trip", "--gpx", writeGPX(t, rideGPX("2019-06-01"))}, timing...)
 		if err := run(append(append(arguments,
 			"--depart", "2026-12-13T06:00:00Z", "--now", "2026-12-13T06:00:00Z"),
-			offlineForecast...), &stdout); err != nil {
+			offlineForecast(t)...), &stdout); err != nil {
 			t.Fatalf("trip %v: %v", timing, err)
 		}
 		out := stdout.String()

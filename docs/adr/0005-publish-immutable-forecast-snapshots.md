@@ -10,7 +10,7 @@ Direct access retains only the last good normalized forecast snapshot for its we
 
 Verify and report a snapshot digest covering the stored data, domain mask and metadata used for evaluation. Separately retain both KNMI dataset names and versions, file identifiers, provider revision records and source content hashes, plus the normalization version, as forecast provenance. The source hashes identify the original files but cannot recover their bytes. Fixing normalization or mask derivation requires re-ingesting the source pair into a new snapshot; it does not change an installed snapshot.
 
-A failed refresh leaves the previous snapshot and its original domain mask intact for that weather source. Staleness neither moves that mask to another snapshot nor extends forecast validity. Until the v1 cutover, the CLI retains the raw pair. At the [#26](https://github.com/Jasper-Ben/RainVector/issues/26) cutover, pre-release direct-access caches are not migrated or read; users run one explicit `rainvector refresh` after upgrading.
+A failed refresh leaves the previous snapshot and its original domain mask intact for that weather source. Staleness neither moves that mask to another snapshot nor extends forecast validity. At the [#26](https://github.com/Jasper-Ben/RainVector/issues/26) cutover the CLI stopped retaining the raw pair: a direct refresh installs only the normalized payload and offline evaluation reads nothing else. Pre-release direct-access caches are not migrated or read; users run one explicit `rainvector refresh` after upgrading.
 
 ## Implementation note
 

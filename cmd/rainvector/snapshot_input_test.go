@@ -14,21 +14,12 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
-// TestInstalledSnapshotAnswersAsTheProviderFilesDo (issue #9): a forecast
-// published as a payload and a forecast read from the provider's own pair are
-// two ways of holding the same weather, so the answer must be the same weather
-// twice — same reference time, same spans, same candidates — and not an answer
-// that merely runs.
-func TestInstalledSnapshotAnswersAsTheProviderFilesDo(t *testing.T) {
+// Offline comparison gets the forecast spans and source attribution from
+// the payload, not from a second reader of the provider pair (ADR 0005).
+func TestInstalledSnapshotAnswersWindowWithCarriedProvenance(t *testing.T) {
 	payload := publishedPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
 
-	var fromFiles, fromPayload bytes.Buffer
-	if err := run(compare(t, compareFlags{
-		earliest: "2026-12-13T06:00:00Z", latest: "2026-12-13T07:47:30Z",
-		spacing: "15m", now: "2026-12-13T06:00:00Z",
-	}), &fromFiles); err != nil {
-		t.Fatalf("compare from provider files: %v\n%s", err, fromFiles.String())
-	}
+	var fromPayload bytes.Buffer
 	if err := run(compareFromSnapshot(t, payload, compareFlags{
 		earliest: "2026-12-13T06:00:00Z", latest: "2026-12-13T07:47:30Z",
 		spacing: "15m", now: "2026-12-13T06:00:00Z",
@@ -55,13 +46,6 @@ func TestInstalledSnapshotAnswersAsTheProviderFilesDo(t *testing.T) {
 	if got := strings.Count(out, "\n  departure="); got != 9 {
 		t.Errorf("the snapshot listed %d candidates, want 9:\n%s", got, out)
 	}
-
-	// The two tellings agree where agreement means something: the numbers a
-	// traveller would act on, line by line.
-	if a, b := wetLines(fromFiles.String()), wetLines(out); strings.Join(a, "\n") != strings.Join(b, "\n") {
-		t.Errorf("the same forecast answered two ways differs:\nprovider files:\n%s\nsnapshot:\n%s",
-			strings.Join(a, "\n"), strings.Join(b, "\n"))
-	}
 }
 
 // TestTripAcceptsAnInstalledSnapshot covers the same input on the command that
@@ -85,26 +69,109 @@ func TestTripAcceptsAnInstalledSnapshot(t *testing.T) {
 	}
 }
 
-func TestOneForecastSourcePerCommand(t *testing.T) {
-	payload := publishedPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+func TestOfflineEvaluationVerifiesAndReportsPayloadIdentity(t *testing.T) {
+	payload := payloadOfPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+	digest := hashOf(payload)
+	wrongDigest := strings.Repeat("0", 64)
+	dir := t.TempDir()
+	for _, test := range []struct {
+		name      string
+		file      string
+		wantError bool
+	}{
+		{name: "wrong install digest", file: "snapshot-" + wrongDigest + ".bin.zz", wantError: true},
+		{name: "right install digest", file: "snapshot-" + digest + ".bin.zz"},
+		{name: "wrong publisher digest", file: wrongDigest + ".bin.zz", wantError: true},
+		{name: "right publisher digest", file: digest + ".bin.zz"},
+		{name: "renamed payload", file: "ride.bin.zz"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(dir, test.file)
+			if err := os.WriteFile(path, payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			flags := compareFlags{
+				earliest: "2026-12-13T06:00:00Z", latest: "2026-12-13T06:05:00Z",
+				now: "2026-12-13T06:00:00Z",
+			}
+			for _, args := range [][]string{
+				{"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
+					"--snapshot", path, "--depart", flags.earliest, "--now", flags.now},
+				compareFromSnapshot(t, path, flags),
+			} {
+				var out bytes.Buffer
+				err := run(args, &out)
+				switch {
+				case test.wantError:
+					if err == nil || !strings.Contains(err.Error(), wrongDigest) || !strings.Contains(err.Error(), digest) {
+						t.Errorf("%s: want an error naming both digests, got %v\n%s", args[0], err, out.String())
+					}
+				case err != nil:
+					t.Errorf("%s refused a valid payload: %v", args[0], err)
+				case !strings.Contains(out.String(), "\ndigest="+digest+"\n"):
+					t.Errorf("%s does not report the payload digest:\n%s", args[0], out.String())
+				}
+			}
+		})
+	}
+}
+
+// TestProviderFilesAreNotAnEvaluationInput is the #26 cutover spelled as
+// refusals: offline evaluation has one input, the snapshot payload. The
+// provider's own pair is what refresh reads on its way in — it is not
+// something trip or compare opens on every trip, because pairing at open
+// is the second reader ADR 0005 retires.
+func TestProviderFilesAreNotAnEvaluationInput(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		args []string
 		want string
 	}{
 		{
-			name: "provider files and a payload",
+			name: "the old spelling",
 			args: []string{"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
 				testdata + "RAD_NL25_RAC_FM_202612130600.h5",
 				"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
-				"--revisions", testdata + "domain-mask-revisions.json",
-				"--snapshot", payload},
-			want: "one forecast source",
+				"--revisions", testdata + "domain-mask-revisions.json"},
+			want: "unexpected",
 		},
 		{
-			name: "neither",
+			name: "the mask and revisions flags",
+			args: []string{"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
+				"--snapshot", publishedPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5"),
+				"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
+				"--revisions", testdata + "domain-mask-revisions.json"},
+			want: "accumulation",
+		},
+	} {
+		var stdout bytes.Buffer
+		err := run(test.args, &stdout)
+		if err == nil {
+			t.Errorf("%s: a provider file was accepted as an evaluation input:\n%s", test.name, stdout.String())
+			continue
+		}
+		if !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s: error = %v, want it to mention %q", test.name, err, test.want)
+		}
+	}
+}
+
+func TestOneForecastSourcePerCommand(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "nothing named",
 			args: []string{"trip", "--gpx", writeStraightGPX(t), "--speed", "15"},
-			want: "name a forecast",
+			want: "name a snapshot",
+		},
+		{
+			name: "nothing named, comparing",
+			args: []string{"compare", "--gpx", writeStraightGPX(t), "--speed", "15",
+				"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T07:00:00Z"},
+			want: "name a snapshot",
 		},
 	} {
 		var stdout bytes.Buffer

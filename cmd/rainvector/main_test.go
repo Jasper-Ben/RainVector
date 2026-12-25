@@ -142,9 +142,7 @@ func TestTripEndToEnd(t *testing.T) {
 		"--speed", "15",
 		"--depart", "2026-12-13T06:00:00Z",
 		"--now", "2026-12-13T06:00:00Z",
-		testdata + "RAD_NL25_RAC_FM_202612130600.h5",
-		"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
-		"--revisions", testdata + "domain-mask-revisions.json",
+		"--snapshot", publishedPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5"),
 	}, &stdout)
 	if err != nil {
 		t.Fatalf("trip: %v\n%s", err, stdout.String())
@@ -174,9 +172,7 @@ func TestTripNowAgesTheForecastWithoutMovingTheDeparture(t *testing.T) {
 	err := run([]string{
 		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
 		"--now", "2026-12-13T06:00:00Z",
-		testdata + "RAD_NL25_RAC_FM_202612130600.h5",
-		"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
-		"--revisions", testdata + "domain-mask-revisions.json",
+		"--snapshot", publishedPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5"),
 	}, &stdout)
 	if err != nil {
 		t.Fatalf("trip: %v\n%s", err, stdout.String())
@@ -204,35 +200,11 @@ func TestTripNowAgesTheForecastWithoutMovingTheDeparture(t *testing.T) {
 	}
 }
 
-// TestTripRequiresTheDomainMask: ADR 0008 has no opt-out; a forecast without
-// its mask is not usable evidence, and the tool must say so instead of
-// quietly reading the dry zeros outside the composite.
-func TestTripRequiresTheDomainMask(t *testing.T) {
-	var stdout bytes.Buffer
-	err := run([]string{
-		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
-		"--depart", "2026-12-13T06:00:00Z",
-		testdata + "RAD_NL25_RAC_FM_202612130600.h5",
-	}, &stdout)
-	if err == nil || !strings.Contains(err.Error(), "accumulation") {
-		t.Fatalf("err = %v, want a demand for the accumulation companion", err)
-	}
-}
-
-// TestTripRefusesMissingRevisions keeps provenance verification off the
-// table only by explicit choice — and there is no such choice.
-func TestTripRefusesMissingRevisions(t *testing.T) {
-	var stdout bytes.Buffer
-	err := run([]string{
-		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
-		"--depart", "2026-12-13T06:00:00Z",
-		testdata + "RAD_NL25_RAC_FM_202612130600.h5",
-		"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
-	}, &stdout)
-	if err == nil || !strings.Contains(err.Error(), "revisions") {
-		t.Fatalf("err = %v, want a demand for revision records", err)
-	}
-}
+// The mask and the revisions the provider path needed as flags are inside
+// the payload now: ADR 0008's mask and ADR 0005's provenance are properties
+// of the snapshot, refused at Open when absent (issue #9) rather than asked
+// for on the command line — so those demands are tested against the reader,
+// not the flags. TestProviderFilesAreNotAnEvaluationInput pins the CLI side.
 
 // TestTripReportsNoEstimateWithoutCoverage: a trip entirely outside the
 // forecast's horizon must read as "no estimate", never as dry.
@@ -241,9 +213,7 @@ func TestTripReportsNoEstimateWithoutCoverage(t *testing.T) {
 	if err := run([]string{
 		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
 		"--depart", "2026-12-14T06:00:00Z",
-		testdata + "RAD_NL25_RAC_FM_202612130600.h5",
-		"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
-		"--revisions", testdata + "domain-mask-revisions.json",
+		"--snapshot", publishedPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5"),
 	}, &stdout); err != nil {
 		t.Fatalf("trip: %v", err)
 	}
@@ -268,9 +238,7 @@ func TestTripRefusesInvalidOptions(t *testing.T) {
 	for _, option := range cases {
 		args := []string{"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
 			"--depart", "2026-12-13T06:00:00Z",
-			testdata + "RAD_NL25_RAC_FM_202612130600.h5",
-			"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
-			"--revisions", testdata + "domain-mask-revisions.json",
+			"--snapshot", publishedPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5"),
 			option[0], option[1]}
 		var stdout bytes.Buffer
 		if err := run(args, &stdout); err == nil {
@@ -288,28 +256,29 @@ func TestTripRefusesTrailingGPX(t *testing.T) {
 	var stdout bytes.Buffer
 	err := run([]string{"trip", "--gpx", path, "--speed", "15",
 		"--depart", "2026-12-13T06:00:00Z",
-		testdata + "RAD_NL25_RAC_FM_202612130600.h5",
-		"--accumulation", testdata + "RAD_NL25_RAC_RT_202612130600.h5",
-		"--revisions", testdata + "domain-mask-revisions.json",
+		"--snapshot", publishedPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5"),
 	}, &stdout)
 	if err == nil || !strings.Contains(err.Error(), "more than one document") {
 		t.Fatalf("err = %v, want the glued file refused", err)
 	}
 }
 
-// TestRefusedPairingLeaksNoDescriptor: opening a product takes its bytes and
+// TestRefusedPayloadsLeakNoDescriptor: reading a payload takes its bytes and
 // gives the file back, so a command that refuses eight files in a row holds no
 // descriptor from any of them. Were a decoder ever to keep a file open and read
 // from it lazily again, this is where the creeping count would show up.
-func TestRefusedPairingLeaksNoDescriptor(t *testing.T) {
+func TestRefusedPayloadsLeakNoDescriptor(t *testing.T) {
 	before := openDescriptors(t)
+	junk := filepath.Join(t.TempDir(), "snapshot-"+strings.Repeat("0", 64)+".bin.zz")
+	if err := os.WriteFile(junk, []byte("bytes that are not a payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for range 8 {
 		var stdout bytes.Buffer
 		err := run([]string{"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
-			"--depart", "2026-12-13T06:00:00Z",
-			testdata + "RAD_NL25_RAC_FM_202612130600.h5"}, &stdout)
-		if err == nil || !strings.Contains(err.Error(), "accumulation") {
-			t.Fatalf("err = %v, want the missing-mask refusal", err)
+			"--depart", "2026-12-13T06:00:00Z", "--snapshot", junk}, &stdout)
+		if err == nil || !strings.Contains(err.Error(), "snapshot") {
+			t.Fatalf("err = %v, want the payload refused", err)
 		}
 	}
 	if after := openDescriptors(t); after != before {

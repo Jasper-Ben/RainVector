@@ -2,13 +2,12 @@
 
 RainVector helps cyclists and commuters decide **when to leave on a route they already plan to take**. It compares predicted rain along the route at different departure times. The initial focus is the Netherlands, using KNMI radar forecasts.
 
-**Status: first buildable slice.** The offline CLI works: point it at a GPX route and two local KNMI radar files and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one either from KNMI with your own personal key, or from a RainVector cache with no key and nothing about your trip in the request. An Android cache-only preview now builds from this repository (see [Development](#development)); a public hosted cache is not running yet, though a cache is now something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
+**Status: first buildable slice.** The offline CLI works: point it at a GPX route and a forecast snapshot a `rainvector refresh` installed — one immutable file, whether it came from KNMI directly or from a cache — and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one either from KNMI with your own personal key, or from a RainVector cache with no key and nothing about your trip in the request. An Android cache-only preview now builds from this repository (see [Development](#development)); a public hosted cache is not running yet, though a cache is now something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
-  --depart 2026-12-13T06:00:00Z RAD_NL25_RAC_FM_202612130600.h5 \
-  --accumulation RAD_NL25_RAC_RT_202612130600.h5 \
-  --revisions testdata/knmi/domain-mask-revisions.json
+  --depart 2026-12-13T06:00:00Z \
+  --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
 ```
 
 A departure with no forecast coverage prints "no-estimate", never a dry zero; partial coverage qualifies every metric as describing only the covered stretch.
@@ -17,9 +16,8 @@ Where the route goes is one question and how long the trip takes is another, so 
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --recorded-timings \
-  --depart 2026-12-13T06:00:00Z RAD_NL25_RAC_FM_202612130600.h5 \
-  --accumulation RAD_NL25_RAC_RT_202612130600.h5 \
-  --revisions testdata/knmi/domain-mask-revisions.json
+  --depart 2026-12-13T06:00:00Z \
+  --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
 ```
 
 `--recorded-timings` is an opt-in because a recording's timestamps belong to the day they were written: they become **elapsed time only**, so uneven legs and a half-hour stop survive into the answer, while the date of the recording is discarded and never becomes a departure. The recorded timings change only how long the trip takes and where the traveler is at each minute; the rain still comes from the forecast. Measured on one route through a rain band at one departure: 0.78 mm of rain depth and 31 minutes of wet time over 50 minutes, stop included, against 0.33 mm and 25 minutes wet over 1 h 24 min for the same path at 30 km/h. Every answer says which timing it used (`timing=recorded` or `timing=speed 30.0 km/h`). Timestamps that are missing, unreadable, or running backwards refuse the option, and the path still times out fine at a `--speed`.
@@ -40,28 +38,24 @@ Comparing a window checks both ends of it, plus every `--spacing` interval ancho
 ```sh
 go run ./cmd/rainvector compare --gpx ride.gpx --speed 28 \
   --earliest 2026-12-13T06:00:00Z --latest 2026-12-13T07:30:00Z --spacing 5m \
-  RAD_NL25_RAC_FM_202612130600.h5 \
-  --accumulation RAD_NL25_RAC_RT_202612130600.h5 \
-  --revisions testdata/knmi/domain-mask-revisions.json
+  --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
 ```
 
 Refreshing weather is a separate, explicit action with your own key (see `--help` for the key file and cache directory options):
 
 ```sh
 export KNMI_OPEN_DATA_API_KEY=...   # your personal KNMI Open Data key
-go run ./cmd/rainvector refresh     # installs the newest forecast + domain mask
+go run ./cmd/rainvector refresh     # installs the newest forecast as one snapshot
 ```
 
-`refresh` prints the exact files it installed — the same paths then feed any offline evaluation:
+`refresh` prints the exact snapshot it installed — the same path then feeds any offline evaluation:
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
-  ~/.cache/rainvector/knmi/RAD_NL25_RAC_FM_202612211050.h5 \
-  --accumulation ~/.cache/rainvector/knmi/RAD_NL25_RAC_RT_202612211050.h5 \
-  --revisions ~/.cache/rainvector/knmi/revisions.json
+  --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
 ```
 
-An unchanged listing downloads nothing, a provider-corrected file is never installed, and any failure keeps the last usable forecast in place.
+An unchanged listing downloads nothing, a provider-corrected file is installed only after its bytes are bracketed between two reads of its revision record, and any failure keeps the last usable forecast in place.
 
 The other way to refresh is through a cache — RainVector's own distribution endpoint, run by someone else or by you (`--help` names the directory it installs into):
 
@@ -69,11 +63,11 @@ The other way to refresh is through a cache — RainVector's own distribution en
 go run ./cmd/rainvector refresh --cache https://cache.example
 ```
 
-That fetches the whole Netherlands forecast and its full horizon as one immutable snapshot: no route, no departure time, no coordinates and no API key in the request, because the request is the same for every region resident on the machine [issue #9](https://github.com/Jasper-Ben/RainVector/issues/9). The snapshot arrives as a single file, so `trip` and `compare` can evaluate it directly, with no HDF5 decoding and no provider pair:
+That fetches the whole Netherlands forecast and its full horizon as one immutable snapshot: no route, no departure time, no coordinates and no API key in the request, because the request is the same for every region resident on the machine [issue #9](https://github.com/Jasper-Ben/RainVector/issues/9). It arrives in the same single-file payload a direct refresh writes, and offline evaluation reads only that payload — never the provider's HDF5 pair ([ADR 0005](docs/adr/0005-publish-immutable-forecast-snapshots.md)):
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
-  --snapshot ~/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz
+  --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
 ```
 
 A refresh that finds nothing new revalidates what is installed with one conditional request and leaves the reported age alone; a cache that is unreachable, incompatible, oversized or corrupt never replaces a usable local copy. A refresh also never installs a forecast measured *earlier* than the one already installed, whoever published it: a late arrival or a stale mirror cannot make your forecast older, and the answer says `keeping` with the reason instead. Pointing `--cache` at a different operator leaves that other operator's payload files in the directory untouched, and sends them no validator they did not issue. Which source a refresh used is fixed by which flags you give it — `--cache` and a KNMI key are mutually exclusive, and a failure never switches sources on its own.
@@ -96,7 +90,7 @@ address it was named beside — never to KNMI, never to a second `--cache`. TLS 
 validated as TLS always is, so a home cache with its own certificate authority needs
 that authority in the machine's trust store ([ADR 0004](docs/adr/0004-terminate-cache-tls-and-authentication-at-the-proxy.md)). Every cache address is HTTPS, including one on this machine's own address: the only plaintext in this deployment is the hop from a proxy to the cache behind it, and a client on that hop has already walked past the front door it was configured to reach — so a `http://` address is refused before a request is made, rather than trusted to be the upstream. When it does not work, the answer names which thing failed — nothing answering, a name that does not resolve, a certificate this machine will not vouch for, a handshake the far end refused (a front door that wants a client certificate of its own), credentials refused, a protocol this build does not speak — and, as with `refresh`, neither a failed test nor a failed refresh touches the installed snapshot or the memory of which cache was chosen, and nothing is asked of an endpoint nobody named.
 
-A cache is a directory and a process, and both halves are this repository ([`docs/protocol.md`](docs/protocol.md) is the contract between them). Publishing reads a forecast pair the way `trip` does and writes one immutable payload plus the pointer that names it:
+A cache is a directory and a process, and both halves are this repository ([`docs/protocol.md`](docs/protocol.md) is the contract between them). Publishing reads a forecast pair the way `refresh` does and writes one immutable payload plus the pointer that names it:
 
 ```sh
 go run ./cmd/rainvector-cache publish --root /var/lib/rainvector-cache \

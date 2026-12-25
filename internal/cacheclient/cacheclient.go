@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/fsutil"
@@ -173,9 +174,13 @@ type Result struct {
 	Reported bool
 }
 
+// Avoid protects payloads named outside the cache book. Refresh checks these
+// references under the directory lock before reclaiming a replaced file.
+type Avoid func(file string) bool
+
 // Refresh asks the cache for one region's latest forecast and installs it
-// if, and only if, is newer than what stands here and proves itself.
-func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, error) {
+// if, and only if, it is newer than what stands here and proves itself.
+func Refresh(ctx context.Context, client *protocol.Client, dir string, avoid ...Avoid) (Result, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Result{}, err
 	}
@@ -281,7 +286,7 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 		return Result{Verb: "keeping", State: kept, Notes: notes, Reported: true}, nil
 	}
 
-	next, err := install(ctx, client, dir, manifest, etag, book)
+	next, err := install(ctx, client, dir, manifest, etag, book, avoid)
 	if err != nil {
 		if note := keptNote(dir, state); note != "" {
 			notes = append(notes, note)
@@ -294,8 +299,8 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 // install fetches the payload a manifest names into a staging file, verifies
 // every promise the manifest and the payload make about it, decodes every
 // step it holds, and only then renames it into place and records it.
-func install(ctx context.Context, client *protocol.Client, dir string, manifest *protocol.Manifest, etag string, book Book) (State, error) {
-	name := payloadFileName(manifest.Snapshot.SHA256)
+func install(ctx context.Context, client *protocol.Client, dir string, manifest *protocol.Manifest, etag string, book Book, avoid []Avoid) (State, error) {
+	name := snapshot.PayloadFileName(manifest.Snapshot.SHA256)
 	staged := fsutil.StagingName(dir, name)
 	file, err := os.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, installedPermissions)
 	if err != nil {
@@ -357,9 +362,10 @@ func install(ctx context.Context, client *protocol.Client, dir string, manifest 
 	if err := writeBook(dir, book); err != nil {
 		return State{}, err
 	}
-	// Two caches can converge on the same digest, in which case this endpoint's
-	// record is not the only one naming the file it replaces.
-	if replaced.File != "" && replaced.File != next.File && !book.References(replaced.File, client.Base.String()) {
+	// Content addressing lets another cache or an adapter's own record
+	// name the same file. Moving this cache's record doesn't move theirs.
+	if replaced.File != "" && replaced.File != next.File && !book.References(replaced.File, client.Base.String()) &&
+		!slices.ContainsFunc(avoid, func(keep Avoid) bool { return keep(replaced.File) }) {
 		os.Remove(filepath.Join(dir, replaced.File))
 	}
 	return next, nil
@@ -524,13 +530,6 @@ func verifyPayload(path string, written int64, manifest *protocol.Manifest) (*sn
 		return nil, fmt.Errorf("%w: %w", protocol.ErrIncompatible, err)
 	}
 	return opened, nil
-}
-
-// payloadFileName names a payload by what it is rather than by when it arrived,
-// so two refreshes of one forecast agree on the file and a stale one can be
-// recognised without reading it.
-func payloadFileName(digest string) string {
-	return "snapshot-" + digest + protocol.ObjectExt
 }
 
 // ReadBook loads what a directory remembers, and says what it could not make
