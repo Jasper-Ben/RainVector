@@ -56,6 +56,12 @@ class TripViewModelTest {
             "measuredFrom":"2026-12-13T05:55:00Z","measuredTo":"2026-12-13T06:00:00Z","provenance":["forecast: KNMI"]}"""
         var status = """{"installed":false}"""
         var refresh = """{"status":"refreshed"}"""
+        // The address-validation and connection-test answers, swapped per
+        // test; the fake validates nothing itself, because the rule under
+        // test is what the ViewModel does with the answer (issue #17).
+        var validate = """{"ok":true,"canonical":"https://private.example/rainvector/"}"""
+        var test = """{"status":"ok","base":"https://private.example/rainvector/","protocol":"1.0",
+            "forecasts":[{"provider":"knmi","region":"nl","schemaVersion":1}]}"""
         var compare = comparisonAnswer
         // Makes a comparison call fail the way one does when the cache it was
         // reading was replaced underneath it.
@@ -81,8 +87,12 @@ class TripViewModelTest {
             if (failCompare) throw IllegalStateException("the cache was replaced while the answer was on its way")
             return compare
         }
-        override fun snapshotStatus(request: String): String { calls += "status"; return status }
+        override fun snapshotStatus(request: String): String { calls += "status($request)"; return status }
         override fun refreshFromCache(request: String): String { calls += "refresh($request)"; return refresh }
+        override fun testCache(request: String): String { calls += "test($request)"; return test }
+        override fun validateCacheAddress(request: String): String {
+            calls += "validate($request)"; return validate
+        }
         override fun saveRoute(request: String): String {
             calls += "save($request)"; onSave?.invoke()
             // The fake is a store, not a script: the record it answers
@@ -133,13 +143,42 @@ class TripViewModelTest {
         }
     }
 
-    class Gate(override var hostedConfirmed: Boolean = false) : ConfirmationGate
+    class Gate(
+        override var hostedConfirmed: Boolean = false,
+        override var sourceKind: String = SettingsStore.KIND_HOSTED,
+        override var cacheBase: String = "",
+    ) : ConfirmationGate, SourceChoice
 
+    /** The Keystore vault as a map, with the lookups recorded: which
+     *  address a credential was fetched for is a fact a test can see
+     *  (issue #17 criterion 2). */
+    class Secrets : CredentialStore {
+        val saved = mutableMapOf<String, Credential>()
+        val calls = mutableListOf<String>()
+        override fun credential(base: String): Credential? {
+            calls += "credential($base)"
+            return saved[base]
+        }
+        override fun has(base: String): Boolean = saved.containsKey(base)
+        override fun save(base: String, credential: Credential) {
+            calls += "save-credential($base)"
+            saved[base] = credential
+        }
+        override fun clear(base: String) {
+            calls += "clear-credential($base)"
+            saved.remove(base)
+        }
+    }
 
-    private fun viewModel(fake: Fake, gate: Gate, body: suspend kotlinx.coroutines.test.TestScope.(TripViewModel, Fake) -> Unit) {
+    private fun viewModel(
+        fake: Fake,
+        gate: Gate,
+        secrets: Secrets = Secrets(),
+        body: suspend kotlinx.coroutines.test.TestScope.(TripViewModel, Fake) -> Unit,
+    ) {
         val dispatcher = StandardTestDispatcher()
         runTest(dispatcher) {
-            val model = TripViewModel(fake, gate, "/data/weather", "/data/routes", backgroundScope, dispatcher)
+            val model = TripViewModel(fake, gate, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher)
             runCurrent()
             body(model, fake)
         }
@@ -157,7 +196,7 @@ class TripViewModelTest {
     }
 
     @Test
-    fun `import timing and evaluation name no cache at all`() {
+    fun `import timing and evaluation contact no network but name their source`() {
         val fake = Fake()
         viewModel(fake, Gate(hostedConfirmed = false)) { model, _ ->
             model.imported("gpx".toByteArray(), model.importStarted())
@@ -169,7 +208,9 @@ class TripViewModelTest {
             runCurrent()
             val evaluated = fake.calls.filter { it.startsWith("evaluate") }
             assertEquals(1, evaluated.size)
-            assertFalse("the evaluate request must not name a cache", evaluated[0].contains("base"))
+            // An evaluation reads the selected source's record — a name it
+            // can read offline, never an address it may dial (#17 #3).
+            assertTrue("the evaluate request names the selected source", evaluated[0].contains("base"))
             assertFalse("route actions must never call refresh", fake.calls.any { it.startsWith("refresh") })
             assertTrue("the chosen speed must reach the timing call",
                 fake.calls.any { it.startsWith("timed") && it.contains("segment=2") && it.contains("speed=20.0") })
@@ -288,7 +329,7 @@ class TripViewModelTest {
                 asked[0].contains("2026-12-13T06:00:00Z") && asked[0].contains("2026-12-13T06:20:00Z"))
             assertTrue("the spacing the traveler named must be the spacing asked for",
                 asked[0].contains("\"spacingSeconds\":900"))
-            assertFalse("a comparison must not name a cache", asked[0].contains("base"))
+            assertTrue("a comparison names the selected source it reads", asked[0].contains("base"))
             assertFalse("comparing departures never refreshes", fake.calls.any { it.startsWith("refresh") })
         }
     }
@@ -799,6 +840,259 @@ class TripViewModelTest {
             runCurrent()
             assertNull("a row of the old window must not end up evaluating the new route",
                 model.state.value.comparison)
+        }
+    }
+
+    // --- A cache of one's own (issue #17): the typed address is the source,
+    // the vault holds its credential, and the hosted URL is a string the
+    // self-hosted paths never send anywhere. ---
+
+    private val privateCanonical = "https://private.example/rainvector/"
+
+    private fun privateGate(password: String? = null): Pair<Gate, Secrets> {
+        val secrets = Secrets()
+        if (password != null) secrets.saved[privateCanonical] = Credential("cyclist", password)
+        return Gate(sourceKind = SettingsStore.KIND_CACHE, cacheBase = privateCanonical) to secrets
+    }
+
+    @Test
+    fun `a self-hosted refresh names its own address and its own credential`() {
+        val (gate, secrets) = privateGate("rain-gates")
+        val fake = Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.refresh()
+            runCurrent()
+            val asked = fake.calls.filter { it.startsWith("refresh(") }
+            assertEquals(1, asked.size)
+            assertTrue("the refresh goes to the saved address", asked[0].contains(privateCanonical))
+            assertTrue("the vault credential is offered with it",
+                asked[0].contains("\"user\":\"cyclist\"") && asked[0].contains("\"password\":\"rain-gates\""))
+            assertFalse("the hosted address appears in no call of a self-hosted session",
+                fake.calls.any { it.contains("cache.rainvector.org") })
+        }
+    }
+
+    @Test
+    fun `a failing self-hosted refresh changes neither source nor status`() {
+        val (gate, secrets) = privateGate("rain-gates")
+        val fake = Fake()
+        fake.refresh = """{"status":"failed","kind":"unavailable","message":"nothing listening"}"""
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.refresh()
+            runCurrent()
+            val done = model.state.value.refresh as RefreshState.Done
+            assertEquals("failed", done.status)
+            assertEquals("unavailable", done.kind)
+            assertTrue("the source of the failure stands unchanged",
+                model.state.value.source == WeatherSource.SelfHosted(privateCanonical))
+            assertTrue("the status after the failure asks the same source",
+                fake.calls.filter { it.startsWith("status(") }.all { it.contains(privateCanonical) })
+            assertFalse(fake.calls.any { it.contains("cache.rainvector.org") })
+        }
+    }
+
+    @Test
+    fun `testing a draft reports failure without moving the source`() {
+        val fake = Fake()
+        fake.test = """{"status":"failed","kind":"unauthorized","message":"the front door refused"}"""
+        val gate = Gate(hostedConfirmed = true)
+        viewModel(fake, gate, Secrets()) { model, _ ->
+            model.startCacheSetup()
+            model.setDraftBase("https://private.example/rainvector")
+            runCurrent()
+            assertEquals("the draft validates to its canonical spelling", privateCanonical, model.state.value.validatedDraftBase)
+            model.testConnection()
+            runCurrent()
+            val done = model.state.value.connection as ConnectionState.Done
+            assertEquals("failed", done.status)
+            assertEquals("unauthorized", done.kind)
+            assertTrue("a test is a question, not a choice",
+                model.state.value.source is WeatherSource.Hosted)
+            assertEquals(SettingsStore.KIND_HOSTED, gate.sourceKind)
+            assertEquals("", gate.cacheBase)
+        }
+    }
+
+    @Test
+    fun `saving a valid draft chooses it and vaults the typed credential`() {
+        val fake = Fake()
+        val gate = Gate(hostedConfirmed = true)
+        val secrets = Secrets()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startCacheSetup()
+            model.setDraftBase("https://private.example/rainvector")
+            model.setDraftUser("cyclist")
+            model.setDraftPassword("rain-gates")
+            runCurrent()
+            model.savePrivateSource()
+            runCurrent()
+            assertEquals(SettingsStore.KIND_CACHE, gate.sourceKind)
+            assertEquals(privateCanonical, gate.cacheBase)
+            assertEquals(WeatherSource.SelfHosted(privateCanonical), model.state.value.source)
+            assertEquals(Credential("cyclist", "rain-gates"), secrets.saved[privateCanonical])
+            assertEquals("the typed password does not stay on screen", "", model.state.value.draftPassword)
+            assertTrue("the status is re-read for the new source",
+                fake.calls.last { it.startsWith("status(") }.contains(privateCanonical))
+        }
+    }
+
+    @Test
+    fun `saving an address that is not one disturbs nothing`() {
+        val fake = Fake()
+        fake.validate = """{"ok":false,"error":"the cache address http://x/ is not HTTPS"}"""
+        val gate = Gate(hostedConfirmed = true)
+        val secrets = Secrets()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startCacheSetup()
+            model.setDraftBase("http://x/")
+            runCurrent()
+            assertNotNull("the field says why it is red", model.state.value.draftProblem)
+            model.savePrivateSource()
+            runCurrent()
+            assertTrue("the selected source is where it was",
+                model.state.value.source is WeatherSource.Hosted)
+            assertEquals(SettingsStore.KIND_HOSTED, gate.sourceKind)
+            assertEquals("", gate.cacheBase)
+            assertTrue("nothing was dialed", fake.calls.none { it.startsWith("refresh") || it.startsWith("test") })
+        }
+    }
+
+    @Test
+    fun `a credential is looked up for the address being asked and no other`() {
+        val (gate, secrets) = privateGate()
+        secrets.saved["https://someone-else.example/"] = Credential("other", "not-for-you")
+        val fake = Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.refresh()
+            runCurrent()
+            assertEquals("the vault was asked only about the address being refreshed",
+                listOf("credential($privateCanonical)"), secrets.calls)
+            assertFalse("no stranger's credential travelled", fake.calls.any { it.contains("not-for-you") })
+        }
+    }
+
+    @Test
+    fun `an empty password field keeps the saved credential, the button deletes it`() {
+        val (gate, secrets) = privateGate("rain-gates")
+        val fake = Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startCacheSetup()
+            runCurrent()
+            assertTrue(model.state.value.hasSavedCredential)
+            model.savePrivateSource()
+            runCurrent()
+            assertEquals("saving the same address with no password typed keeps the credential",
+                "rain-gates", secrets.saved[privateCanonical]?.password)
+            model.startCacheSetup()
+            runCurrent()
+            model.clearCredential()
+            runCurrent()
+            assertNull(secrets.saved[privateCanonical])
+            assertFalse(model.state.value.hasSavedCredential)
+        }
+    }
+
+    @Test
+    fun `switching back to the hosted source retires the private source's weather`() {
+        val (gate, secrets) = privateGate("rain-gates")
+        val fake = Fake()
+        fake.status = """{"installed":true,"usable":true,"ageSeconds":60,"base":"$privateCanonical"}"""
+        viewModel(fake, gate, secrets) { model, _ ->
+            runCurrent()
+            assertNotNull("the saved source reports its own snapshot", model.state.value.snapshot)
+            withWindow(model)
+            model.evaluate()
+            runCurrent()
+            assertNotNull(model.state.value.result)
+            val weather = model.state.value.snapshotGeneration
+            fake.status = """{"installed":false}"""
+            model.confirmHosted()
+            runCurrent()
+            assertEquals(SettingsStore.KIND_HOSTED, gate.sourceKind)
+            assertEquals(WeatherSource.Hosted(SettingsStore.HOSTED_BASE), model.state.value.source)
+            assertNull("the private source's evaluation does not stand under the hosted one",
+                model.state.value.result)
+            assertTrue("the generation the private weather published under has moved",
+                model.state.value.snapshotGeneration > weather)
+            assertTrue("the hosted source is asked for its own status",
+                fake.calls.last { it.startsWith("status(") }.contains(SettingsStore.HOSTED_BASE))
+        }
+    }
+
+    @Test
+    fun `the hosted address cannot be saved as a private source under any spelling`() {
+        val fake = Fake()
+        val gate = Gate(hostedConfirmed = true)
+        viewModel(fake, gate, Secrets()) { model, _ ->
+            model.startCacheSetup()
+            for (spelling in listOf(
+                "https://cache.rainvector.org/",
+                "https://cache.rainvector.org:443/",
+                "https://cache.rainvector.org:0443/",
+            )) {
+                fake.validate = """{"ok":true,"canonical":"$spelling"}"""
+                model.savePrivateSource()
+                runCurrent()
+                assertTrue("the screen says what to press instead, for $spelling",
+                    model.state.value.error!!.contains("hosted cache"))
+            }
+            assertEquals(SettingsStore.KIND_HOSTED, gate.sourceKind)
+            assertEquals("", gate.cacheBase)
+            assertTrue(model.state.value.source is WeatherSource.Hosted)
+            assertFalse("nothing was dialed for it", fake.calls.any { it.startsWith("test(") })
+        }
+    }
+
+    @Test
+    fun `testing the hosted address from the editor asks nothing of it`() {
+        val fake = Fake()
+        fake.validate = """{"ok":true,"canonical":"https://cache.rainvector.org:0443/"}"""
+        viewModel(fake, Gate(hostedConfirmed = true), Secrets()) { model, _ ->
+            model.startCacheSetup()
+            model.setDraftBase("https://cache.rainvector.org")
+            runCurrent()
+            model.testConnection()
+            runCurrent()
+            val done = model.state.value.connection as ConnectionState.Done
+            assertEquals("failed", done.status)
+            assertEquals("address", done.kind)
+            assertTrue(done.message!!.contains("hosted cache"))
+            assertFalse("the hosted service received no test", fake.calls.any { it.startsWith("test(") })
+        }
+    }
+
+    @Test
+    fun `changing the address retires the password typed for the old one`() {
+        val fake = Fake()
+        viewModel(fake, Gate(hostedConfirmed = true), Secrets()) { model, _ ->
+            model.startCacheSetup()
+            model.setDraftBase("https://first.example/")
+            model.setDraftUser("cyclist")
+            model.setDraftPassword("secret-one")
+            runCurrent()
+            model.setDraftBase("https://second.example/")
+            runCurrent()
+            model.testConnection()
+            runCurrent()
+            val asked = fake.calls.last { it.startsWith("test(") }
+            assertTrue("the test asks the address on screen", asked.contains("second.example"))
+            assertFalse("a password typed for another address never travels", asked.contains("secret-one"))
+        }
+    }
+
+    @Test
+    fun `testing an empty address answers its kind without dialing`() {
+        val fake = Fake()
+        viewModel(fake, Gate(hostedConfirmed = true), Secrets()) { model, _ ->
+            model.startCacheSetup()
+            runCurrent()
+            model.testConnection()
+            runCurrent()
+            val done = model.state.value.connection as ConnectionState.Done
+            assertEquals("failed", done.status)
+            assertEquals("address", done.kind)
+            assertTrue("an empty field reaches neither the validator nor the network",
+                fake.calls.none { it.startsWith("test(") || it.startsWith("validate(") })
         }
     }
 }

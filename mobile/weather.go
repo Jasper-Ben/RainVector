@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
@@ -51,19 +53,30 @@ func decodeRequest(raw string, into any) error {
 
 // RefreshFromCache asks one cache — always an HTTPS address the traveler
 // typed or confirmed, never a default dial — whether it has a newer forecast
-// and installs one that proves itself. This is the binding's only function
-// that reaches the network, and the app calls it only as the result of an
-// explicit refresh action (DESIGN.md 4.3; issue #14 criterion 1 and 3).
+// and installs one that proves itself. This is one of the binding's two
+// functions that reach the network — the other is TestCache — and the app
+// calls them only as the result of an explicit refresh or connection-test
+// action (DESIGN.md 4.3; issue #14 criterion 1 and 3).
+//
+// A private cache whose front door asks for a user is answered with the
+// optional credential given beside this one address; the protocol client
+// offers it to no other host, which is what keeps a traveler's password
+// from walking into a stranger's cache (DESIGN.md 4.3; issue #1 story 36,
+// issue #17 criterion 2).
 //
 // The answer is a status, not an exception, for every way a refresh can end:
 // "refreshed", "current" or "keeping" beside what the machine now holds, or
 // "failed" beside the kind of failure and what the failure left untouched.
 // A failure never changes the selection and never moves the age (issue #1
-// stories 40 and 41).
+// stories 40 and 41). What the answer calls installed is what this cache's
+// own record names: a snapshot another cache left in the same directory is
+// stated as a note, never as this source's weather (issue #17 criterion 3).
 func RefreshFromCache(request string) (string, error) {
 	var req struct {
-		Base string `json:"base"`
-		Dir  string `json:"dir"`
+		Base     string `json:"base"`
+		Dir      string `json:"dir"`
+		User     string `json:"user"`
+		Password string `json:"password"`
 	}
 	if err := decodeRequest(request, &req); err != nil {
 		return "", err
@@ -71,7 +84,7 @@ func RefreshFromCache(request string) (string, error) {
 	if req.Base == "" || req.Dir == "" {
 		return "", errors.New("a refresh names the cache base to ask and the directory to install into")
 	}
-	client, err := protocol.NewClient(req.Base, protocol.Credential{})
+	client, err := protocol.NewClient(req.Base, protocol.Credential{User: req.User, Password: req.Password})
 	if err != nil {
 		return answer(map[string]any{
 			"status":  "failed",
@@ -80,34 +93,56 @@ func RefreshFromCache(request string) (string, error) {
 		}), nil
 	}
 	result, err := cacheclient.Refresh(context.Background(), client, req.Dir)
+	out := map[string]any{}
 	if err != nil {
-		out := map[string]any{
-			"status":  "failed",
-			"kind":    failureKind(err),
-			"message": err.Error(),
-		}
-		if result.State.File != "" {
-			out["installed"] = stateObject(result.State)
-		}
-		appendNotes(out, result.Notes)
-		return answer(out), nil
+		out["status"] = "failed"
+		out["kind"] = failureKind(err)
+		out["message"] = err.Error()
+	} else {
+		out["status"] = result.Verb
 	}
-	out := map[string]any{"status": result.Verb}
-	if result.State.File != "" {
-		out["snapshot"] = stateObject(result.State)
-	}
+	reportRefreshState(out, client.Base.String(), result.State)
 	appendNotes(out, result.Notes)
 	return answer(out), nil
 }
 
-// SnapshotStatus says what the machine holds for a directory, without asking
-// anybody anything: the installed snapshot's reference time and age, whether
-// that age passes the freshness limit, the predicted and measured spans, the
-// provenance, and which cache it came from. An empty directory says
-// installed=false — an absence, never a zero-rain forecast.
+// reportRefreshState says what a refresh leaves the machine holding, and only
+// ever from the record of the cache that was asked. A Result can describe a
+// snapshot some other endpoint delivered — the rollback floor counts every
+// record in the directory, and a "keeping" may name the freshest file no
+// matter whose it is — and in a self-hosted mode that promises no hosted
+// substitute, an answer that dressed that file up as this source's weather
+// would be the substitution the traveler was told cannot happen
+// (issue #1 story 40; issue #17 criterion 3).
+func reportRefreshState(out map[string]any, base string, state cacheclient.State) {
+	if state.File == "" {
+		return
+	}
+	if state.Base != base {
+		appendNotes(out, []string{fmt.Sprintf(
+			"the newest snapshot this directory keeps came from %s, not from the cache you selected", state.Base)})
+		return
+	}
+	key := "snapshot"
+	if out["status"] == "failed" {
+		key = "installed"
+	}
+	out[key] = stateObject(state)
+}
+
+// SnapshotStatus says what the machine holds for one weather source in a
+// directory, without asking anybody anything: the installed snapshot's
+// reference time and age, whether that age passes the freshness limit, the
+// predicted and measured spans, the provenance, and which cache it came
+// from. The base names the source the answer is about, and the answer is
+// read from that source's record alone — a directory that holds another
+// operator's forecast says nothing is installed for this one, because the
+// traveler's source was never asked for it (issue #1 story 40; issue #17
+// criterion 3).
 func SnapshotStatus(request string) (string, error) {
 	var req struct {
 		Dir               string `json:"dir"`
+		Base              string `json:"base"`
 		Now               string `json:"now"`
 		StaleAfterSeconds int64  `json:"staleAfterSeconds"`
 	}
@@ -117,6 +152,10 @@ func SnapshotStatus(request string) (string, error) {
 	if req.Dir == "" {
 		return "", errors.New("a status asks about a directory")
 	}
+	base, err := canonicalBase(req.Base)
+	if err != nil {
+		return "", fmt.Errorf("base: %w", err)
+	}
 	now, err := parseInstant(req.Now, time.Now())
 	if err != nil {
 		return "", fmt.Errorf("now: %w", err)
@@ -125,7 +164,7 @@ func SnapshotStatus(request string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out := snapshotStatus(req.Dir, now, staleAfter)
+	out := snapshotStatus(req.Dir, base, now, staleAfter)
 	// The limit the answer was judged against travels with it, so a screen
 	// that recomputes the age against its own clock calls stale and fresh
 	// by the same rule the binding used.
@@ -133,13 +172,13 @@ func SnapshotStatus(request string) (string, error) {
 	return answer(out), nil
 }
 
-// snapshotStatus reads the directory's own record and the payload it names.
-// Nothing here answers about a snapshot from a listing: the payload itself
-// carries the spans, the provenance and the reference time (#9's rule, that
-// a payload says what a forecast is).
-func snapshotStatus(dir string, now time.Time, staleAfter time.Duration) map[string]any {
+// snapshotStatus reads the record one source has in this directory and the
+// payload that record names. Nothing here answers about a snapshot from a
+// listing: the payload itself carries the spans, the provenance and the
+// reference time (#9's rule, that a payload says what a forecast is).
+func snapshotStatus(dir, base string, now time.Time, staleAfter time.Duration) map[string]any {
 	book, _ := cacheclient.ReadBook(dir)
-	state := book.Answer()
+	state := book.Record(base)
 	if state.File == "" {
 		return map[string]any{"installed": false}
 	}
@@ -249,9 +288,41 @@ func failureKind(err error) string {
 }
 
 func appendNotes(out map[string]any, notes []string) {
-	if len(notes) > 0 {
-		out["notes"] = notes
+	if len(notes) == 0 {
+		return
 	}
+	if held, _ := out["notes"].([]string); len(held) > 0 {
+		out["notes"] = append(held, notes...)
+		return
+	}
+	out["notes"] = notes
+}
+
+// canonicalBase is the spelling a directory remembers an endpoint by: the
+// same reading protocol.Address gives a request, so two spellings of one
+// cache are one record and one credential (issue #1 story 40).
+func canonicalBase(raw string) (string, error) {
+	parsed, err := protocol.Address(raw)
+	if err != nil {
+		return "", err
+	}
+	// protocol.Address guards shape; these two guards guard dialability,
+	// which is what the settings field promises: an authority shaped like
+	// ":443" names no host to dial, and a port beyond 65535 ends no
+	// connection anywhere (issue #17 criterion 1 — validated locally,
+	// before saving).
+	host := parsed.Host
+	if h, port, err := net.SplitHostPort(parsed.Host); err == nil {
+		host = h
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("the cache address %s names a port outside the range 1-65535 that no TCP connection can reach", parsed.String())
+		}
+	}
+	if host == "" {
+		return "", fmt.Errorf("the cache address %s names no host", parsed.String())
+	}
+	return parsed.String(), nil
 }
 
 func answer(out map[string]any) string {

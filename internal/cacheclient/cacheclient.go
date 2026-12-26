@@ -196,7 +196,14 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, avoid ...
 	if note != "" {
 		notes = append(notes, note)
 	}
-	state := book.Record(base)
+	// The record this refresh reports with is this cache's own. Another
+	// cache's snapshot may still be in this directory, and its age is this
+	// machine's to honour — but its file is not this refresh's to call the
+	// installed one, and an answer that said otherwise would substitute one
+	// operator's forecast for another's the day the traveler switched
+	// (issue #1 stories 40 and 41; issue #17 criterion 3).
+	own := book.Record(base)
+	state := own
 	if state.File == "" {
 		state = book.Answer()
 		if state.Base != base {
@@ -210,6 +217,7 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, avoid ...
 				notes = append(notes, fmt.Sprintf("this directory also holds a snapshot from %s, which stays untouched", state.Base))
 			}
 			state.ETag = ""
+			own = State{}
 		}
 	}
 	// A record whose payload is gone, or is no longer the bytes it names, is not a
@@ -218,6 +226,7 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, avoid ...
 	if state.File != "" && !usable(dir, state) {
 		notes = append(notes, fmt.Sprintf("the recorded snapshot %s is not usable here", state.File))
 		state = State{}
+		own = State{}
 	}
 
 	region := snapshot.RegionKNMI
@@ -230,10 +239,10 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, avoid ...
 		// better informed than it is (DESIGN.md 6).
 		return Result{Verb: "current", State: state, Notes: notes, Reported: true}, nil
 	case err != nil:
-		if note := keptNote(dir, state); note != "" {
+		if note := keptNote(dir, own); note != "" {
 			notes = append(notes, note)
 		}
-		return Result{State: state, Notes: notes, Reported: true}, err
+		return Result{State: own, Notes: notes, Reported: true}, err
 	}
 
 	// Which forecast is newer is settled by what it is, not by when somebody
@@ -288,10 +297,10 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, avoid ...
 
 	next, err := install(ctx, client, dir, manifest, etag, book, avoid)
 	if err != nil {
-		if note := keptNote(dir, state); note != "" {
+		if note := keptNote(dir, own); note != "" {
 			notes = append(notes, note)
 		}
-		return Result{State: state, Notes: notes, Reported: true}, err
+		return Result{State: own, Notes: notes, Reported: true}, err
 	}
 	return Result{Verb: "refreshed", State: next, Notes: notes, Reported: true}, nil
 }

@@ -78,7 +78,7 @@ func TestRefreshFailureDoesNotChangeTheSelection(t *testing.T) {
 // on the disk already.
 func TestSnapshotStatusReportsAgeProvenanceAndSpans(t *testing.T) {
 	dir := t.TempDir()
-	out, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": dir}))
+	out, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": dir, "base": anAddress}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestSnapshotStatusReportsAgeProvenanceAndSpans(t *testing.T) {
 	refresh(t, cache.address(), dir)
 
 	out, err = SnapshotStatus(requestJSON(t, map[string]any{
-		"dir": dir, "now": "2026-12-13T06:30:00Z", "staleAfterSeconds": 900,
+		"dir": dir, "base": cache.address(), "now": "2026-12-13T06:30:00Z", "staleAfterSeconds": 900,
 	}))
 	if err != nil {
 		t.Fatal(err)

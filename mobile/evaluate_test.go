@@ -20,6 +20,15 @@ const straightGPX = `<?xml version="1.0"?>
   </trkseg></trk>
 </gpx>`
 
+// fixtureBase is the address installFixture refreshed from — the source the
+// installed snapshot belongs to, which every read of that directory is now
+// asked about by name (issue #17 criterion 3).
+var fixtureBase string
+
+// anAddress names a cache no test ever serves: a read of it must answer from
+// its record alone, which is to say from nothing.
+const anAddress = "https://cache.invalid/"
+
 // installFixture refreshes one directory from a published fixture cache and
 // closes the cache, so every later claim is a claim about the machine and not
 // about the network.
@@ -31,6 +40,7 @@ func installFixture(t *testing.T) string {
 	if answer["status"] != "refreshed" {
 		t.Fatalf("installing the fixture: %v", answer)
 	}
+	fixtureBase = cache.address()
 	return dir
 }
 
@@ -39,6 +49,9 @@ func evaluate(t *testing.T, fields map[string]any) map[string]any {
 	route, err := BuildTimedRoute([]byte(straightGPX), 1, 15, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, named := fields["base"]; !named {
+		fields["base"] = fixtureBase
 	}
 	fields["timedRoute"] = json.RawMessage(route)
 	out, err := EvaluateTrip(requestJSON(t, fields))
@@ -172,10 +185,10 @@ func TestEvaluateTripRefusesBadAsks(t *testing.T) {
 		request map[string]any
 		want    string
 	}{
-		{"unknown field", map[string]any{"timedRoute": json.RawMessage(route), "dir": ".", "departure": referenceTime, "coalesce": true}, "request"},
-		{"no departure", map[string]any{"timedRoute": json.RawMessage(route), "dir": "."}, "departure"},
-		{"negative sample interval", map[string]any{"timedRoute": json.RawMessage(route), "dir": ".", "departure": referenceTime, "sampleIntervalSeconds": -3}, "positive"},
-		{"negative wet threshold", map[string]any{"timedRoute": json.RawMessage(route), "dir": ".", "departure": referenceTime, "wetThresholdMMPerHour": -1}, "rate"},
+		{"unknown field", map[string]any{"timedRoute": json.RawMessage(route), "dir": ".", "base": anAddress, "departure": referenceTime, "coalesce": true}, "request"},
+		{"no departure", map[string]any{"timedRoute": json.RawMessage(route), "dir": ".", "base": anAddress}, "departure"},
+		{"negative sample interval", map[string]any{"timedRoute": json.RawMessage(route), "dir": ".", "base": anAddress, "departure": referenceTime, "sampleIntervalSeconds": -3}, "positive"},
+		{"negative wet threshold", map[string]any{"timedRoute": json.RawMessage(route), "dir": ".", "base": anAddress, "departure": referenceTime, "wetThresholdMMPerHour": -1}, "rate"},
 	}
 	for _, one := range cases {
 		if _, err := EvaluateTrip(requestJSON(t, one.request)); err == nil {

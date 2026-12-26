@@ -284,12 +284,19 @@ Two of the three shells still need something a shell cannot install:
 The Android app evaluates trips with the same Go module the CLI uses: the
 bindings in [`mobile/`](mobile/) are generated into an AAR by `gomobile` from
 this checkout, never shipped as a prebuilt binary, and the Kotlin UI in
-[`android/`](android/) is a thin adapter over ten binding calls. The preview
-talks to a hosted-style cache only, and only when you press Refresh —
-importing a GPX, choosing its segment and timing, evaluating a trip,
-comparing a departure window, and saving, listing, reopening and deleting
-saved routes make no network requests at all, and a self-test in the binding
-suite repeats that claim in a process with no route to anywhere. Saved routes
+[`android/`](android/) is a thin adapter over twelve binding calls. The app
+reaches a hosted-style cache, or — configured in the app itself, no custom
+build needed — a self-hosted cache at an HTTPS address you type, and it reaches
+either one only when you press Refresh or Test connection: importing a GPX,
+choosing its segment and timing, evaluating a trip, comparing a departure
+window, and saving, listing, reopening and deleting saved routes make no
+network requests at all, and self-tests in the binding suite repeat those
+claims in a process with no route to anywhere. A self-hosted cache's Basic Auth
+credential is scoped to the address it was saved for, kept under the Android
+Keystore in a file outside every backup set, and offered to no other host.
+Weather caches stay apart per source: a snapshot one cache delivered is
+never an answer another source gives, and switching sources changes the
+forecast on screen only by refreshing from the cache you chose. Saved routes
 are kept app-privately on the device, outside cloud backup, beside — and
 independent of — the weather cache: saving a route stores its segment and
 clock, never a departure, and deleting one leaves the original GPX and the
@@ -317,9 +324,9 @@ its four ABIs was linked from. A device is not needed to build;
 [`tools/knmi-android-verify.sh`](tools/knmi-android-verify.sh) is what needs
 one, and it needs an authorized API 30 or newer target, whose NDK requirement
 differs by ABI ([the verification note](docs/feasibility/knmi-android-verification.md)
-says which). Direct and self-hosted weather sources arrive with their
-own tickets ([#17, #18](https://github.com/Jasper-Ben/RainVector/issues/17));
-this preview labels itself cache-only.
+says which). Direct access with a personal KNMI key arrives with
+[#18](https://github.com/Jasper-Ben/RainVector/issues/18); this preview
+labels itself cache-only — hosted or self-hosted weather, no provider keys.
 
 ## Project links
 

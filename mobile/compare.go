@@ -44,6 +44,7 @@ func CompareDepartures(request string) (string, error) {
 	var req struct {
 		TimedRoute json.RawMessage `json:"timedRoute"`
 		Dir        string          `json:"dir"`
+		Base       string          `json:"base"`
 		Earliest   string          `json:"earliest"`
 		Latest     string          `json:"latest"`
 		Now        string          `json:"now"`
@@ -109,8 +110,12 @@ func CompareDepartures(request string) (string, error) {
 		return "", err
 	}
 
+	base, err := canonicalBase(req.Base)
+	if err != nil {
+		return "", fmt.Errorf("base: %w", err)
+	}
 	book, _ := cacheclient.ReadBook(req.Dir)
-	state := book.Answer()
+	state := book.Record(base)
 	if state.File == "" {
 		return answer(map[string]any{"installed": false}), nil
 	}

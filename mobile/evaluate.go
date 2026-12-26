@@ -29,6 +29,7 @@ func EvaluateTrip(request string) (string, error) {
 	var req struct {
 		TimedRoute            json.RawMessage `json:"timedRoute"`
 		Dir                   string          `json:"dir"`
+		Base                  string          `json:"base"`
 		Departure             string          `json:"departure"`
 		Now                   string          `json:"now"`
 		WetThresholdMMPerHour float64         `json:"wetThresholdMMPerHour"`
@@ -44,6 +45,15 @@ func EvaluateTrip(request string) (string, error) {
 	}
 	if req.Dir == "" {
 		return "", errors.New("an evaluation names the directory holding the installed forecast")
+	}
+	// The answer is read from the selected source's record alone: a trip
+	// evaluated after switching caches describes the weather the selected
+	// cache delivered, or it says there is none — never whichever snapshot
+	// a previous source happened to have left in the same directory
+	// (issue #1 story 40; issue #17 criterion 3).
+	base, err := canonicalBase(req.Base)
+	if err != nil {
+		return "", fmt.Errorf("base: %w", err)
 	}
 	if req.Departure == "" {
 		return "", errors.New("departure: an evaluation names when the trip starts")
@@ -75,7 +85,7 @@ func EvaluateTrip(request string) (string, error) {
 	}
 
 	book, _ := cacheclient.ReadBook(req.Dir)
-	state := book.Answer()
+	state := book.Record(base)
 	if state.File == "" {
 		return answer(map[string]any{"installed": false}), nil
 	}

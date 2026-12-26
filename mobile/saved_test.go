@@ -238,6 +238,7 @@ func saveAndDeleteWithoutANetwork(t *testing.T, store, gpxPath, weather, address
 	out, err = EvaluateTrip(requestJSON(t, map[string]any{
 		"timedRoute": json.RawMessage(timed),
 		"dir":        weather,
+		"base":       address,
 		"departure":  "2026-12-13T06:00:00Z",
 		"now":        "2026-12-13T06:00:00Z",
 	}))
@@ -301,7 +302,7 @@ func TestSavedRoutesAreIndependentOfTheWeatherSource(t *testing.T) {
 	if err := os.RemoveAll(weather); err != nil {
 		t.Fatal(err)
 	}
-	statusRaw, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": weather}))
+	statusRaw, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": weather, "base": cache.address()}))
 	if err != nil {
 		t.Fatalf("SnapshotStatus after clearing the weather: %v", err)
 	}

@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,9 +50,19 @@ class MainActivity : ComponentActivity() {
         // clearing (issue #16 criterion 3). filesDir is app-private, and the
         // manifest keeps all of it out of cloud backup (DESIGN.md 7.1).
         val routes = File(filesDir, "saved-routes").also { it.mkdirs() }
+        // Private-cache credentials are kept by the Android Keystore behind
+        // a vault file that lives outside every backup set: no cloud sync,
+        // no device-to-device transfer, no export carries a password off
+        // the device that was given it (issue #1 story 42; issue #17
+        // criterion 2).
+        val credentials = SecretVault(
+            File(noBackupFilesDir, "cache-credentials.bin"),
+            KeystoreCipherBox(),
+        )
         model = TripViewModel(
             backend = GoBackend(),
             gate = SettingsStore(applicationContext),
+            secrets = credentials,
             weatherDir = dir.absolutePath,
             routesDir = routes.absolutePath,
             scope = scope,
@@ -134,7 +145,18 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
     }
 
     if (!state.confirmed) {
-        ConfirmPage(state.hostedBase, onConfirm = model::confirmHosted)
+        ConfirmPage(
+            state = state,
+            onConfirm = model::confirmHosted,
+            onSetUpPrivate = model::startCacheSetup,
+            onCancelPrivate = model::cancelCacheSetup,
+            onBase = model::setDraftBase,
+            onUser = model::setDraftUser,
+            onPassword = model::setDraftPassword,
+            onTest = model::testConnection,
+            onSave = model::savePrivateSource,
+            onClearCredential = model::clearCredential,
+        )
         return
     }
 
@@ -151,7 +173,20 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                 Text(it, Modifier.padding(12.dp))
             }
         }
-        SnapshotCard(state, onRefresh = model::refresh)
+        SnapshotCard(state, onRefresh = model::refresh, onChangeSource = model::startCacheSetup)
+        if (state.editingSource) {
+            SourceEditor(
+                state = state,
+                onBase = model::setDraftBase,
+                onUser = model::setDraftUser,
+                onPassword = model::setDraftPassword,
+                onTest = model::testConnection,
+                onSave = model::savePrivateSource,
+                onCancel = model::cancelCacheSetup,
+                onClearCredential = model::clearCredential,
+                onChooseHosted = model::confirmHosted,
+            )
+        }
         RouteCard(state, onPick = { picker.launch(arrayOf("*/*")) }, onSelect = model::selectSegment,
             onSpeed = model::setSpeed, onRecorded = model::setUseRecorded)
         SavedRoutesCard(state, onName = model::setSavedName, onSave = model::saveRoute,
@@ -181,7 +216,18 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
 }
 
 @Composable
-fun ConfirmPage(base: String, onConfirm: () -> Unit) {
+fun ConfirmPage(
+    state: UiState,
+    onConfirm: () -> Unit,
+    onSetUpPrivate: () -> Unit,
+    onCancelPrivate: () -> Unit,
+    onBase: (String) -> Unit,
+    onUser: (String) -> Unit,
+    onPassword: (String) -> Unit,
+    onTest: () -> Unit,
+    onSave: () -> Unit,
+    onClearCredential: () -> Unit,
+) {
     Column(
         Modifier.padding(24.dp).fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -190,26 +236,128 @@ fun ConfirmPage(base: String, onConfirm: () -> Unit) {
         Text(
             "RainVector evaluates trips entirely on this device. A forecast only arrives when you " +
                 "press Refresh, and the request says nothing about any route, departure or position. " +
-                "Until you confirm, this app contacts nothing at all."
+                "Until you choose, this app contacts nothing at all."
         )
-        Text("Hosted cache: $base", fontWeight = FontWeight.Bold)
+        Text("Hosted cache: ${state.hostedBase}", fontWeight = FontWeight.Bold)
         Text(
             "The hosted cache redistributes KNMI forecasts (CC BY 4.0) and never receives travel " +
-                "plans. A cache of your own can be configured in a later version."
+                "plans. You can run or use a RainVector-compatible cache of your own instead; " +
+                "nothing you type here is contacted until you test or refresh it."
         )
         Button(onClick = onConfirm) { Text("Use the hosted cache") }
+        OutlinedButton(onClick = onSetUpPrivate) { Text("Use a cache of my own") }
+        if (state.editingSource) {
+            SourceEditor(
+                state = state,
+                onBase = onBase,
+                onUser = onUser,
+                onPassword = onPassword,
+                onTest = onTest,
+                onSave = onSave,
+                onCancel = onCancelPrivate,
+                onClearCredential = onClearCredential,
+                onChooseHosted = onConfirm,
+            )
+        }
+    }
+}
+
+/**
+ * The self-hosted-cache editor (issue #17 criterion 1): an editable HTTPS
+ * address with port and path prefix, optional Basic Auth, and a connection
+ * test that says what a refresh would find. Editing validates locally —
+ * nothing here dials the typed address until Test or Refresh is pressed —
+ * and Save is the only act that changes the selected source, refusing
+ * outright when the address is not one.
+ */
+@Composable
+fun SourceEditor(
+    state: UiState,
+    onBase: (String) -> Unit,
+    onUser: (String) -> Unit,
+    onPassword: (String) -> Unit,
+    onTest: () -> Unit,
+    onSave: () -> Unit,
+    onCancel: () -> Unit,
+    onClearCredential: () -> Unit,
+    onChooseHosted: () -> Unit,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Your own cache", style = MaterialTheme.typography.titleMedium)
+            // The way back to the hosted cache lives here as well as on
+            // the first screen: a source is changeable at any time, and
+            // whoever is editing a self-hosted address is the person most
+            // likely to want it (DESIGN.md 4.3.1; issue #1 story 18).
+            TextButton(onClick = onChooseHosted) { Text("Use the RainVector cache instead") }
+            OutlinedTextField(
+                value = state.draftBase,
+                onValueChange = onBase,
+                label = { Text("Cache address (https://host:port/prefix)") },
+                singleLine = true,
+                isError = state.draftProblem != null,
+                supportingText = state.draftProblem?.let { { Text(it) } },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = state.draftUser,
+                onValueChange = onUser,
+                label = { Text("User (optional)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = state.draftPassword,
+                onValueChange = onPassword,
+                label = {
+                    Text(if (state.hasSavedCredential) "Replace password (blank keeps the saved one)"
+                    else "Password (optional)")
+                },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (state.hasSavedCredential) {
+                TextButton(onClick = onClearCredential) { Text("Delete the saved credential") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onTest, enabled = state.connection != ConnectionState.Running) {
+                    Text("Test connection")
+                }
+                Button(onClick = onSave, enabled = state.validatedDraftBase != null) { Text("Save & use") }
+                TextButton(onClick = onCancel) { Text("Cancel") }
+            }
+            when (val connection = state.connection) {
+                ConnectionState.Running -> CircularProgressIndicator(Modifier.size(20.dp))
+                is ConnectionState.Done -> when (connection.status) {
+                    "ok" -> {
+                        Text("Reachable, speaks protocol ${connection.message ?: "?"} — serves ${connection.forecasts.joinToString()}",
+                            color = MaterialTheme.colorScheme.primary)
+                    }
+                    else -> Text("Would not refresh here (${connection.kind ?: "?"}): ${connection.message ?: ""}",
+                        color = MaterialTheme.colorScheme.error)
+                }
+                else -> {}
+            }
+        }
     }
 }
 
 @Composable
-fun SnapshotCard(state: UiState, onRefresh: () -> Unit) {
+fun SnapshotCard(state: UiState, onRefresh: () -> Unit, onChangeSource: () -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("Weather source", style = MaterialTheme.typography.titleMedium)
             val snapshot = state.snapshot
+            when (val source = state.source) {
+                is WeatherSource.Hosted -> Text("Hosted cache: ${source.base}")
+                is WeatherSource.SelfHosted -> Text("Your cache: ${source.base}")
+            }
+            TextButton(onClick = onChangeSource) { Text("Change weather source") }
             when {
                 snapshot == null -> Text("Reading local weather…")
-                !snapshot.installed -> Text("No forecast installed yet. Refreshing downloads one for offline use.")
+                !snapshot.installed -> Text("No forecast installed from this source yet. Refreshing downloads one for offline use.")
                 !snapshot.usable -> Text("The installed snapshot cannot be read (${snapshot.reason ?: "?"}). Refresh again.")
                 else -> {
                     val (age, stale) = liveAge(snapshot, nowTick())
@@ -578,12 +726,15 @@ fun stretchLine(stretch: Stretch): String {
 fun refreshLine(done: RefreshState.Done): String = when (done.status) {
     "refreshed" -> "Refreshed with a newer forecast."
     "current" -> "Already current — nothing newer at the cache."
-    "keeping" -> "Keeping the installed forecast (the cache offered an older one)."
+    // Neutral about whose file is kept: the binding suppresses a snapshot
+    // belonging to another cache and says so in a note, so this line must
+    // not promise one the chosen cache has (issue #17 criterion 3).
+    "keeping" -> "Nothing newer was accepted; what was installed before still stands."
     "failed" -> "Refresh failed: " + when (done.kind) {
         "unavailable" -> "nothing answered at the cache address."
         "unknown-host" -> "the cache name did not resolve."
         "untrusted" -> "the cache certificate is not one this device trusts."
-        "unauthorized" -> "the cache refused this device; a later version can supply its credential."
+        "unauthorized" -> "the cache refused the credential saved for this address; check the user and password it was given."
         "incompatible" -> "the cache speaks a protocol this build does not."
         "digest", "too-large" -> "the cache's bytes were not what it promised."
         "address" -> "the configured address is not one a cache may have."

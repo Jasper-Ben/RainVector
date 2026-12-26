@@ -7,8 +7,10 @@
 // client — so an answer on a phone is computed by exactly the code that is
 // tested on a desktop, and nothing in a route-and-evaluate path — including a
 // comparison of a whole departure window — opens a socket: weather arrives
-// only through RefreshFromCache, an action the traveler takes deliberately
-// (DESIGN.md 4.3; issue #1 stories 29 to 31, issue #15 criterion 4).
+// only through RefreshFromCache and a connectivity question is asked only
+// through TestCache, each an action the traveler takes deliberately
+// (DESIGN.md 4.3; issue #1 stories 29 to 31, issue #15 criterion 4,
+// issue #17 criterion 1).
 //
 // Values that are richer than a primitive travel as JSON strings, which the
 // app round-trips through the boundary unexamined. Times are RFC 3339 with
@@ -16,10 +18,11 @@
 // number that crosses this boundary never comes back differently from what it
 // was.
 //
-// The eight calls whose inputs are richer than primitives — EvaluateTrip,
-// CompareDepartures, SnapshotStatus, RefreshFromCache, and the four
-// saved-route calls SaveRoute, ListSavedRoutes, OpenSavedRoute and
-// DeleteSavedRoute — take one JSON request and return one whole JSON answer;
+// The ten calls whose inputs are themselves JSON — EvaluateTrip,
+// CompareDepartures, SnapshotStatus, RefreshFromCache, ValidateCacheAddress,
+// TestCache, and the four saved-route calls SaveRoute, ListSavedRoutes,
+// OpenSavedRoute and DeleteSavedRoute — take one JSON request and return
+// one whole JSON answer;
 // a request name the function does not know is an
 // immediate error, so a UI and a binding that drift apart fail at the call
 // rather than evaluating with a silently defaulted field. InspectGPX takes
@@ -31,7 +34,8 @@
 // no weather source among them (issue #16). gomobile hands no
 // cancellable context across this boundary: every call runs synchronously to
 // completion on the caller's thread (the app calls from a worker), and no
-// call waits on anything slower than local disk — RefreshFromCache alone
-// touches the network, bounded by its own HTTP timeouts, never by a
-// cancellation the app must remember to honour.
+// call waits on anything slower than local disk — RefreshFromCache and
+// TestCache alone touch the network, each on an explicit traveler action
+// and bounded by its own HTTP timeouts, never by a cancellation the app
+// must remember to honour (issue #17).
 package mobile

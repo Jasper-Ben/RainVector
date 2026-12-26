@@ -16,15 +16,35 @@ import java.time.Instant
 
 /**
  * The screen's whole world: an imported file's segments, the traveler's
- * timing choice, what the machine holds of weather, one trip's answer, one
- * window's comparison of it, and the routes this device has chosen to keep.
- * The rules of what any of it means live in the Go core; this class only
- * moves state and names the ten binding calls.
+ * timing choice, the chosen weather source and the draft of a self-hosted one,
+ * what the machine holds of weather, one trip's answer, one window's
+ * comparison of it, and the routes this device has chosen to keep. The
+ * rules of what any of it means live in the Go core; this class only moves
+ * state and names the twelve binding calls.
  */
 sealed class RefreshState {
     data object Idle : RefreshState()
     data object Running : RefreshState()
     data class Done(val status: String, val kind: String?, val message: String?, val notes: List<String>) : RefreshState()
+}
+
+/**
+ * The source this device is allowed to contact — the one the traveler
+ * confirmed or saved, never a guess. An edited draft is not a source
+ * (issue #17 criterion 1): refresh, status and evaluation name this, never
+ * whatever is typed but unsaved.
+ */
+sealed class WeatherSource(val base: String) {
+    data class Hosted(val address: String) : WeatherSource(address)
+    data class SelfHosted(val address: String) : WeatherSource(address)
+}
+
+/** The result of testing an endpoint, stated apart from the refresh panel's
+ *  because a test changes nothing and a refresh might (issue #1 story 41). */
+sealed class ConnectionState {
+    data object Idle : ConnectionState()
+    data object Running : ConnectionState()
+    data class Done(val status: String, val kind: String?, val message: String?, val forecasts: List<String>) : ConnectionState()
 }
 
 data class UiState(
@@ -42,6 +62,21 @@ data class UiState(
     // comparison publishes only while both stand where it left them.
     val snapshotGeneration: Long = 0,
     val hostedBase: String = SettingsStore.HOSTED_BASE,
+    // The source every weather call names, and the editor's draft of a
+    // private one. The draft cannot send a refresh: only saving moves the
+    // source beneath it (issue #17 criterion 1). A password never rests in
+    // the state: draftPassword lives only between the field and the next
+    // save, and saved credentials are read from the vault only inside the
+    // call that offers them (issue #1 story 42).
+    val source: WeatherSource = WeatherSource.Hosted(SettingsStore.HOSTED_BASE),
+    val editingSource: Boolean = false,
+    val draftBase: String = "",
+    val validatedDraftBase: String? = null,
+    val draftProblem: String? = null,
+    val draftUser: String = "",
+    val draftPassword: String = "",
+    val hasSavedCredential: Boolean = false,
+    val connection: ConnectionState = ConnectionState.Idle,
     val segments: List<SegmentInfo>? = null,
     val selectedSegment: Long = 0,
     val speedKMH: Double = 15.0,
@@ -202,6 +237,7 @@ data class TripResult(
 class TripViewModel(
     private val backend: RainvectorBackend,
     private val gate: ConfirmationGate,
+    private val secrets: CredentialStore,
     private val weatherDir: String,
     private val routesDir: String,
     private val scope: CoroutineScope,
@@ -232,8 +268,34 @@ class TripViewModel(
         inputGeneration = inputGeneration + 1,
     ).superseded()
 
-    private val _state = MutableStateFlow(UiState(confirmed = gate.hostedConfirmed))
+    // The saved choice, read once: which source the traveler left this
+    // device on yesterday is the source today's screen shows and today's
+    // calls name (issue #1 story 40).
+    private val savedSource: WeatherSource =
+        if (gate.sourceKind == SettingsStore.KIND_CACHE && gate.cacheBase.isNotBlank())
+            WeatherSource.SelfHosted(gate.cacheBase)
+        else
+            WeatherSource.Hosted(SettingsStore.HOSTED_BASE)
+
+    private val _state = MutableStateFlow(
+        UiState(
+            confirmed = gate.hostedConfirmed || savedSource is WeatherSource.SelfHosted,
+            source = savedSource,
+        ),
+    )
     val state: StateFlow<UiState> = _state
+
+    init {
+        // The vault answers for the chosen source's address before the
+        // editor ever opens, so "a credential is saved here" is true on
+        // screen rather than remembered optimistically (issue #1 story 36).
+        if (savedSource is WeatherSource.SelfHosted) {
+            scope.launch(io) {
+                val held = secrets.has(savedSource.base)
+                _state.update { if (it.source == savedSource) it.copy(hasSavedCredential = held) else it }
+            }
+        }
+    }
 
     init {
         refreshStatus()
@@ -324,19 +386,309 @@ class TripViewModel(
         mutate { it.copy(spacingMinutes = minutes.coerceAtLeast(1), comparison = null) }
     }
 
-    /** Confirming is the only thing that makes a network call possible. */
+    /** Confirming the hosted source is the only thing that makes a hosted
+     *  network call possible, and choosing it again is confirmation too. */
     fun confirmHosted() {
         gate.hostedConfirmed = true
-        _state.update { it.copy(confirmed = true) }
+        gate.sourceKind = SettingsStore.KIND_HOSTED
+        switchTo(WeatherSource.Hosted(SettingsStore.HOSTED_BASE))
+    }
+
+    /** Adopt a source, and retire everything that was the previous one's
+     *  weather: the shown snapshot, trip result and comparison go, and the
+     *  generation they were published under moves with them, so an answer
+     *  already on its way from the old source cannot publish into the new
+     *  one's screen either (DESIGN.md 4.3.1; issue #1 story 39 — neither
+     *  source's data answers for the other). Confirming the source that
+     *  already stands is not a change and retires nothing. */
+    private fun switchTo(source: WeatherSource) {
+        _state.update {
+            if (it.source == source) {
+                it.copy(confirmed = true, editingSource = false, draftPassword = "")
+            } else {
+                it.copy(
+                    confirmed = true,
+                    source = source,
+                    editingSource = false,
+                    draftPassword = "",
+                    snapshotGeneration = it.snapshotGeneration + 1,
+                    snapshot = null,
+                    result = null,
+                    comparison = null,
+                    refresh = RefreshState.Idle,
+                )
+            }
+        }
+        refreshStatus()
+    }
+
+    // --- The self-hosted cache: typed, tested, saved, or not at all. Editing
+    // the draft validates it locally and cannot move the selected source or
+    // contact the endpoint; only Save does either, and a Save that fails
+    // the address check leaves both standing where they were
+    // (issue #17 criterion 1; issue #1 stories 33 and 41).
+
+    /** Open the editor. It starts from what is saved, or empty. */
+    fun startCacheSetup() {
+        val current = _state.value.source
+        val base = (current as? WeatherSource.SelfHosted)?.base ?: ""
+        _state.update {
+            it.copy(
+                editingSource = true,
+                draftBase = base,
+                validatedDraftBase = base.takeIf { b -> b.isNotBlank() },
+                draftProblem = null,
+                draftUser = "",
+                draftPassword = "",
+                connection = ConnectionState.Idle,
+            )
+        }
+        if (base.isNotBlank()) {
+            scope.launch(io) {
+                val held = secrets.has(base)
+                _state.update { if (it.validatedDraftBase == base) it.copy(hasSavedCredential = held) else it }
+            }
+        }
+    }
+
+    /** Leave the editor. The draft password goes with leaving; the draft
+     *  address stays only as a draft — saved or discarded, never half. */
+    fun cancelCacheSetup() {
+        _state.update { it.copy(editingSource = false, draftPassword = "") }
+    }
+
+    fun setDraftBase(value: String) {
+        // Local validation, so a typo is red before a button is pressed,
+        // and the canonical form the save will use is settled before the
+        // traveler returns to the field (issue #17 criterion 1).
+        // A credential belongs to the address it was typed beside: change
+        // the address and the typed password retires with it, before it
+        // could be offered to a different front door (issue #1 story 38).
+        _state.update {
+            it.copy(draftBase = value, validatedDraftBase = null, draftProblem = null, draftPassword = "", connection = ConnectionState.Idle)
+        }
+        if (value.isBlank()) {
+            _state.update { it.copy(hasSavedCredential = false) }
+            return
+        }
+        scope.launch(io) {
+            val answer = JSONObject(backend.validateCacheAddress(JSONObject().put("base", value).toString()))
+            val canonical = if (answer.optBoolean("ok")) answer.optString("canonical") else null
+            // The vault is consulted here, on the io thread: whether this
+            // very address already holds a credential is what the password
+            // field promises about being left blank (issue #1 story 36).
+            val held = canonical != null && secrets.has(canonical)
+            _state.update {
+                if (it.draftBase != value) it
+                else if (canonical != null)
+                    it.copy(validatedDraftBase = canonical, draftProblem = null, hasSavedCredential = held)
+                else it.copy(draftProblem = answer.optString("error"), hasSavedCredential = false)
+            }
+        }
+    }
+
+    fun setDraftUser(value: String) {
+        _state.update { it.copy(draftUser = value) }
+    }
+
+    fun setDraftPassword(value: String) {
+        _state.update { it.copy(draftPassword = value) }
+    }
+
+    /** The explicit connection test: one catalog GET of the *draft*, with a
+     *  credential only if one was typed or is saved for that very address.
+     *  It changes no source, installs nothing, and forgets nothing —
+     *  a question, not a commitment (issue #1 stories 35 and 41). */
+    fun testConnection() {
+        // The whole draft is read once, here, before any suspension: what
+        // is tested is one moment's address, user and password together,
+        // never the address of one moment with the password of a later
+        // one — a credential follows only the address it was typed beside
+        // (issue #1 story 38; ADR 0004).
+        val draft = _state.value
+        val typed = draft.draftBase
+        val typedUser = draft.draftUser
+        val typedPassword = draft.draftPassword
+        _state.update { it.copy(connection = ConnectionState.Running, error = null) }
+        if (typed.isBlank()) {
+            // The button is never disabled for an empty field; the empty
+            // field itself is the answer, as the actionable kind the
+            // screen explains (issue #17 criterion 1).
+            _state.update {
+                it.copy(connection = ConnectionState.Done("failed", "address", "No cache address was given.", emptyList()))
+            }
+            return
+        }
+        scope.launch(io) {
+            val validated = try {
+                JSONObject(backend.validateCacheAddress(JSONObject().put("base", typed).toString()))
+            } catch (e: Exception) {
+                _state.update { if (it.draftBase != typed) it else it.copy(connection = failConnection(e)) }
+                return@launch
+            }
+            if (!validated.optBoolean("ok")) {
+                _state.update {
+                    if (it.draftBase != typed) it
+                    else it.copy(
+                        draftProblem = validated.optString("error"),
+                        connection = ConnectionState.Done("failed", "address", validated.optString("error"), emptyList()),
+                    )
+                }
+                return@launch
+            }
+            val canonical = validated.getString("canonical")
+            if (namesHostedCache(canonical)) {
+                // Asking the hosted service whether it is up is not a
+                // question the self-hosted editor exists to ask — the
+                // hosted cache is chosen, not tested (issue #1 story 37).
+                _state.update {
+                    if (it.draftBase != typed) it
+                    else it.copy(
+                        connection = ConnectionState.Done(
+                            "failed", "address",
+                            "That is the RainVector hosted cache. Leave this editor and press “Use the RainVector cache” to choose it.",
+                            emptyList(),
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val request = JSONObject().put("base", typed)
+            val credential = typedPassword.takeIf { it.isNotEmpty() }?.let { Credential(typedUser, it) }
+                ?: secrets.credential(canonical)
+            credential?.let { request.put("user", it.user).put("password", it.password) }
+            val answer = try {
+                JSONObject(backend.testCache(request.toString()))
+            } catch (e: Exception) {
+                _state.update { if (it.draftBase != typed) it else it.copy(connection = failConnection(e)) }
+                return@launch
+            }
+            val forecasts = answer.optJSONArray("forecasts").let { list ->
+                if (list == null) emptyList() else (0 until list.length()).map { one ->
+                    val entry = list.getJSONObject(one)
+                    "${entry.optString("provider")}/${entry.optString("region")}"
+                }
+            }
+            val connection = ConnectionState.Done(
+                status = answer.optString("status"),
+                kind = answer.optString("kind").ifEmpty { null },
+                // On an ok answer the message field carries the protocol
+                // version the catalog stated — what the traveler wants to
+                // see beside "reachable"; on a failed one it carries the
+                // reason the screen explains (issue #17 criterion 1).
+                message = if (answer.optString("status") == "ok") answer.optString("protocol")
+                else answer.optString("message").ifEmpty { null },
+                forecasts = forecasts,
+            )
+            _state.update { if (it.draftBase != typed) it else it.copy(connection = connection) }
+        }
+    }
+
+    /** Keep this address as the source. The credential is saved only if a
+     *  password was typed — an empty password field means "leave what is
+     *  saved for this address alone", not "delete it"; deletion is the
+     *  explicit button (issue #1 story 36). A rejected address saves
+     *  nothing and disturbs nothing (issue #1 story 41). */
+    fun savePrivateSource() {
+        // One moment's draft, captured before any suspension, exactly as
+        // for the test: the credential saved is the one typed beside this
+        // address (issue #1 story 38).
+        val draft = _state.value
+        val typed = draft.draftBase
+        val typedUser = draft.draftUser
+        val typedPassword = draft.draftPassword
+        scope.launch(io) {
+            val validated = try {
+                JSONObject(backend.validateCacheAddress(JSONObject().put("base", typed).toString()))
+            } catch (e: Exception) {
+                _state.update { if (it.draftBase != typed) it else it.copy(error = e.localizedMessage) }
+                return@launch
+            }
+            if (!validated.optBoolean("ok")) {
+                _state.update {
+                    if (it.draftBase != typed) it
+                    else it.copy(draftProblem = validated.optString("error"), error = "The cache address was not saved: ${validated.optString("error")}")
+                }
+                return@launch
+            }
+            val canonical = validated.getString("canonical")
+            if (namesHostedCache(canonical)) {
+                // The hosted cache is chosen, not typed. Saving it here
+                // would dress a hosted source in self-hosted mode's
+                // promises — issue #1 story 37 counts on those promises
+                // meaning what they say, whatever port spelling the
+                // address happens to use.
+                _state.update {
+                    if (it.draftBase != typed) it
+                    else it.copy(
+                        draftProblem = "That is the RainVector hosted cache.",
+                        error = "That address is the RainVector hosted cache. Choose “Use the RainVector cache” instead of saving it.",
+                    )
+                }
+                return@launch
+            }
+            if (typedPassword.isNotEmpty()) {
+                secrets.save(canonical, Credential(typedUser, typedPassword))
+            }
+            val held = if (typedPassword.isNotEmpty()) true else secrets.has(canonical)
+            gate.sourceKind = SettingsStore.KIND_CACHE
+            gate.cacheBase = canonical
+            _state.update {
+                if (it.draftBase != typed) it
+                else it.copy(validatedDraftBase = canonical, draftPassword = "", hasSavedCredential = held, error = null)
+            }
+            switchTo(WeatherSource.SelfHosted(canonical))
+        }
+    }
+
+    private fun failConnection(e: Exception): ConnectionState.Done =
+        ConnectionState.Done("failed", "other", e.localizedMessage ?: e.toString(), emptyList())
+
+    /** Whether a canonical address names the RainVector hosted cache under
+     *  any spelling — the default port, a trailing slash, host case are
+     *  spellings, not servers. The hosted cache is chosen from the list,
+     *  never typed into the self-hosted field (issue #1 story 37). */
+    private fun namesHostedCache(canonical: String): Boolean {
+        val withoutScheme = canonical.removePrefix("https://")
+        val authority = withoutScheme.substringBefore('/')
+        // The port is compared as a number, because ":0443" is one port
+        // under two spellings and a guard on characters would let the
+        // second one through.
+        val host = authority.substringBeforeLast(':', authority)
+        val port = authority.substringAfterLast(':', "")
+        val defaultPort = port.isEmpty() || port.toIntOrNull() == 443
+        val path = "/" + withoutScheme.substringAfter('/', "").trimEnd('/')
+        return defaultPort && host.equals(SettingsStore.HOSTED_BASE.removePrefix("https://"), ignoreCase = true) && path == "/"
+    }
+
+    /** Delete the saved credential for the address in the editor — replace
+     *  is saving a new password over it, delete is this (issue #1 story
+     *  36). The address itself and its weather stay. */
+    fun clearCredential() {
+        val base = _state.value.validatedDraftBase ?: return
+        scope.launch(io) {
+            secrets.clear(base)
+            _state.update { if (it.validatedDraftBase == base) it.copy(hasSavedCredential = false) else it }
+        }
     }
 
     /**
      * Refresh is its own action, never part of import, timing, or evaluation
-     * (issue #14 criterion 3). It is also the only path that can reach the
-     * network, and it refuses before confirming even if asked.
+     * (issue #14 criterion 3), and it asks the selected source and no
+     * other. A hosted source refuses before it is ever confirmed; a
+     * private one was chosen by typing and saving its own address, which
+     * is the confirmation that mode has. A credential travels only here,
+     * only for the address it was saved for, read from the Keystore vault
+     * at the moment of the call (issue #17 criterion 2; issue #1 stories
+     * 36 and 39).
      */
     fun refresh() {
-        if (!gate.hostedConfirmed) {
+        // Source and generation from one read: the answer may publish only
+        // while the source it asked is still the source the screen shows.
+        val current = _state.value
+        val source = current.source
+        val weather = current.snapshotGeneration
+        if (source is WeatherSource.Hosted && !gate.hostedConfirmed) {
             _state.update {
                 it.copy(error = "Confirm the weather source before refreshing; nothing is contacted before that.")
             }
@@ -345,16 +697,24 @@ class TripViewModel(
         _state.update { it.copy(refresh = RefreshState.Running, error = null) }
         scope.launch(io) {
             val request = JSONObject()
-                .put("base", _state.value.hostedBase)
+                .put("base", source.base)
                 .put("dir", weatherDir)
-                .toString()
+            if (source is WeatherSource.SelfHosted) {
+                secrets.credential(source.base)?.let {
+                    request.put("user", it.user).put("password", it.password)
+                }
+            }
             try {
-                val answer = JSONObject(backend.refreshFromCache(request))
+                val answer = JSONObject(backend.refreshFromCache(request.toString()))
                 val notes = answer.optJSONArray("notes").stringList()
                 val status = answer.optString("status")
                 val replaced = status == "refreshed"
                 _state.update {
-                    it.copy(
+                    // A source switch while this refresh was in flight moved
+                    // the weather generation: what the old source said is
+                    // then no answer for the new one (issue #1 story 39).
+                    if (it.snapshotGeneration != weather) it
+                    else it.copy(
                         refresh = RefreshState.Done(
                             status = status,
                             kind = answer.optString("kind").ifEmpty { null },
@@ -377,7 +737,9 @@ class TripViewModel(
                 }
                 refreshStatusNow()
             } catch (e: Exception) {
-                fail(e)
+                // An error says the same kind of thing an answer would: an
+                // old source's failure is no news after a switch.
+                _state.update { if (it.snapshotGeneration != weather) it else it.copy(error = e.message ?: e.javaClass.simpleName) }
             }
         }
     }
@@ -429,16 +791,21 @@ class TripViewModel(
             return
         }
         val mine = _state.updateAndGet { it.copy(inputGeneration = it.inputGeneration + 1) }.inputGeneration
-        val weather = _state.value.snapshotGeneration
+        // The snapshot generation rides in the same read as the source the
+        // request will name: one answer, one moment behind it, never an
+        // older source paired with a newer guard.
+        val weather = current.snapshotGeneration
         // The one test every publication of this call makes, answered or not.
-        // An answer that arrived after its inputs moved says nothing; and an
-        // answer standing for a comparison row says nothing once that
-        // comparison is gone, replaced, or aged into other weather — it would
-        // otherwise arrive as a member of a list it was never compared in.
+        // An answer that arrived after its inputs moved says nothing — and
+        // the weather it read counts as an input: a source switch moves the
+        // weather generation, so an evaluation of the old source's record
+        // cannot land under the new one (issue #1 story 39; issue #17
+        // criterion 3). An answer standing for a comparison row says nothing
+        // once that comparison is gone or replaced — it would otherwise
+        // arrive as a member of a list it was never compared in.
         val superseded = { state: UiState ->
-            state.inputGeneration != mine ||
-                (fromComparison != null &&
-                    (state.snapshotGeneration != weather || state.comparison?.stamp != fromComparison))
+            state.inputGeneration != mine || state.snapshotGeneration != weather ||
+                (fromComparison != null && state.comparison?.stamp != fromComparison)
         }
         scope.launch(io) {
             try {
@@ -446,6 +813,11 @@ class TripViewModel(
                 val request = JSONObject()
                     .put("timedRoute", JSONObject(timed))
                     .put("dir", weatherDir)
+                    // The evaluation reads the selected source's record and
+                    // no other's: after a switch this trip is either
+                    // answered from the new cache's weather or it says
+                    // there is none (issue #17 criterion 3).
+                    .put("base", current.source.base)
                     // Blank means now, resolved here: the binding takes only
                     // instants, never words (mobile.EvaluateTrip).
                     .put("departure", departure.ifBlank { Instant.now().toString() })
@@ -503,7 +875,7 @@ class TripViewModel(
             return
         }
         val mine = _state.updateAndGet { it.copy(inputGeneration = it.inputGeneration + 1) }.inputGeneration
-        val weather = _state.value.snapshotGeneration
+        val weather = current.snapshotGeneration
         // One comparison answers from one snapshot, so both of its answers —
         // the list and its absence — and any failure of the call belong to the
         // inputs and the snapshot they were read from, and not to the screen
@@ -516,6 +888,7 @@ class TripViewModel(
                 val request = JSONObject()
                     .put("timedRoute", JSONObject(timed))
                     .put("dir", weatherDir)
+                    .put("base", current.source.base)
                     .put("earliest", current.earliest.ifBlank { now })
                     .put("latest", current.latest.ifBlank { now })
                     .put("spacingSeconds", current.spacingMinutes * 60L)
@@ -704,11 +1077,23 @@ class TripViewModel(
     }
 
     private fun refreshStatusNow() {
-        val request = JSONObject().put("dir", weatherDir).toString()
+        // The status is asked per source: what the hosted cache left in the
+        // directory is not what the self-hosted source has, and the panel says
+        // so by showing nothing installed rather than someone else's
+        // forecast (issue #17 criterion 3). The generation rides along as the
+        // source it was asked for: an answer about the old source after a
+        // switch says nothing about the new one.
+        val current = _state.value
+        val weather = current.snapshotGeneration
+        val request = JSONObject()
+            .put("dir", weatherDir)
+            .put("base", current.source.base)
+            .toString()
         try {
-            _state.update { it.copy(snapshot = parseSnapshot(JSONObject(backend.snapshotStatus(request)))) }
+            val status = parseSnapshot(JSONObject(backend.snapshotStatus(request)))
+            _state.update { if (it.snapshotGeneration != weather) it else it.copy(snapshot = status) }
         } catch (e: Exception) {
-            fail(e)
+            _state.update { if (it.snapshotGeneration != weather) it else it.copy(error = e.message ?: e.javaClass.simpleName) }
         }
     }
 

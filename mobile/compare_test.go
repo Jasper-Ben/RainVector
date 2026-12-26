@@ -23,6 +23,9 @@ func compareOf(t *testing.T, fields map[string]any) map[string]any {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, named := fields["base"]; !named {
+		fields["base"] = fixtureBase
+	}
 	fields["timedRoute"] = json.RawMessage(route)
 	out, err := CompareDepartures(requestJSON(t, fields))
 	if err != nil {
@@ -311,6 +314,7 @@ func TestCompareDeparturesAnswersTheSameTwice(t *testing.T) {
 	dir := installFixture(t)
 	fields := map[string]any{
 		"dir":            dir,
+		"base":           fixtureBase,
 		"earliest":       "2026-12-13T06:00:00Z",
 		"latest":         "2026-12-13T06:20:00Z",
 		"spacingSeconds": float64(300),
@@ -386,6 +390,7 @@ func TestCompareDeparturesRefusesBadAsks(t *testing.T) {
 			"timedRoute": json.RawMessage(route),
 		}, "earliest"},
 	} {
+		ask.fields["base"] = fixtureBase
 		if _, err := CompareDepartures(requestJSON(t, ask.fields)); err == nil {
 			t.Errorf("%s: asked for it and got an answer instead of a refusal", ask.name)
 		} else if !strings.Contains(err.Error(), ask.want) {
@@ -406,6 +411,7 @@ func TestCompareDeparturesRefusesAnIntervalWithNothingInstalled(t *testing.T) {
 	answer, err := CompareDepartures(requestJSON(t, map[string]any{
 		"timedRoute":     json.RawMessage(route),
 		"dir":            dir,
+		"base":           anAddress,
 		"earliest":       "2026-12-13T06:00:00Z",
 		"latest":         "2026-12-13T07:00:00Z",
 		"spacingSeconds": float64(0),

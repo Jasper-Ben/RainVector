@@ -4,12 +4,17 @@ package dev.rainvector.app
 import android.content.Context
 
 /**
- * The one decision that unlocks the network. Nothing is contacted until the
- * traveler confirms this screen: the address is shown and stored, but no
- * request path reads it on its own initiative (DESIGN.md 4.3; issue #14
- * criterion 1). This preview ships no account and no telemetry, so the
- * hosted choice is a plain, app-private preference — the only credential
- * paths (Keystore-backed) arrive with self-hosted and direct modes (#17, #18).
+ * The decisions that say which weather source this device may speak to.
+ * Nothing is contacted until the traveler has made one: the hosted address
+ * is a constant shown on a confirmation screen, and a self-hosted address is a
+ * string the traveler typed and saved — no request path reads either on its
+ * own initiative (DESIGN.md 4.3; issue #14 criterion 1). What the traveler
+ * is *shown* is never what is contacted: an edited draft changes nothing
+ * until it is saved (issue #17 criterion 1).
+ *
+ * The credentials never live here: they belong to the Keystore-backed
+ * store in SecretStore.kt, and what this file can say about them is only
+ * which address they belong to (issue #1 story 42).
  */
 class SettingsStore(context: Context) : ConfirmationGate {
     private val prefs = context.getSharedPreferences("rainvector", Context.MODE_PRIVATE)
@@ -18,20 +23,44 @@ class SettingsStore(context: Context) : ConfirmationGate {
         get() = prefs.getBoolean("hosted_confirmed", false)
         set(value) = prefs.edit().putBoolean("hosted_confirmed", value).apply()
 
+    override var sourceKind: String
+        get() = prefs.getString("source_kind", KIND_HOSTED) ?: KIND_HOSTED
+        set(value) = prefs.edit().putString("source_kind", value).apply()
+
+    // The canonical spelling ValidateCacheAddress returned, so the saved
+    // source and the directory's records and the credential's scope all
+    // name one mount rather than three spellings of it (issue #1 story 40).
+    override var cacheBase: String
+        get() = prefs.getString("cache_base", "") ?: ""
+        set(value) = prefs.edit().putString("cache_base", value).apply()
+
     companion object {
+        const val KIND_HOSTED = "hosted"
+        const val KIND_CACHE = "cache"
+
         // The address the hosted cache will have. It is a constant in a
-        // cache-only preview (a self-hosted URL that can be typed in is #17);
-        // the confirmation screen shows exactly this string, so what the app
-        // may contact is what the traveler was shown.
+        // preview whose hosted mode is the only source a traveler has
+        // confirmed; a self-hosted cache is configured, not built in (#17) —
+        // the confirmation screen shows exactly this string, so what the
+        // app may contact is what the traveler was shown.
         const val HOSTED_BASE = "https://cache.rainvector.org"
     }
 }
 
+/** Which of the two sources the traveler last chose, and the saved private
+ *  address. A device remembers the choice; it never decides one by itself. */
+interface SourceChoice {
+    var sourceKind: String
+    var cacheBase: String
+}
+
 /**
- * The gate as the ViewModel sees it: the store on a device, a remembered
- * boolean in a JVM test. The rule under test is the ViewModel's refusal, not
- * SharedPreferences'.
+ * The gate as the ViewModel sees it: the store on a device, two remembered
+ * values in a JVM test. The rule under test is the ViewModel's refusal, not
+ * SharedPreferences'. Which source was chosen travels with the hosted
+ * confirmation: the gate knows both what was confirmed and what was last
+ * chosen (issue #17 criterion 1).
  */
-interface ConfirmationGate {
+interface ConfirmationGate : SourceChoice {
     var hostedConfirmed: Boolean
 }

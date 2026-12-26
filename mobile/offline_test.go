@@ -84,6 +84,7 @@ func workWithoutANetwork(t *testing.T, dir, gpxPath, address string) {
 	out, err := EvaluateTrip(requestJSON(t, map[string]any{
 		"timedRoute": json.RawMessage(route),
 		"dir":        dir,
+		"base":       address,
 		"departure":  "2026-12-13T06:00:00Z",
 		"now":        "2026-12-13T06:00:00Z",
 	}))
@@ -99,6 +100,7 @@ func workWithoutANetwork(t *testing.T, dir, gpxPath, address string) {
 	comparison, err := CompareDepartures(requestJSON(t, map[string]any{
 		"timedRoute": json.RawMessage(route),
 		"dir":        dir,
+		"base":       address,
 		"earliest":   "2026-12-13T06:00:00Z",
 		"latest":     "2026-12-13T06:20:00Z",
 		"now":        "2026-12-13T06:00:00Z",
