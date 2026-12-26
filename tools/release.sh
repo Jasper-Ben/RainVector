@@ -48,9 +48,11 @@
 #   GO_BIN / HELM_BIN     the Go and Helm tools (default: go, helm)
 #   KUBECONFORM_BIN       passed through to tools/helm-check.sh, which wants
 #                         it when PATH has no kubeconform
-#   RUNTIME_CMD / SUDO    the container runtime, and privilege for it;
-#                         the runtime must be podman-compatible (save
-#                         --format=oci-archive; docker save has no --format)
+#   RUNTIME_CMD / SUDO    the runtime, and privilege for it; the runtime
+#                         must be podman-compatible (save
+#                         --format=oci-archive; docker save has no --format).
+#                         A COMPOSE_CMD handed to the smoke wants the same
+#                         privilege prefix when SUDO is set.
 #   RELEASE_IMAGE         image reference to tag (default:
 #                         ghcr.io/jasper-ben/rainvector-cache)
 #   RELEASE_DIR           output directory (default: dist)
@@ -435,7 +437,9 @@ if [[ -n $SUDO ]]; then
         die 'the runtime is not on PATH to be shimmed for privileged children'
     mkdir -p "$WORK/bin"
     {
-        printf '#!/bin/sh\n'
+        # bash, not /bin/sh: this Debian's dash marks script executions
+        # no-new-privs, which would make the sudo branch refuse.
+        printf '#!/usr/bin/env bash\n'
         printf 'if [ "$(id -u)" = 0 ]; then\n'
         printf '    exec %s "$@"\n' "$real_runtime"
         printf 'fi\n'
@@ -515,6 +519,14 @@ GPX
         smoke_provider=localhost/rainvector-testprovider-smoke:local
         run_as "${RUNTIME[@]}" build -t "$smoke_provider" \
             -f deploy/compose/smoke/provider.Dockerfile . || die 'building the smoke provider failed'
+        # A compose tool that shells out to `podman` cannot do it through a
+        # nested sudo — the exec boundary of its own launcher leaves
+        # no_new_privs — so it is handed up already privileged, and its
+        # child podman calls then need no privilege of their own.
+        if [[ -n $SUDO && -z ${COMPOSE_CMD:-} && ${RUNTIME[0]} == podman ]] &&
+            command -v podman-compose >/dev/null; then
+            export COMPOSE_CMD="$SUDO $(command -v podman-compose)"
+        fi
         SMOKE_CACHE_IMAGE=$IMAGE_REF SMOKE_PROVIDER_IMAGE=$smoke_provider \
             SMOKE_UP_ARGS=--no-build SUDO=$SUDO RAINVECTOR_BIN=${RV[0]} \
             PATH=$shimmed_path \
