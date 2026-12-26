@@ -48,7 +48,7 @@ nix develop .#deploy --command bash tools/release.sh
 
 The cut refuses a dirty tree. With the commit already tagged it builds that
 tag; otherwise it asks the version tool for the next number and records the
-annotated tag at that commit — creation of the tag is part of the cut,
+tag at that commit — creation of the tag is part of the cut,
 pushing it is the maintainer's decision. The output lands in
 `dist/rainvector-X.Y.Z/`:
 
@@ -86,8 +86,10 @@ release image in hand it runs the workflows those artifacts support:
    the TLS front door, publication through the controlled provider, an
    outage served stale, and restarts that keep the store. That run covers
    the filesystem store; the bucket pairing of the same deployment is what
-   `nix flake check` drives inside a virtual machine, against the same
-   Dockerfile the release builds.
+   `nix flake check` drives inside a virtual machine. There the sandbox has
+   no registry, so the cache image is a Nix-built substitute standing in
+   for the Dockerfile build — the same compose file, proxy configuration,
+   store volumes and binaries, not the same image bytes.
 3. **The chart** — `tools/helm-check.sh` lints it, renders the deployment
    shapes, and asserts the refusals. Where a `kind` cluster can be
    driven, the full Kubernetes smoke (`tools/helm-smoke.sh`) runs against
@@ -119,10 +121,11 @@ Installing a release follows the two deployment guides with the artifact
 named instead of built:
 
 ```sh
-# Single host (deploy/compose/README.md, with --no-build and the release image):
+# Single host, one runtime (see deploy/compose/README.md):
 podman load -i rainvector-cache_X.Y.Z_linux_amd64-oci.tar
 RAINVECTOR_CACHE_IMAGE=ghcr.io/jasper-ben/rainvector-cache:X.Y.Z \
-    docker compose --no-build -f compose.yaml -f store-filesystem.yaml up -d
+    podman compose -f compose.yaml -f store-filesystem.yaml up -d --no-build
+# (With a Docker runtime: docker load, then the same docker compose line.)
 # Kubernetes (deploy/helm/README.md; the released chart already names this
 # image, its appVersion supplying the tag):
 helm install rainvector ./rainvector-X.Y.Z.tgz -f values-production.yaml
@@ -142,12 +145,14 @@ is:
   verify` honest about `go.sum` — then packed with
   `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0` and
   `gzip -n` alongside the licence records.
-- Image: `podman build --build-arg VERSION=X.Y.Z --build-arg
-  REVISION=<commit> -f deploy/compose/Dockerfile .` on the same source
-  tag, then `podman save --format=oci-archive`. The Dockerfile names the
-  builder base by tag (`golang:1.27-alpine`); `PROVENANCE.md` records the
-  digest this cut actually pulled, which is what a byte-trustworthy
-  rebuild should start from.
+- Image: `podman build --timestamp <commit-time> --build-arg VERSION=X.Y.Z
+  --build-arg REVISION=<commit> -f deploy/compose/Dockerfile .` on the
+  same source tag, then `podman save --format=oci-archive`. The timestamp
+  is what keeps the image config (and digest) stable across rebuilds of
+  unchanged bytes. The Dockerfile names the builder base by tag
+  (`golang:1.27-alpine`); `PROVENANCE.md` records the digest this cut
+  actually pulled, which is what a byte-trustworthy rebuild should start
+  from.
 - Chart: `helm package deploy/helm/rainvector --version X.Y.Z
   --app-version X.Y.Z`. Helm records the chart's own file times, so a
   rebuilt chart package can differ in tar metadata while its contents
