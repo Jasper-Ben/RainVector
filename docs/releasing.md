@@ -145,14 +145,14 @@ is:
   verify` honest about `go.sum` — then packed with
   `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0` and
   `gzip -n` alongside the licence records.
-- Image: `podman build --timestamp <commit-time> --build-arg VERSION=X.Y.Z
-  --build-arg REVISION=<commit> -f deploy/compose/Dockerfile .` on the
-  same source tag, then `podman save --format=oci-archive`. The timestamp
-  is what keeps the image config (and digest) stable across rebuilds of
-  unchanged bytes. The Dockerfile names the builder base by tag
-  (`golang:1.27-alpine`); `PROVENANCE.md` records the digest this cut
-  actually pulled, which is what a byte-trustworthy rebuild should start
-  from.
+- Image: `podman build --timestamp <commit-time> --build-arg
+  GO_BASE=<recorded base digest> --build-arg VERSION=X.Y.Z --build-arg
+  REVISION=<commit> -f deploy/compose/Dockerfile .` on the same source
+  tag, then `podman save --format=oci-archive`. The timestamp keeps the
+  image config (and digest) stable across rebuilds of unchanged bytes,
+  and `GO_BASE` is why the Dockerfile takes its builder as an argument:
+  the tag `golang:1.27-alpine` drifts, and `PROVENANCE.md` names the
+  digest this cut actually built from.
 - Chart: `helm package deploy/helm/rainvector --version X.Y.Z
   --app-version X.Y.Z`. Helm records the chart's own file times, so a
   rebuilt chart package can differ in tar metadata while its contents

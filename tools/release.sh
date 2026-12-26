@@ -115,6 +115,9 @@ fi
 # The cut's own verdicts, so the final sheet can tell a skipped check from a
 # passed one, and rehearsal from release.
 declare -a verified=() skipped=()
+# An optional machine-dependent skip (the cluster smoke) does not make a
+# bundle unproven; a skipped required workflow does.
+requirement_met=1
 
 # --- the version, and the source it is pinned to ------------------------------
 
@@ -286,15 +289,19 @@ IMAGE_REF=$IMAGE:$VERSION
 # with the wall clock otherwise, and every rebuild would carry a different
 # config — and a different digest — from bytes that did not change.
 build_epoch=$(git log -1 --format=%ct HEAD)
-run_as "${RUNTIME[@]}" build --timestamp "$build_epoch" \
-    --build-arg "VERSION=$VERSION" --build-arg "REVISION=$COMMIT" \
-    -t "$IMAGE_REF" -f deploy/compose/Dockerfile . || die 'building the image failed'
-# The base the build actually pulled, digested rather than merely named:
-# the Dockerfile names golang:1.27-alpine by tag, so this is the moment the
-# builder bytes became definite. A runtime that reports no digest gets said
-# so, rather than a rebuild instruction silently starting from thin air.
+# Pull first, build second: the pull fixes the builder bytes at cut time,
+# and the digest it names becomes the reference the build — and every
+# rebuild instruction — actually consumes. The tag alone drifts; a rebuild
+# months later must not silently start from different bytes.
+run_as "${RUNTIME[@]}" pull docker.io/library/golang:1.27-alpine >/dev/null ||
+    die 'could not pull the builder base (docker.io/library/golang:1.27-alpine)'
 base_digest=$(run_as "${RUNTIME[@]}" inspect --format '{{index .RepoDigests 0}}' \
     docker.io/library/golang:1.27-alpine 2>/dev/null || true)
+base_ref=${base_digest:-docker.io/library/golang:1.27-alpine}
+run_as "${RUNTIME[@]}" build --timestamp "$build_epoch" \
+    --build-arg "GO_BASE=$base_ref" \
+    --build-arg "VERSION=$VERSION" --build-arg "REVISION=$COMMIT" \
+    -t "$IMAGE_REF" -f deploy/compose/Dockerfile . || die 'building the image failed'
 # An OCI archive is what ships: `podman load` and `docker load` both read
 # it, and the name says what is inside rather than leaving the runtime's
 # default to decide the format.
@@ -331,15 +338,48 @@ CHART_TGZ=$OUT/rainvector-$VERSION.tgz
     die 'the packaged chart does not name the release it deploys'
 say "  $(basename "$CHART_TGZ") (version and appVersion $VERSION)"
 
+# --- checksums and provenance -------------------------------------------------
+# The provenance file is written before the checksums, because it is itself
+# published and hashed; the checksums are the last bytes written, and then
+# nothing else may join the bundle.
+
+say 'Provenance'
+{
+    printf '# RainVector %s — build provenance\n\n' "$VERSION"
+    printf 'Source: `%s` commit `%s`, clean tree, tag `%s`.\n' \
+        "$(git remote get-url origin 2>/dev/null | sed -E 's#://[^@/]*@#://#')" "$COMMIT" "$TAG"
+    printf 'Version: computed by `%s` (%s) from GitVersion.yml in this source (tags plus the `+semver:` commit directives).\n\n' \
+        "$GITVERSION" "$(command -v "$GITVERSION" || echo "$GITVERSION")"
+    printf '## Toolchain\n\n'
+    printf -- '- %s\n' "$("$GO" version)"
+    printf -- '- %s\n' "$("$HELM" version --short 2>/dev/null || "$HELM" version | head -1)"
+    printf -- '- %s (%s)\n' "$(run_as "${RUNTIME[@]}" version --format '{{.Client.Version}}' 2>/dev/null || echo unknown)" "container runtime"
+    printf -- '- %s\n' "$(tar --version | head -1)"
+    printf -- '- builder base: %s\n' "$base_ref"
+    printf -- '- image build timestamp: @%s (the commit time, `--timestamp`)\n\n' "$build_epoch"
+    printf '## Artifacts and how to rebuild each\n\n'
+    printf -- '- CLI tarballs: `CGO_ENABLED=0 GOOS=linux GOARCH=<arch> go build %s -o rainvector ./cmd/rainvector`,\n' \
+        "${GOBUILD[*]@Q}"
+    printf '  packed with `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0` and `gzip -n`\n  alongside `LICENSE`, `LICENSES/` and a `VERSION` file naming this tag and commit.\n'
+    printf -- '- Image: `%s build --timestamp %s --build-arg GO_BASE=%s --build-arg VERSION=%s --build-arg REVISION=%s -f deploy/compose/Dockerfile .`,\n' "${RUNTIME[*]}" "$build_epoch" "$base_ref" "$VERSION" "$COMMIT"
+    printf '  then `%s save --format=oci-archive`. The image carries no credentials: the Dockerfile copies\n  the built binary, the CA bundle, and nothing else.\n' "${RUNTIME[*]}"
+    printf -- '- Chart: `%s package deploy/helm/rainvector --version %s --app-version %s`.\n\n' "$HELM" "$VERSION" "$VERSION"
+    printf 'A rebuild from the same tag should produce byte-identical CLI tarballs and, from the same\nbuilder base digest, the same image. Helm records file times from the checkout, so a\nchart package can differ in tar metadata while its contents hash the same; compare\n`Chart.yaml` and the templates before trusting a mismatch.\n\n'
+    printf 'Verify every file of the bundle against SHA256SUMS (`sha256sum -c`), then ask each\nbinary `--version`: the tag and commit above are what they must print.\n'
+    printf '\n## Credentials\n\n'
+    printf 'No project or operator credential is in any artifact: images and\nbinaries embed no keys, the chart takes storage and provider credentials as\noperator Secrets, and every file and every archive member — this record\nincluded — is scanned for private-key and cloud-credential shapes before\nSHA256SUMS is written. Image layers are stored compressed and are scanned\nas bytes; their content is governed by the Dockerfile copy list above.\n'
+} >"$OUT/PROVENANCE.md"
+
 # --- the credential scan, before the checksums --------------------------------
 
-# The scan runs while every member of the bundle is reachable: loose files,
-# tarball members, chart package members. The image archive is the one file
-# too large to grep safely; it is built from deploy/compose/Dockerfile,
-# which copies source and the CA bundle and nothing else, and the provenance
-# below says exactly that. No pattern names a value from this repository's
-# own world — what is sought is credential *shape*, so that an accidentally
-# packaged .env or key fails the cut rather than the audit.
+# Nothing leaves unscanned: loose files, chart and tarball members, the
+# image archive's config and layers, and this provenance record itself.
+# Layers are stored compressed; their bytes are scanned as they are, and
+# what belongs inside them is decided by deploy/compose/Dockerfile's copy
+# list — the built binary, the CA bundle, nothing else — which the cut
+# built from this same commit. No pattern names a value from this
+# repository's own world: what is sought is credential *shape*, so that an
+# accidentally packaged .env or key fails the cut rather than the audit.
 secret_pattern='(?i)aws_(secret|access)_key=[^[:space:]]|AKIA[A-Z0-9]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?i)(api[_-]?key|access[_-]?key|secret[_-]?key|password|token)[[:space:]]*[:=][[:space:]]*"?[A-Za-z0-9+/-]{16,}'
 scan_out=$WORK/scan-hit
 : >"$scan_out"
@@ -359,7 +399,6 @@ while IFS= read -r -d '' file; do
 done < <(find "$OUT" -type f ! -name '*.tar' ! -name '*.tar.gz' ! -name '*.tgz' -print0)
 scan_tree=$WORK/scan-tree
 while IFS= read -r -d '' archive; do
-    case $archive in *-oci.tar) continue ;; esac
     rm -rf "$scan_tree"
     mkdir -p "$scan_tree"
     case $archive in
@@ -381,39 +420,6 @@ if [[ -s $scan_out ]]; then
     die 'credential-shaped bytes in the bundle (names above)'
 fi
 say 'Credential scan: no key shapes in any file or archive member'
-
-# --- checksums and provenance -------------------------------------------------
-# The provenance file is written before the checksums, because it is itself
-# published and hashed; the checksums are the last bytes written, and then
-# nothing else may join the bundle.
-
-say 'Provenance'
-{
-    printf '# RainVector %s — build provenance\n\n' "$VERSION"
-    printf 'Source: `%s` commit `%s`, clean tree, tag `%s`.\n' \
-        "$(git remote get-url origin 2>/dev/null | sed -E 's#://[^@/]*@#://#')" "$COMMIT" "$TAG"
-    printf 'Version: computed by `%s` (%s) from GitVersion.yml in this source (tags plus the `+semver:` commit directives).\n\n' \
-        "$GITVERSION" "$(command -v "$GITVERSION" || echo "$GITVERSION")"
-    printf '## Toolchain\n\n'
-    printf -- '- %s\n' "$("$GO" version)"
-    printf -- '- %s\n' "$("$HELM" version --short 2>/dev/null || "$HELM" version | head -1)"
-    printf -- '- %s (%s)\n' "$(run_as "${RUNTIME[@]}" version --format '{{.Client.Version}}' 2>/dev/null || echo unknown)" "container runtime"
-    printf -- '- %s\n' "$(tar --version | head -1)"
-    printf -- '- builder base: %s\n' \
-        "${base_digest:-golang:1.27-alpine (digest not recorded: the runtime answered none)}"
-    printf -- '- image build timestamp: @%s (the commit time, `--timestamp`)\n\n' "$build_epoch"
-    printf '## Artifacts and how to rebuild each\n\n'
-    printf -- '- CLI tarballs: `CGO_ENABLED=0 GOOS=linux GOARCH=<arch> go build %s -o rainvector ./cmd/rainvector`,\n' \
-        "${GOBUILD[*]@Q}"
-    printf '  packed with `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0` and `gzip -n`\n  alongside `LICENSE`, `LICENSES/` and a `VERSION` file naming this tag and commit.\n'
-    printf -- '- Image: `%s build --timestamp %s --build-arg VERSION=%s --build-arg REVISION=%s -f deploy/compose/Dockerfile .`,\n' "${RUNTIME[*]}" "$build_epoch" "$VERSION" "$COMMIT"
-    printf '  then `%s save --format=oci-archive`. The image carries no credentials: the Dockerfile copies\n  the built binary, the CA bundle, and nothing else.\n' "${RUNTIME[*]}"
-    printf -- '- Chart: `%s package deploy/helm/rainvector --version %s --app-version %s`.\n\n' "$HELM" "$VERSION" "$VERSION"
-    printf 'A rebuild from the same tag should produce byte-identical CLI tarballs and, from the same\nbuilder base digest, the same image. Helm records file times from the checkout, so a\nchart package can differ in tar metadata while its contents hash the same; compare\n`Chart.yaml` and the templates before trusting a mismatch.\n\n'
-    printf 'Verify every file of the bundle against SHA256SUMS (`sha256sum -c`), then ask each\nbinary `--version`: the tag and commit above are what they must print.\n'
-    printf '\n## Credentials\n\n'
-    printf 'No project or operator credential is in any artifact: images and\nbinaries embed no keys, the chart takes storage and provider credentials as\noperator Secrets, and every file and archive member here was scanned for\nprivate-key and cloud-credential shapes before SHA256SUMS was written.\n'
-} >"$OUT/PROVENANCE.md"
 
 say 'Checksums'
 (
@@ -451,6 +457,7 @@ fi
 
 if [[ ${RELEASE_SKIP_VERIFY:-} == 1 ]]; then
     skipped+=('every workflow verification (RELEASE_SKIP_VERIFY=1): this bundle is NOT distribution-ready')
+    requirement_met=0
 else
     say 'Verifying the release CLI against its workflows'
     RV=("$WORK/rainvector-linux-$HOSTARCH")
@@ -512,6 +519,7 @@ GPX
 
     if [[ ${RELEASE_VERIFY_COMPOSE:-1} != 1 ]]; then
         skipped+=('the Compose deployment verification (RELEASE_VERIFY_COMPOSE=0)')
+        requirement_met=0
     elif ! run_as "${RUNTIME[@]}" version >/dev/null 2>&1; then
         die 'the Compose deployment verification wants a container runtime; pass RELEASE_VERIFY_COMPOSE=0 only if you know why'
     else
@@ -566,8 +574,8 @@ say "Release $TAG assembled in $OUT"
 )
 for note in ${verified[@]+"${verified[@]}"}; do printf 'verified: %s\n' "$note"; done
 for note in ${skipped[@]+"${skipped[@]}"}; do printf 'skipped:  %s\n' "$note"; done
-if [[ ${#skipped[@]} -gt 0 ]]; then
-    printf '\nThe cut skipped work a distribution needs; this bundle is assembled, not proven.\n'
+if [[ $requirement_met != 1 ]]; then
+    printf '\nThe cut skipped a workflow a distribution needs; this bundle is assembled, not proven.\n'
 fi
 
 cat <<EOF

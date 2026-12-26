@@ -6,7 +6,11 @@
 # and the deployment runs it twice with different commands — which is how
 # ADR 0003 keeps its promise inside one host: the process holding the key
 # never listens, and the process that listens never reads the key.
-FROM golang:1.27-alpine AS build
+# The builder base, by tag for anyone building from a checkout; a release
+# build overrides this with the digest the cut recorded (docs/releasing.md),
+# because tags can drift afterwards and digests cannot.
+ARG GO_BASE=golang:1.27-alpine
+FROM ${GO_BASE} AS build
 # What release this image is, stated by the builder (tools/release.sh names
 # the tag and the commit) and printed by `rainvector-cache --version`. An
 # image built without them — every development build — stays "dev".
