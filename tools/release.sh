@@ -278,9 +278,16 @@ base_digest=$(run_as "${RUNTIME[@]}" inspect --format '{{index .RepoDigests 0}}'
 # An OCI archive is what ships: `podman load` and `docker load` both read
 # it, and the name says what is inside rather than leaving the runtime's
 # default to decide the format.
-run_as "${RUNTIME[@]}" save --format=oci-archive \
-    -o "$OUT/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar" \
+# The archive is staged where the runtime can write it: some workspace
+# filesystems answer a streaming tar writer with I/O errors, and a release
+# artifact does not live where a runtime stumbles.
+image_archive=$WORK/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar
+run_as "${RUNTIME[@]}" save --format=oci-archive -o "$image_archive" \
     "$IMAGE_REF" || die 'saving the image failed'
+run_as mv "$image_archive" \
+    "$OUT/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar" || die 'staging the image failed'
+run_as chmod 644 "$OUT/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar" ||
+    die 'the image archive was left unreadable'
 # The image answers with its own stamp, which is how "the artifacts match"
 # is a fact an operator can check rather than a promise in a file.
 printed=$(run_as "${RUNTIME[@]}" run --rm "$IMAGE_REF" --version) ||
