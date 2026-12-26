@@ -495,7 +495,7 @@ cat <<EOF
 
 To publish (nothing was pushed). The bundle tarball holds exactly the files
 SHA256SUMS names; publishing it (or the directory's files one by one) keeps
-`sha256sum -c` true for whoever downloads the release:
+\`sha256sum -c\` true for whoever downloads the release:
   git push origin $TAG
   gh release create $TAG \\
       --title "RainVector $TAG" \\
