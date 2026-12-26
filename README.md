@@ -189,6 +189,16 @@ bash tools/check.sh
 There is deliberately no CI workflow in the repository: both commands above are
 the whole contract.
 
+Releases are cut the same way, from a tag and with the toolchains the flake
+pins: `nix develop .#deploy --command bash tools/release.sh` computes the
+next version with GitVersion from the `+semver:` directives the commit
+messages already carry, stamps that one number into the CLI binaries, the
+cache image and the packaged chart, surrounds them with checksums,
+provenance and licence records, and verifies the artifacts against the CLI
+and cache workflows before calling the bundle ready.
+[How releases work](docs/releasing.md) states the versioning rule, the
+artifact list, the verification, and the runtime assumptions.
+
 ### Three shells, three toolchains
 
 The [flake](flake.nix) offers one shell per workflow, because the toolchains

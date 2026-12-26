@@ -51,7 +51,10 @@
 #   SMOKE_CACHE_IMAGE / SMOKE_PROVIDER_IMAGE / SMOKE_CLIENT_IMAGE
 #                                      image tags to use as already present,
 #                                      which is how an offline driver (the Nix
-#                                      test) supplies images it built itself
+#                                      test) supplies images it built itself;
+#                                      an image left unnamed is built here
+#   SMOKE_CHART                        chart to install (a directory, or the
+#                                      packaged .tgz a release cut)
 #   FRONT_PORT                         host port for the front door (18443)
 #   CLUSTER_REUSE=1 / KEEP_CLUSTER=1   reuse an existing cluster, and leave it
 set -euo pipefail
@@ -156,6 +159,10 @@ CACHE_TAG=${CACHE_IMAGE##*:}
 [[ $CACHE_REPO != "$CACHE_IMAGE" ]] || { CACHE_REPO=$CACHE_IMAGE; CACHE_TAG=latest; }
 PROVIDER_IMAGE=${SMOKE_PROVIDER_IMAGE:-localhost/rainvector-testprovider-helm-smoke:local}
 CLIENT_IMAGE=${SMOKE_CLIENT_IMAGE:-localhost/rainvector-helm-smoke-client:local}
+# The chart a release verified before shipping is a packaged .tgz; installing
+# that package rather than the working tree is what makes this run's verdict
+# about the artifact and not about the directory it was cut from.
+CHART=${SMOKE_CHART:-$REPO/deploy/helm/rainvector}
 
 # --- requests ---------------------------------------------------------------
 
@@ -304,13 +311,21 @@ wait_for() { # wait_for WHAT SECONDS COMMAND-STRING
 
 # --- images -----------------------------------------------------------------
 
-build_images() {
-    say 'Building the deployment images'
+build_cache_image() {
+    say 'Building the cache image'
     run_as "${RUNTIME[@]}" build -t "$CACHE_IMAGE" \
         -f "$REPO/deploy/compose/Dockerfile" "$REPO" || die 'building the cache image failed'
+}
+
+build_provider_image() {
+    say 'Building the provider image'
     run_as "${RUNTIME[@]}" build -t "$PROVIDER_IMAGE" \
         -f "$REPO/deploy/compose/smoke/provider.Dockerfile" "$REPO" ||
         die 'building the provider image failed'
+}
+
+build_client_image() {
+    say 'Building the client image'
     # The client image is the commuter's binary on a base with a shell, because
     # this script has to run it inside the cluster where the front door's name
     # resolves. Scratch is what a cache is shipped in (deploy/compose/Dockerfile)
@@ -327,11 +342,20 @@ build_images() {
 		FROM alpine:3.22
 		COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 		COPY --from=build /out/rainvector /usr/local/bin/rainvector
-		ENTRYPOINT ["/usr/local/bin/rainvector"]
+	ENTRYPOINT ["/usr/local/bin/rainvector"]
 	DOCKERFILE
     run_as "${RUNTIME[@]}" build -t "$CLIENT_IMAGE" -f "$WORK/client.Dockerfile" "$REPO" ||
         die 'building the client image failed'
 }
+
+# An image this run was given a name for is one it must not rebuild: that is
+# how the offline driver runs on pre-supplied images, and how a release
+# verification puts the shipped artifact in the cluster instead of a fresh
+# build from the same tree.
+[[ -n ${SMOKE_CACHE_IMAGE:-} ]] || build_cache_image
+[[ -n ${SMOKE_PROVIDER_IMAGE:-} ]] || build_provider_image
+[[ -n ${SMOKE_CLIENT_IMAGE:-} ]] || build_client_image
+
 
 # --- cluster ----------------------------------------------------------------
 
@@ -814,7 +838,6 @@ if curl -s --max-time 1 "https://127.0.0.1:$FRONT_PORT/" >/dev/null 2>&1; then
     die "port $FRONT_PORT already answers; the smoke needs it to itself"
 fi
 
-[[ -n ${SMOKE_CACHE_IMAGE:-} ]] || build_images
 load_images
 fresh_namespaces
 write_world
@@ -834,7 +857,7 @@ say 'Installing the chart on the bucket, with the two halves apart'
 # Five seconds, where the chart's default is a minute: this is a fixture with a
 # provider that publishes on request, not KNMI's API, so the floor ADR 0006 asks
 # of a real deployment buys nothing here and costs a smoke its patience.
-"$HELM" upgrade --install "$RELEASE" "$REPO/deploy/helm/rainvector" \
+"$HELM" upgrade --install "$RELEASE" "$CHART" \
     --namespace "$NAMESPACE" \
     --set "image.repository=$CACHE_REPO" --set "image.tag=$CACHE_TAG" \
     --set image.pullPolicy=IfNotPresent \
@@ -1164,7 +1187,7 @@ say 'The same chart, on a volume, in one pod'
 # The check below reaches the service by its cluster name over plain http, which
 # is not something the cache is asked to agree with — §1's front door is where
 # the transport gets proved.
-"$HELM" upgrade --install "$FS_RELEASE" "$REPO/deploy/helm/rainvector" \
+"$HELM" upgrade --install "$FS_RELEASE" "$CHART" \
     --namespace "$FS_NAMESPACE" \
     --set "image.repository=$CACHE_REPO" --set "image.tag=$CACHE_TAG" \
     --set image.pullPolicy=IfNotPresent \

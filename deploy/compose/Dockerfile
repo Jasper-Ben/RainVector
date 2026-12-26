@@ -7,6 +7,11 @@
 # ADR 0003 keeps its promise inside one host: the process holding the key
 # never listens, and the process that listens never reads the key.
 FROM golang:1.27-alpine AS build
+# What release this image is, stated by the builder (tools/release.sh names
+# the tag and the commit) and printed by `rainvector-cache --version`. An
+# image built without them — every development build — stays "dev".
+ARG VERSION=dev
+ARG REVISION=
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
@@ -16,7 +21,8 @@ COPY internal ./internal
 # result is a static binary and the runtime stage needs no libc.
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' \
+    CGO_ENABLED=0 go build -trimpath \
+    -ldflags="-s -w -X github.com/Jasper-Ben/RainVector/internal/version.Version=${VERSION} -X github.com/Jasper-Ben/RainVector/internal/version.Revision=${REVISION}" \
     -o /out/rainvector-cache ./cmd/rainvector-cache
 # An empty directory, owned by the workload's uid: when the runtime
 # initializes a named volume it copies the ownership of this path, and the

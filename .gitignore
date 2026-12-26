@@ -1,5 +1,8 @@
 /.env
 
+# The bundle tools/release.sh assembles is an output, never a source.
+/dist/
+
 # Python helpers under tools/ leave bytecode behind.
 __pycache__/
 *.pyc

@@ -37,6 +37,7 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/server/ingest"
 	"github.com/Jasper-Ben/RainVector/internal/server/storage"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
+	"github.com/Jasper-Ben/RainVector/internal/version"
 )
 
 // publishCmd puts one forecast snapshot into a store, and is the only command
@@ -394,6 +395,7 @@ type runContext struct {
 // them. A test that the deployment files' flags are the flags this program
 // accepts is written against this type.
 type cacheCLI struct {
+	Version bool       `help:"Print the version and exit."`
 	Publish publishCmd `cmd:"" help:"Publish one forecast snapshot into a cache store."`
 	Serve   serveCmd   `cmd:"" help:"Serve a cache store's catalog, manifests and payloads."`
 	Ingest  ingestCmd  `cmd:"" help:"Keep a cache store current from KNMI's files, forever."`
@@ -414,7 +416,15 @@ func runWithContext(ctx context.Context, args []string, stdout io.Writer) error 
 	if err != nil {
 		return err
 	}
+	// --version alone names no command, which is everything this program
+	// requires of it: Kong's refusal of a command-less grammar arrives as a
+	// parse error after the flag itself has been read, and a version answer
+	// must not wait on the command the operator never meant to run.
 	parsed, err := parser.Parse(args)
+	if cli.Version {
+		fmt.Fprintf(stdout, "rainvector-cache %s\n", version.String())
+		return nil
+	}
 	if err != nil {
 		return err
 	}

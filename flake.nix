@@ -210,6 +210,31 @@
             touch $out
           '';
 
+      # The tool tools/release.sh asks for the next version number: a
+      # Go build of the GitVersion-compatible calculator that reads
+      # GitVersion.yml and the `+semver:` directives the commit messages
+      # already carry. Pinned to a tag, built from source, and offered
+      # under the name its configuration format belongs to; the shell
+      # that cuts a release carries it because the release's version is
+      # computed, never typed (issue #20).
+      gitversion =
+        pkgs:
+        pkgs.buildGoModule {
+          pname = "gitversion";
+          version = "1.11.0";
+          src = pkgs.fetchFromGitHub {
+            owner = "MyCarrier-DevOps";
+            repo = "go-gitsemver";
+            rev = "v1.11.0";
+            hash = "sha256-ZepI/ondSz4cIELEnPxan12DZhqTsF1mGOkFlNK/QjU=";
+          };
+          vendorHash = "sha256-3fU/pr52GF69cm+SmCcIqetfeJOGGqTJCm57qQKVkDw=";
+          subPackages = [ "." ];
+          postInstall = ''
+            ln -s go-gitsemver $out/bin/gitversion
+          '';
+        };
+
       # The command set every script under tools/ is written against, named
       # rather than inherited. `mkShellNoCC` does bring a command set of its own
       # — the coreutils, gawk, gnused, gnugrep, diffutils, findutils, tar, gzip,
@@ -592,6 +617,9 @@
               # The runtime and the Compose front end the smokes ask for.
               podman
               podman-compose
+              # The release cut asks the version tool, not a human, for the
+              # next number (tools/release.sh).
+              (gitversion pkgs)
               # The smokes speak HTTPS and S3 with these two, and issue their
               # own certificate with the second. The bucket smoke's permission
               # probes sign with `curl --aws-sigv4`, which works because this

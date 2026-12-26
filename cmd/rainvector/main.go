@@ -25,6 +25,7 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/fsutil"
 	"github.com/Jasper-Ben/RainVector/internal/route"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
+	"github.com/Jasper-Ben/RainVector/internal/version"
 	"github.com/Jasper-Ben/RainVector/internal/weather"
 )
 
@@ -314,8 +315,9 @@ type runContext struct{ stdout io.Writer }
 // whole tool is testable without touching os.Stdout or the exit code.
 func run(args []string, stdout io.Writer) error {
 	var cli struct {
+		Version bool       `help:"Print the version and exit."`
 		Trip    tripCmd    `cmd:"" help:"Evaluate one GPX route and departure against a local forecast snapshot."`
-		Compare compareCmd `cmd:"" help:"Compare candidate departures in a window against one local forecast snapshot."`
+		Compare compareCmd `cmd:"" help:"Compare candidate departures in a window against a local forecast snapshot."`
 		Refresh refreshCmd `cmd:"" help:"Download the newest KNMI forecast with your own Open Data key, for offline evaluation."`
 		Cache   cacheCmd   `cmd:"" help:"Ask a cache endpoint about itself, without refreshing anything from it."`
 	}
@@ -327,7 +329,15 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// --version alone names no command, which is everything this program
+	// requires of it: Kong's refusal of a command-less grammar arrives as a
+	// parse error after the flag itself has been read, and a version answer
+	// must not wait on the command the traveler never meant to run.
 	context, err := parser.Parse(args)
+	if cli.Version {
+		fmt.Fprintf(stdout, "rainvector %s\n", version.String())
+		return nil
+	}
 	if err != nil {
 		return err
 	}

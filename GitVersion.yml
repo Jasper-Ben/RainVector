@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+#
+# How the next version number is calculated. Every release artifact — CLI
+# binaries, OCI image, Helm chart — is stamped with the value computed here
+# (tools/release.sh), so no file in the tree needs a version to be edited by
+# hand (issue #20). The tool that reads this file understands the GitVersion
+# format and the `+semver: breaking|feature|patch` directives that every
+# commit message of this repository already carries.
+base-version: 0.0.0
+next-version: 0.1.0
+tag-prefix: '[vV]'
+mode: ContinuousDelivery
+commit-message-convention: bump-directive
+branches:
+  main:
+    regex: ^develop$|^main$|^master$
+    increment: Patch
+    tag: ''
+    is-mainline: true
