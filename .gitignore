@@ -6,3 +6,5 @@
 # Python helpers under tools/ leave bytecode behind.
 __pycache__/
 *.pyc
+
+.keystore
