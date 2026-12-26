@@ -399,7 +399,7 @@ else
     # the cross-built one carries the same flags and the same source — the
     # rebuild commands above are what an arch it cannot run on trusts.
     other=$([[ $HOSTARCH == amd64 ]] && echo arm64 || echo amd64)
-    tar -tzf "$OUT/rainvector_${VERSION}_${other}.tar.gz" >/dev/null ||
+    tar -tzf "$OUT/rainvector_${VERSION}_linux_${other}.tar.gz" >/dev/null ||
         die "the other architecture's tarball is unreadable"
     say "  the $HOSTARCH binary answers '$($RV --version)'; $other ships from the same stamps"
     PROVIDER=$WORK/rvtestprovider
