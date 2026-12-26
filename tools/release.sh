@@ -382,11 +382,8 @@ say 'Checksums'
     cd "$OUT"
     find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
 ) >"$OUT/SHA256SUMS"
-(
-    cd "$OUT"
-    tar -czf "$DIST/rainvector-$VERSION-bundle.tar.gz" --sort=name --owner=0 --group=0 \
-        --numeric-owner --mtime=@0 -h "rainvector-$VERSION"
-)
+tar -C "$DIST" -czf "$DIST/rainvector-$VERSION-bundle.tar.gz" --sort=name \
+    --owner=0 --group=0 --numeric-owner --mtime=@0 -h "rainvector-$VERSION"
 
 # --- the verifications --------------------------------------------------------
 
