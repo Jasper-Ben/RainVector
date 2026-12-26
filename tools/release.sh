@@ -297,7 +297,9 @@ run_as "${RUNTIME[@]}" pull docker.io/library/golang:1.27-alpine >/dev/null ||
     die 'could not pull the builder base (docker.io/library/golang:1.27-alpine)'
 base_digest=$(run_as "${RUNTIME[@]}" inspect --format '{{index .RepoDigests 0}}' \
     docker.io/library/golang:1.27-alpine 2>/dev/null || true)
-base_ref=${base_digest:-docker.io/library/golang:1.27-alpine}
+[[ -n $base_digest ]] ||
+    die 'the runtime reported no digest for the builder base; a release may not build from a tag that can still drift'
+base_ref=$base_digest
 run_as "${RUNTIME[@]}" build --timestamp "$build_epoch" \
     --build-arg "GO_BASE=$base_ref" \
     --build-arg "VERSION=$VERSION" --build-arg "REVISION=$COMMIT" \
@@ -367,19 +369,16 @@ say 'Provenance'
     printf 'A rebuild from the same tag should produce byte-identical CLI tarballs and, from the same\nbuilder base digest, the same image. Helm records file times from the checkout, so a\nchart package can differ in tar metadata while its contents hash the same; compare\n`Chart.yaml` and the templates before trusting a mismatch.\n\n'
     printf 'Verify every file of the bundle against SHA256SUMS (`sha256sum -c`), then ask each\nbinary `--version`: the tag and commit above are what they must print.\n'
     printf '\n## Credentials\n\n'
-    printf 'No project or operator credential is in any artifact: images and\nbinaries embed no keys, the chart takes storage and provider credentials as\noperator Secrets, and every file and every archive member — this record\nincluded — is scanned for private-key and cloud-credential shapes before\nSHA256SUMS is written. Image layers are stored compressed and are scanned\nas bytes; their content is governed by the Dockerfile copy list above.\n'
+    printf 'No project or operator credential is in any artifact: images and\nbinaries embed no keys, the chart takes storage and provider credentials as\noperator Secrets, and every file — every archive member and every file\ninside a layer archive, this record included — is scanned for private-key\nand cloud-credential shapes before SHA256SUMS is written.\n'
 } >"$OUT/PROVENANCE.md"
 
 # --- the credential scan, before the checksums --------------------------------
 
 # Nothing leaves unscanned: loose files, chart and tarball members, the
-# image archive's config and layers, and this provenance record itself.
-# Layers are stored compressed; their bytes are scanned as they are, and
-# what belongs inside them is decided by deploy/compose/Dockerfile's copy
-# list — the built binary, the CA bundle, nothing else — which the cut
-# built from this same commit. No pattern names a value from this
-# repository's own world: what is sought is credential *shape*, so that an
-# accidentally packaged .env or key fails the cut rather than the audit.
+# files inside the image's layer archives, and this provenance record
+# itself. No pattern names a value from this repository's own world: what
+# is sought is credential *shape*, so that an accidentally packaged .env
+# or key fails the cut rather than the audit.
 secret_pattern='(?i)aws_(secret|access)_key=[^[:space:]]|AKIA[A-Z0-9]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?i)(api[_-]?key|access[_-]?key|secret[_-]?key|password|token)[[:space:]]*[:=][[:space:]]*"?[A-Za-z0-9+/-]{16,}'
 scan_out=$WORK/scan-hit
 : >"$scan_out"
@@ -397,6 +396,30 @@ scan_file() { # scan_file <label> <file>
 while IFS= read -r -d '' file; do
     scan_file "$file" "$file"
 done < <(find "$OUT" -type f ! -name '*.tar' ! -name '*.tar.gz' ! -name '*.tgz' -print0)
+# Archives hide inside archives: an OCI layer is a tarball among blobs, and
+# the files that constitute an image live inside those. One level is the
+# shape of the problem (archive, member archive, plain files), so the walk
+# goes to it and no deeper; a member that is not an archive was already
+# scanned as the bytes it is.
+scan_inside() { # scan_inside <label> <file> <depth>
+    local label=$1 file=$2 depth=$3 tree member
+    [[ $depth -le 3 ]] || return 0
+    tree=$WORK/scan-tree-$depth-$RANDOM
+    rm -rf "$tree"
+    mkdir -p "$tree"
+    if ! { tar -xzf "$file" -C "$tree" 2>/dev/null || tar -xf "$file" -C "$tree" 2>/dev/null; }; then
+        rm -rf "$tree"
+        return 0
+    fi
+    while IFS= read -r -d '' member; do
+        scan_file "$label/${member#"$tree"/}" "$member"
+        scan_inside "$label/${member#"$tree"/}" "$member" $((depth + 1))
+    done < <(find "$tree" -type f -print0)
+    if find "$tree" -name '.env*' -print -quit | grep -q .; then
+        echo "$label (member name)" >>"$scan_out"
+    fi
+    rm -rf "$tree"
+}
 scan_tree=$WORK/scan-tree
 while IFS= read -r -d '' archive; do
     rm -rf "$scan_tree"
@@ -407,6 +430,7 @@ while IFS= read -r -d '' archive; do
     esac
     while IFS= read -r -d '' member; do
         scan_file "$archive (member ${member#"$scan_tree"/})" "$member"
+        scan_inside "$archive (member ${member#"$scan_tree"/})" "$member" 2
     done < <(find "$scan_tree" -type f -print0)
     if find "$scan_tree" -name '.env*' -print -quit | grep -q .; then
         echo "$archive (member name)" >>"$scan_out"
@@ -559,6 +583,7 @@ GPX
     bash tools/helm-check.sh >/dev/null || die 'the chart failed its own check'
     if [[ ${HELM_CHECK_ALLOW_OFFLINE:-} == 1 ]]; then
         verified+=('the chart passed helm-check (lint, render shapes, refusals; schemas unchecked, HELM_CHECK_ALLOW_OFFLINE=1)')
+        requirement_met=0
     else
         verified+=('the chart passed helm-check (lint, render shapes, schema, refusals)')
     fi
