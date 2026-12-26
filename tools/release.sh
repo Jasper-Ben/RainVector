@@ -46,6 +46,8 @@
 #                         the number the version tool computes and the cut
 #                         then tags)
 #   GO_BIN / HELM_BIN     the Go and Helm tools (default: go, helm)
+#   KUBECONFORM_BIN       passed through to tools/helm-check.sh, which wants
+#                         it when PATH has no kubeconform
 #   RUNTIME_CMD / SUDO    the container runtime, and privilege for it
 #   RELEASE_IMAGE         image reference to tag (default:
 #                         ghcr.io/jasper-ben/rainvector-cache)
