@@ -284,10 +284,13 @@ base_digest=$(run_as "${RUNTIME[@]}" inspect --format '{{index .RepoDigests 0}}'
 image_archive=$WORK/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar
 run_as "${RUNTIME[@]}" save --format=oci-archive -o "$image_archive" \
     "$IMAGE_REF" || die 'saving the image failed'
-run_as mv "$image_archive" \
+# Opened to the world inside the scratch directory, carried in by the
+# unprivileged user: some shared workspace filesystems refuse writes by the
+# runtime's privileged user outright, while the ordinary user who owns the
+# checkout writes them fine.
+run_as chmod 644 "$image_archive" || die 'the image archive was left unreadable'
+mv "$image_archive" \
     "$OUT/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar" || die 'staging the image failed'
-run_as chmod 644 "$OUT/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar" ||
-    die 'the image archive was left unreadable'
 # The image answers with its own stamp, which is how "the artifacts match"
 # is a fact an operator can check rather than a promise in a file.
 printed=$(run_as "${RUNTIME[@]}" run --rm "$IMAGE_REF" --version) ||
