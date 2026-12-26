@@ -348,14 +348,6 @@ build_client_image() {
         die 'building the client image failed'
 }
 
-# An image this run was given a name for is one it must not rebuild: that is
-# how the offline driver runs on pre-supplied images, and how a release
-# verification puts the shipped artifact in the cluster instead of a fresh
-# build from the same tree.
-[[ -n ${SMOKE_CACHE_IMAGE:-} ]] || build_cache_image
-[[ -n ${SMOKE_PROVIDER_IMAGE:-} ]] || build_provider_image
-[[ -n ${SMOKE_CLIENT_IMAGE:-} ]] || build_client_image
-
 
 # --- cluster ----------------------------------------------------------------
 
@@ -838,6 +830,14 @@ if curl -s --max-time 1 "https://127.0.0.1:$FRONT_PORT/" >/dev/null 2>&1; then
     die "port $FRONT_PORT already answers; the smoke needs it to itself"
 fi
 
+# An image this run was given a name for is one it must not rebuild: that is
+# how the offline driver runs on pre-supplied images, and how a release
+# verification puts the shipped artifact in the cluster instead of a fresh
+# build from the same tree. Building happens under the lock, or two runs
+# would race their tags before either loads them.
+[[ -n ${SMOKE_CACHE_IMAGE:-} ]] || build_cache_image
+[[ -n ${SMOKE_PROVIDER_IMAGE:-} ]] || build_provider_image
+[[ -n ${SMOKE_CLIENT_IMAGE:-} ]] || build_client_image
 load_images
 fresh_namespaces
 write_world

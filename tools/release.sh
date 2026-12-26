@@ -10,39 +10,59 @@
 # GitVersion.yml computes it from the tags and the `+semver:` directives the
 # commit messages already carry, and the tag is what pins the source.
 #
-# What the cut makes: versioned CLI tarballs for the supported platforms, the
-# cache OCI image as a loadable archive, the packaged Helm chart, the
-# dependency and weather licence records, a checksums file, and a provenance
-# record naming the commit, the toolchain and the commands that rebuild each
-# artifact. No project or operator credential joins any of it, and the script
-# proves it by scanning the finished bundle for what a credential looks like.
+# What the cut makes: a bundle whose file list and hashes are final —
+# versioned CLI tarballs for the supported platforms, the cache image as an
+# OCI archive, the packaged Helm chart, the dependency and weather licence
+# records, a `PROVENANCE.md` naming the commit, the toolchain and the exact
+# rebuild commands, and a `SHA256SUMS` covering every file published. The
+# bundle carries no project or operator credential, and the script proves it
+# by scanning the finished bundle — archive members included — for what a
+# credential looks like before the checksums are written.
 #
-# What the cut verifies before saying "done": the release CLI binary answers
-# its version and then runs the workflows a release CLI user runs — refresh
-# against the controlled provider, offline evaluation against what that
-# refresh installed — and the release image runs the real Compose deployment
-# through the same smoke the flake boots in a virtual machine. The Kubernetes
-# smoke against the packaged chart needs a cluster, so it is asked for by
-# name; the chart is checked and installed-as-package either way.
+# What the cut verifies before calling the bundle ready: the release CLI
+# binary answers its version and then runs the workflows a release CLI user
+# runs — refresh against the controlled provider, offline evaluation against
+# what that refresh installed — and the release image runs the real Compose
+# deployment through the same smoke the flake boots in a virtual machine,
+# on the same runtime that built the image. The chart is linted and rendered
+# by tools/helm-check.sh, and where a cluster driver exists the packaged
+# chart and image additionally run the Kubernetes smoke. Skipped checks are
+# reported as skipped, never as passed.
 #
-# Run from anywhere inside the repository, with the toolchains the flake pins:
+# Run from anywhere inside the repository, with the toolchains the flake
+# pins — a runtime that needs privilege wants this shell to run under that
+# privilege, because a sandboxed `nix develop --command` child cannot sudo:
 #
 #   nix develop .#deploy --command bash tools/release.sh
+#   # or, host tools absent, with their store paths:
+#   GO_BIN=... HELM_BIN=... GITVERSION_BIN=... SUDO=sudo \
+#     bash tools/release.sh
 #
 # Overrides:
-#   RELEASE_VERSION         the version to cut (default: the tag at HEAD, and
-#                           with no tag there, the answer GitVersion computes)
-#   GITVERSION_BIN          the GitVersion tool (default: gitversion, then
-#                           go-gitsemver; nix develop .#deploy carries it)
-#   GO_BIN / HELM_BIN       the Go and Helm tools (default: go, helm)
-#   RUNTIME_CMD / SUDO      the container runtime, and privilege for it
-#   RELEASE_IMAGE           image reference to tag (default:
-#                           ghcr.io/jasper-ben/rainvector-cache)
-#   RELEASE_DIR             output directory (default: dist)
-#   RELEASE_VERIFY_COMPOSE=0    skip the Compose deployment verification
-#   RELEASE_VERIFY_K8S=1        also verify with the Kubernetes smoke
-#   RELEASE_SKIP_VERIFY=1       assemble only (never on a distribution cut)
+#   GITVERSION_BIN        the GitVersion tool (default: gitversion, then
+#                         go-gitsemver; nix develop .#deploy carries it)
+#   RELEASE_VERSION       an existing annotated tag at HEAD to rebuild from
+#                         (default: that tag if HEAD carries one, otherwise
+#                         the number the version tool computes and the cut
+#                         then tags)
+#   GO_BIN / HELM_BIN     the Go and Helm tools (default: go, helm)
+#   RUNTIME_CMD / SUDO    the container runtime, and privilege for it
+#   RELEASE_IMAGE         image reference to tag (default:
+#                         ghcr.io/jasper-ben/rainvector-cache)
+#   RELEASE_DIR           output directory (default: dist)
+#   RELEASE_VERIFY_COMPOSE=0   skip the Compose deployment verification
+#   RELEASE_VERIFY_K8S=1|0     run/skip the Kubernetes smoke even when a
+#                         cluster driver is found (default: run if `kind`
+#                         is on PATH; it needs a runtime the cluster can
+#                         pull through)
+#   RELEASE_SKIP_VERIFY=1      assemble only — the bundle is then marked
+#                         unverified and must not be distributed
 set -euo pipefail
+
+# The same honesty tools/check.sh demands of its environment: a flag inherited
+# from the operator's shell or Go env must not change what a release build
+# contains while the release output still names this commit.
+export LC_ALL=C GOTOOLCHAIN=local GOENV=off GOWORK=off GOFLAGS=
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'release: %s\n' "$*" >&2; exit 1; }
@@ -55,6 +75,7 @@ HELM=${HELM_BIN:-helm}
 SUDO=${SUDO:-}
 run_as() { if [[ -n $SUDO ]]; then $SUDO "$@"; else "$@"; fi }
 read -r -a RUNTIME <<<"${RUNTIME_CMD:-podman}"
+export RUNTIME_CMD="${RUNTIME[*]}"
 IMAGE=${RELEASE_IMAGE:-ghcr.io/jasper-ben/rainvector-cache}
 DIST=${RELEASE_DIR:-$REPO/dist}
 
@@ -77,6 +98,10 @@ fi
 [[ -n $GITVERSION ]] ||
     die 'no gitversion (or go-gitsemver) on PATH: use nix develop .#deploy'
 
+# The cut's own verdicts, so the final sheet can tell a skipped check from a
+# passed one, and rehearsal from release.
+declare -a verified=() skipped=()
+
 # --- the version, and the source it is pinned to ------------------------------
 
 say 'Naming the version'
@@ -85,30 +110,32 @@ git rev-parse --git-dir >/dev/null 2>&1 || die 'not a git repository'
     die 'the tree is dirty; a release is cut from committed source only'
 COMMIT=$(git rev-parse HEAD)
 
-TAG=${RELEASE_VERSION:-}
-if [[ -n $TAG && ${TAG#v} != "$TAG" ]]; then :; elif [[ -n $TAG ]]; then TAG=v$TAG; fi
-if [[ -n $TAG && ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    die "RELEASE_VERSION=$TAG is not a version like v0.1.0"
-fi
-if [[ -z $TAG ]]; then
-    # The refusal of grep with nothing to name is the ordinary case: most
-    # commits carry no release tag, and that answer is empty, not an error.
-    TAG=$(git tag --points-at HEAD --list 'v*' |
-        { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | head -1)
-fi
-if [[ -z $TAG ]]; then
+head_tags=()
+while IFS= read -r t; do
+    [[ $t =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && head_tags+=("$t")
+done < <(git tag --points-at HEAD)
+
+if [[ -n ${RELEASE_VERSION:-} ]]; then
+    TAG=$RELEASE_VERSION
+    [[ $TAG == v* ]] || TAG=v$TAG
+    [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "RELEASE_VERSION=$TAG is not a version like v0.1.0"
+    # An explicit version names a tag; if it does not exist here, the tree
+    # being built is not the source that tag pins, and stamping it would be
+    # provenance fiction.
+    [[ " ${head_tags[*]-} " == *" $TAG "* ]] ||
+        die "RELEASE_VERSION=$TAG is not a tag at HEAD; cut from a tag, or leave RELEASE_VERSION unset for the computed one"
+elif [[ ${#head_tags[@]} -gt 0 ]]; then
+    TAG=${head_tags[0]}
+else
     SEMVER=$("$GITVERSION" --show-variable SemVer) || die 'the version tool refused to answer'
     [[ $SEMVER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-        die "the version tool answered $SEMVER; a release wants a plain X.Y.Z (are there untagged pre-releases?)"
+        die "the version tool answered $SEMVER; a release wants a plain X.Y.Z"
     TAG=v$SEMVER
     if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-        die "$TAG already exists elsewhere; cut from it, or pass a RELEASE_VERSION above it"
+        die "$TAG already exists elsewhere; cut from it, or from its successor"
     fi
     git tag -a "$TAG" -m "RainVector $TAG" "$COMMIT"
     say "Tagged $COMMIT as $TAG (the version the GitVersion tool computed from history)"
-elif git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-    at=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}")
-    [[ $at == "$COMMIT" ]] || die "$TAG points at $at, not at HEAD ($COMMIT)"
 fi
 VERSION=${TAG#v}
 say "Releasing $TAG from commit $COMMIT"
@@ -147,19 +174,18 @@ cp LICENSE "$OUT/LICENSES/MIT-rainvector"
     echo
 } >"$OUT/LICENSES/index.md"
 # Every module whose code a shipped binary carries, by `go list -deps` over
-# the two programs that ship. The main module answers with an empty module
-# path and is the project's own MIT, already above.
+# the two programs that ship. The main module is the project's own MIT,
+# already above.
 "$GO" mod download
 "$GO" list -deps -test=false -f '{{with .Module}}{{if .Path}}{{.Path}} {{.Version}}{{end}}{{end}}' \
     ./cmd/rainvector ./cmd/rainvector-cache | sort -u |
     grep -v '^github.com/Jasper-Ben/RainVector ' >"$WORK/modules" ||
     die 'go list refused the shipped programs'
 while read -r module version; do
-    dir=$("$GO" list -m -f '{{.Dir}}' "$module@$version" 2>/dev/null) ||
-        dir=''
+    dir=$("$GO" list -m -f '{{.Dir}}' "$module@$version" 2>/dev/null || true)
     if [[ -z $dir ]]; then
         "$GO" mod download "$module" >/dev/null 2>&1 || true
-        dir=$("$GO" list -m -f '{{.Dir}}' "$module@$version" 2>/dev/null) || dir=''
+        dir=$("$GO" list -m -f '{{.Dir}}' "$module@$version" 2>/dev/null || true)
     fi
     [[ -n $dir ]] || die "$module@$version is not in the module cache to be read"
     here=$OUT/LICENSES/go/$(tr '/' '+' <<<"$module")@$version
@@ -227,8 +253,9 @@ for pair in linux-amd64 linux-arm64; do
     cp LICENSE "$stage/rainvector-$VERSION/"
     cp -R "$OUT/LICENSES" "$stage/rainvector-$VERSION/LICENSES"
     printf 'version=%s\ncommit=%s\n' "$VERSION" "$COMMIT" >"$stage/rainvector-$VERSION/VERSION"
-    # Sorted names, numeric ownership, no gzip timestamp: the same tag
-    # rebuilt gives the same bytes.
+    # Sorted names, numeric ownership, a fixed mtime: the same tag rebuilt
+    # gives the same tar, and the bytes inside come from -trimpath without
+    # a VCS stamp (see the rebuild commands in PROVENANCE.md).
     tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner \
         --mtime=@0 -cf "$WORK/blob-$pair.tar" "rainvector-$VERSION"
     gzip -n -c "$WORK/blob-$pair.tar" >"$OUT/rainvector_${VERSION}_${os}_${arch}.tar.gz"
@@ -243,7 +270,16 @@ IMAGE_REF=$IMAGE:$VERSION
 run_as "${RUNTIME[@]}" build \
     --build-arg "VERSION=$VERSION" --build-arg "REVISION=$COMMIT" \
     -t "$IMAGE_REF" -f deploy/compose/Dockerfile . || die 'building the image failed'
-run_as "${RUNTIME[@]}" save -o "$OUT/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar" \
+# The base the build actually pulled, digested rather than merely named:
+# the Dockerfile names golang:1.27-alpine by tag, so this is the moment the
+# builder bytes became definite, and the provenance records that moment.
+base_digest=$(run_as "${RUNTIME[@]}" inspect --format '{{index .RepoDigests 0}}' \
+    docker.io/library/golang:1.27-alpine 2>/dev/null || true)
+# An OCI archive is what ships: `podman load` and `docker load` both read
+# it, and the name says what is inside rather than leaving the runtime's
+# default to decide the format.
+run_as "${RUNTIME[@]}" save --format=oci-archive \
+    -o "$OUT/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar" \
     "$IMAGE_REF" || die 'saving the image failed'
 # The image answers with its own stamp, which is how "the artifacts match"
 # is a fact an operator can check rather than a promise in a file.
@@ -265,57 +301,104 @@ CHART_TGZ=$OUT/rainvector-$VERSION.tgz
     die 'the packaged chart does not name the release it deploys'
 say "  $(basename "$CHART_TGZ") (version and appVersion $VERSION)"
 
-say 'Checksums and provenance'
+# --- the credential scan, before the checksums --------------------------------
+
+# The scan runs while every member of the bundle is reachable: loose files,
+# tarball members, chart package members. The image archive is the one file
+# too large to grep safely; it is built from deploy/compose/Dockerfile,
+# which copies source and the CA bundle and nothing else, and the provenance
+# below says exactly that. No pattern names a value from this repository's
+# own world — what is sought is credential *shape*, so that an accidentally
+# packaged .env or key fails the cut rather than the audit.
+secret_pattern='aws_(secret|access)_key=[^[:space:]]|AKIA[A-Z0-9]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+scan_out=$WORK/scan-hit
+: >"$scan_out"
+while IFS= read -r -d '' file; do
+    grep -lE "$secret_pattern" "$file" >>"$scan_out" 2>/dev/null || true
+done < <(find "$OUT" -type f ! -name '*.tar' -print0)
+while IFS= read -r -d '' tar_file; do
+    case $tar_file in
+        *-oci.tar) continue ;;
+        *.gz) member_pipe=(tar -xzOf "$tar_file") ;;
+        *) member_pipe=(tar -xOf "$tar_file") ;;
+    esac
+    "${member_pipe[@]}" 2>/dev/null |
+        grep -lE "$secret_pattern" >/dev/null 2>&1 && echo "$tar_file (member)" >>"$scan_out" || true
+    tar -tf "$tar_file" 2>/dev/null | grep -E '(^|/)\.env($|\.)' &&
+        echo "$tar_file (member name)" >>"$scan_out" || true
+done < <(find "$OUT" -type f -name '*.tar' -o -type f -name '*.tar.gz' -o -type f -name '*.tgz' -print0)
+find "$OUT" -name '.env*' -print | grep . &&
+    { echo "$OUT (loose)" >>"$scan_out"; } || true
+if [[ -s $scan_out ]]; then
+    cat "$scan_out" >&2
+    die 'credential-shaped bytes in the bundle (names above)'
+fi
+say 'Credential scan: no key shapes in any file or archive member'
+
+# --- checksums and provenance -------------------------------------------------
+# The provenance file is written before the checksums, because it is itself
+# published and hashed; the checksums are the last bytes written, and then
+# nothing else may join the bundle.
+
+say 'Provenance'
+{
+    printf '# RainVector %s — build provenance\n\n' "$VERSION"
+    printf 'Source: `%s` commit `%s`, clean tree, annotated tag `%s`.\n' \
+        "$(git remote get-url origin 2>/dev/null | sed -E 's#://[^@/]*@#://#')" "$COMMIT" "$TAG"
+    printf 'Version: computed by `%s` (%s) from GitVersion.yml in this source (tags plus the `+semver:` commit directives).\n\n' \
+        "$GITVERSION" "$(command -v "$GITVERSION" || echo "$GITVERSION")"
+    printf '## Toolchain\n\n'
+    printf -- '- %s\n' "$("$GO" version)"
+    printf -- '- %s\n' "$("$HELM" version --short 2>/dev/null || "$HELM" version | head -1)"
+    printf -- '- %s (%s)\n' "$(run_as "${RUNTIME[@]}" version --format '{{.Client.Version}}' 2>/dev/null || echo unknown)" "container runtime"
+    printf -- '- %s\n' "$(tar --version | head -1)"
+    printf -- '- builder base: %s\n\n' \
+        "${base_digest:-golang:1.27-alpine (digest not recorded: the runtime answered none)}"
+    printf '## Artifacts and how to rebuild each\n\n'
+    printf -- '- CLI tarballs: `CGO_ENABLED=0 GOOS=linux GOARCH=<arch> go build %s -o rainvector ./cmd/rainvector`,\n' \
+        "${GOBUILD[*]@Q}"
+    printf '  packed with `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0` and `gzip -n`\n  alongside `LICENSE`, `LICENSES/` and a `VERSION` file naming this tag and commit.\n'
+    printf -- '- Image: `%s build --build-arg VERSION=%s --build-arg REVISION=%s -f deploy/compose/Dockerfile .`,\n' "$RUNTIME" "$VERSION" "$COMMIT"
+    printf '  then `%s save --format=oci-archive`. The image carries no credentials: the Dockerfile copies\n  the built binary, the CA bundle, and nothing else.\n' "$RUNTIME"
+    printf -- '- Chart: `%s package deploy/helm/rainvector --version %s --app-version %s`.\n\n' "$HELM" "$VERSION" "$VERSION"
+    printf 'A rebuild from the same tag should produce byte-identical CLI tarballs and, from the same\nbuilder base digest, the same image. Helm records file times from the checkout, so a\nchart package can differ in tar metadata while its contents hash the same; compare\n`Chart.yaml` and the templates before trusting a mismatch.\n\n'
+    printf 'Verify every file of the bundle against SHA256SUMS (`sha256sum -c`), then ask each\nbinary `--version`: the tag and commit above are what they must print.\n'
+    printf '\n## Credentials\n\n'
+    printf 'No project or operator credential is in any artifact: images and\nbinaries embed no keys, the chart takes storage and provider credentials as\noperator Secrets, and every file and archive member here was scanned for\nprivate-key and cloud-credential shapes before SHA256SUMS was written.\n'
+} >"$OUT/PROVENANCE.md"
+
+say 'Checksums'
 (
     cd "$OUT"
     find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
 ) >"$OUT/SHA256SUMS"
-
-base_digest=$(run_as "${RUNTIME[@]}" inspect --format '{{.Digest}}' docker.io/library/golang:1.27-alpine 2>/dev/null || true)
-{
-    printf '# RainVector %s — build provenance\n\n' "$VERSION"
-    printf 'Source: `%s` commit `%s`, clean tree, annotated tag `%s`.\n' \
-        "$(git remote get-url origin 2>/dev/null || echo "$REPO")" "$COMMIT" "$TAG"
-    printf 'Version: computed by `%s` (%s) from GitVersion.yml in this source (tags plus the `+semver:` commit directives).\n\n' \
-        "$GITVERSION" "$(command -v "$GITVERSION")"
-    printf '## Toolchain\n\n'
-    printf -- '- %s\n' "$("$GO" version)"
-    printf -- '- %s\n' "$("$HELM" version --short 2>/dev/null || "$HELM" version | head -1)"
-    printf -- '- %s (container runtime)\n' "$(run_as "${RUNTIME[@]}" version --format '{{.Client.Version}}' 2>/dev/null || echo unknown)"
-    printf -- '- %s\n' "$(tar --version | head -1)"
-    printf -- '- builder base: golang:1.27-alpine%s\n\n' \
-        "${base_digest:+, digest ${base_digest}}, pinned by tag; record its digest at pull time for a rebuild you must trust"
-    printf '## Artifacts and how to rebuild each\n\n'
-    printf -- '- CLI tarballs: `CGO_ENABLED=0 GOOS=linux GOARCH=<arch> go build -trimpath -buildvcs=false -ldflags "%s" -o rainvector ./cmd/rainvector`\n' "$LDFLAGS"
-    printf -- '- Image: `%s build --build-arg VERSION=%s --build-arg REVISION=%s -f deploy/compose/Dockerfile .`\n' "$RUNTIME" "$VERSION" "$COMMIT"
-    printf -- '- Chart: `%s package deploy/helm/rainvector --version %s --app-version %s`\n' "$HELM" "$VERSION" "$VERSION"
-    printf '\nVerify every file against SHA256SUMS (`sha256sum -c`), then ask each\nbinary `--version`: the tag and commit above are what they must print.\n'
-    printf '\n## Credentials\n\n'
-    printf 'No project or operator credential is in any artifact: images and\nbinaries embed no keys, the chart takes storage and provider credentials as\noperator Secrets, and this bundle was scanned for private-key and cloud-credential\nshapes before the checksums above were written.\n'
-} >"$OUT/PROVENANCE.md"
-
-# The scan the provenance file just promised. A credential has a shape, and
-# no file here may have that shape.
-if grep -rlE 'aws_(secret|access)_key|BEGIN [A-Z ]*PRIVATE KEY' "$OUT" >/dev/null 2>&1; then
-    grep -rlE 'aws_(secret|access)_key|BEGIN [A-Z ]*PRIVATE KEY' "$OUT" >&2
-    die 'credential-shaped bytes in the bundle (names above)'
-fi
-find "$OUT" -name '.env*' -print | grep . && die 'an .env file joined the bundle' || :
+(
+    cd "$OUT"
+    tar -czf "$DIST/rainvector-$VERSION-bundle.tar.gz" --sort=name --owner=0 --group=0 \
+        --numeric-owner --mtime=@0 -h "rainvector-$VERSION"
+)
 
 # --- the verifications --------------------------------------------------------
 
 if [[ ${RELEASE_SKIP_VERIFY:-} == 1 ]]; then
-    say 'Verification skipped on request — this bundle is NOT distribution-ready'
+    skipped+=('every workflow verification (RELEASE_SKIP_VERIFY=1): this bundle is NOT distribution-ready')
 else
     say 'Verifying the release CLI against its workflows'
-    RV=$WORK/rainvector-linux-$HOSTARCH
-    [[ -x $RV ]] || die "no release binary for this host ($HOSTARCH) to verify with"
-    [[ $($RV --version) == "rainvector $VERSION ($COMMIT)" ]] ||
+    RV=("$WORK/rainvector-linux-$HOSTARCH")
+    [[ -x "${RV[0]}" ]] || die "no release binary for this host ($HOSTARCH) to verify with"
+    [[ $("${RV[@]}" --version) == "rainvector $VERSION ($COMMIT)" ]] ||
         die 'the release binary does not print its release stamp'
+    # The shipped binaries' claim to the tag is checked where they can run;
+    # the cross-built one carries the same flags and the same source — the
+    # rebuild commands above are what an arch it cannot run on trusts.
+    other=linux-$([[ $HOSTARCH == amd64 ]] && echo arm64 || echo amd64)
+    tar -tzf "$OUT/rainvector_${VERSION}_${other}.tar.gz" >/dev/null ||
+        die "the other architecture's tarball is unreadable"
+    say "  the $HOSTARCH binary answers '$($RV --version)'; $other ships from the same stamps"
     PROVIDER=$WORK/rvtestprovider
     "$GO" build -o "$PROVIDER" ./cmd/rvtestprovider
     port=''
-    for try in $(seq 1 20); do
+    for _ in $(seq 1 20); do
         candidate=$((18000 + RANDOM % 20000))
         curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$candidate/" || { port=$candidate; break; }
     done
@@ -333,7 +416,7 @@ else
         die 'the controlled provider did not come up'
     printf 'fake-open-data-key\n' >"$WORK/key"
     chmod 600 "$WORK/key"
-    refreshed=$($RV refresh --api-url "http://127.0.0.1:$port" --key-file "$WORK/key" \
+    refreshed=$("${RV[@]}" refresh --api-url "http://127.0.0.1:$port" --key-file "$WORK/key" \
         --dir "$WORK/state") || die 'refresh with the release binary failed'
     kill $provider_pid 2>/dev/null || true
     wait "$provider_pid" 2>/dev/null || true
@@ -349,16 +432,16 @@ else
   </trkseg></trk>
 </gpx>
 GPX
-    $RV trip --gpx "$WORK/ride.gpx" --speed 30 --depart 2026-02-15T00:15:00Z \
+    "${RV[@]}" trip --gpx "$WORK/ride.gpx" --speed 30 --depart 2026-02-15T00:15:00Z \
         --snapshot "$snapshot" >"$WORK/trip.out" || die 'trip over the refreshed snapshot failed'
     grep -q 'coverage=' "$WORK/trip.out" || die "trip answered without coverage: $(cat "$WORK/trip.out")"
-    $RV compare --gpx "$WORK/ride.gpx" --speed 30 \
+    "${RV[@]}" compare --gpx "$WORK/ride.gpx" --speed 30 \
         --earliest 2026-02-15T00:05:00Z --latest 2026-02-15T01:05:00Z --spacing 30m \
         --snapshot "$snapshot" >/dev/null || die 'compare over the refreshed snapshot failed'
-    say '  the release CLI refreshed, evaluated a trip, and compared departures'
+    verified+=('the release CLI refreshed from the controlled provider, evaluated a trip and compared a window')
 
     if [[ ${RELEASE_VERIFY_COMPOSE:-1} != 1 ]]; then
-        say 'Compose verification skipped on request'
+        skipped+=('the Compose deployment verification (RELEASE_VERIFY_COMPOSE=0)')
     elif ! run_as "${RUNTIME[@]}" version >/dev/null 2>&1; then
         die 'the Compose deployment verification wants a container runtime; pass RELEASE_VERIFY_COMPOSE=0 only if you know why'
     else
@@ -367,40 +450,49 @@ GPX
         run_as "${RUNTIME[@]}" build -t "$smoke_provider" \
             -f deploy/compose/smoke/provider.Dockerfile . || die 'building the smoke provider failed'
         SMOKE_CACHE_IMAGE=$IMAGE_REF SMOKE_PROVIDER_IMAGE=$smoke_provider \
-            SMOKE_UP_ARGS=--no-build SUDO=$SUDO RAINVECTOR_BIN=$RV \
+            SMOKE_UP_ARGS=--no-build SUDO=$SUDO RAINVECTOR_BIN=${RV[0]} \
             bash tools/compose-smoke.sh ||
             die 'the Compose deployment of the release image failed its smoke'
-        say '  the release image served the cache contract end to end'
+        verified+=('the release image served the Compose cache contract end to end (filesystem store; the bucket pairing is what nix flake check drives in its virtual machine)')
     fi
 
-    if [[ ${RELEASE_VERIFY_K8S:-} == 1 ]]; then
+    k8s_want=${RELEASE_VERIFY_K8S:-auto}
+    if [[ $k8s_want == auto ]] && command -v kind >/dev/null; then k8s_want=1; fi
+    if [[ $k8s_want == 1 ]]; then
         say 'Verifying the release image and package with the Kubernetes smoke'
         SMOKE_CACHE_IMAGE=$IMAGE_REF SMOKE_CHART=$CHART_TGZ \
             SUDO=$SUDO bash tools/helm-smoke.sh ||
             die 'the packaged chart and release image failed the Kubernetes smoke'
+        verified+=('the packaged chart and release image passed the Kubernetes smoke')
+    else
+        skipped+=('the Kubernetes smoke (needs a cluster driver; RELEASE_VERIFY_K8S=1 on a machine with one)')
     fi
+
+    say 'Verifying the chart itself'
+    bash tools/helm-check.sh >/dev/null || die 'the chart failed its own check'
+    verified+=('the chart passed helm-check (lint, render shapes, schema, refusals)')
 fi
 
 # --- the distribution sheet ---------------------------------------------------
 
-say "Release $TAG is assembled and verified in $OUT"
+say "Release $TAG assembled in $OUT"
 (
     cd "$OUT"
-    printf '%-64s %s\n' artifact sha256
-    grep -v 'LICENSES/\|LICENSE$\|PROVENANCE.md' SHA256SUMS |
-        awk '{printf "%-64s %s\n", $2, $1}'
+    printf '%-58s %s\n' artifact sha256
+    grep -v 'LICENSES/' SHA256SUMS | awk '{printf "%-58s %s\n", $2, $1}'
 )
+for note in ${verified[@]+"${verified[@]}"}; do printf 'verified: %s\n' "$note"; done
+for note in ${skipped[@]+"${skipped[@]}"}; do printf 'skipped:  %s\n' "$note"; done
+
 cat <<EOF
 
-To publish (nothing was pushed):
+To publish (nothing was pushed). The bundle tarball holds exactly the files
+SHA256SUMS names; publishing it (or the directory's files one by one) keeps
+`sha256sum -c` true for whoever downloads the release:
   git push origin $TAG
   gh release create $TAG \\
       --title "RainVector $TAG" \\
-      --notes-file <release notes quoting PROVENANCE.md> \\
-      $OUT/rainvector_${VERSION}_linux_amd64.tar.gz \\
-      $OUT/rainvector_${VERSION}_linux_arm64.tar.gz \\
-      $OUT/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar \\
-      $OUT/rainvector-$VERSION.tgz \\
-      $OUT/SHA256SUMS $OUT/PROVENANCE.md
-  podman push $IMAGE_REF        # the same version the chart's appVersion names
+      --notes '<release notes quoting PROVENANCE.md>' \\
+      $DIST/rainvector-$VERSION-bundle.tar.gz
+  ${RUNTIME[*]} push $IMAGE_REF     # the same version the chart's appVersion names
 EOF

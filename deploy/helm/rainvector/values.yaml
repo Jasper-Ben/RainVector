@@ -14,10 +14,11 @@
 # as the compose deployment mounts files you created (deploy/compose/.env.example).
 
 image:
-  # The image built by deploy/compose/Dockerfile, or the one you publish from
-  # it. Both halves of a cache live in this one binary; the chart runs it
-  # twice with different commands.
-  repository: localhost/rainvector-cache
+  # The image a release publishes (docs/releasing.md); a chart built from a
+  # checkout, or a local build of deploy/compose/Dockerfile, is named by
+  # overriding this. Both halves of a cache live in this one binary; the
+  # chart runs it twice with different commands.
+  repository: ghcr.io/jasper-ben/rainvector-cache
   # Empty means the chart's appVersion, so a released chart names a released
   # cache rather than :latest, which is the only way a rollout can be re-run
   # and mean the same thing twice.
