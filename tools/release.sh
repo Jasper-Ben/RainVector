@@ -426,8 +426,21 @@ tar -C "$DIST" -czf "$DIST/rainvector-$VERSION-bundle.tar.gz" --sort=name \
 # children's PATH gets a podman that carries it.
 shimmed_path=$PATH
 if [[ -n $SUDO ]]; then
+    # sudo inside sudo is refused (the first sudo leaves no_new_privs on the
+    # child), so the shim asks who is calling: a child that already runs
+    # privileged execs the runtime directly; an unprivileged one pays for
+    # the privilege. The absolute path is what the shim resolves to, so it
+    # cannot recurse into itself.
+    real_runtime=$(command -v "${RUNTIME[0]}" 2>/dev/null) ||
+        die 'the runtime is not on PATH to be shimmed for privileged children'
     mkdir -p "$WORK/bin"
-    printf '#!/bin/sh\nexec %s %s "$@"\n' "$SUDO" "${RUNTIME[*]}" >"$WORK/bin/podman"
+    {
+        printf '#!/bin/sh\n'
+        printf 'if [ "$(id -u)" = 0 ]; then\n'
+        printf '    exec %s "$@"\n' "$real_runtime"
+        printf 'fi\n'
+        printf 'exec %s %s "$@"\n' "$SUDO" "$real_runtime"
+    } >"$WORK/bin/podman"
     chmod +x "$WORK/bin/podman"
     shimmed_path=$WORK/bin:$PATH
 fi
