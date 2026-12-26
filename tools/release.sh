@@ -407,9 +407,25 @@ scan_inside() { # scan_inside <label> <file> <depth>
     tree=$WORK/scan-tree-$depth-$RANDOM
     rm -rf "$tree"
     mkdir -p "$tree"
-    if ! { tar -xzf "$file" -C "$tree" 2>/dev/null || tar -xf "$file" -C "$tree" 2>/dev/null; }; then
+    # A member that does not even list is not an archive; its bytes were
+    # already scanned. A member that lists but will not unpack — a full
+    # scratch disk, a truncated stream — is an archive this scan cannot
+    # see inside, and an unseen inside is not a clean inside: the cut ends.
+    local listed=
+    if tar -tzf "$file" >/dev/null 2>&1; then
+        listed=gzipped
+    elif tar -tf "$file" >/dev/null 2>&1; then
+        listed=plain
+    else
         rm -rf "$tree"
         return 0
+    fi
+    if [[ $listed == gzipped ]]; then
+        tar -xzf "$file" -C "$tree" 2>/dev/null ||
+            die "a nested archive lists but will not unpack: $label"
+    else
+        tar -xf "$file" -C "$tree" 2>/dev/null ||
+            die "a nested archive lists but will not unpack: $label"
     fi
     while IFS= read -r -d '' member; do
         scan_file "$label/${member#"$tree"/}" "$member"
@@ -420,6 +436,26 @@ scan_inside() { # scan_inside <label> <file> <depth>
     fi
     rm -rf "$tree"
 }
+# An OCI archive declares its contents: every blob an index or manifest
+# names must be present, and a named blob must be openable — JSON or a
+# listing tar — because "referenced but unreadable" is exactly how a
+# layer hides from a scan that shrugs at extraction errors.
+scan_oci() { # scan_oci <archive> <extracted-root>
+    local root=$2 mf blob d d2
+    [[ -f $root/index.json ]] || die "$1 carries no OCI index"
+    while IFS= read -r d; do
+        mf=$root/blobs/sha256/$d
+        [[ -f $mf ]] || die "$1 references blob sha256:$d but does not carry it"
+        while IFS= read -r d2; do
+            blob=$root/blobs/sha256/$d2
+            [[ -f $blob ]] || die "$1 references blob sha256:$d2 but does not carry it"
+            if ! { tar -tzf "$blob" >/dev/null 2>&1 || tar -tf "$blob" >/dev/null 2>&1 ||
+                grep -qE '^[{[]' <(head -c 1024 "$blob"); }; then
+                die "$1 hides a manifest member (blob sha256:$d2) that is neither readable content nor an archive"
+            fi
+        done < <(grep -oE 'sha256:[a-f0-9]{64}' "$mf" | sed 's/^sha256://' | sort -u)
+    done < <(grep -oE 'sha256:[a-f0-9]{64}' "$root/index.json" | sed 's/^sha256://' | sort -u)
+}
 scan_tree=$WORK/scan-tree
 while IFS= read -r -d '' archive; do
     rm -rf "$scan_tree"
@@ -428,6 +464,9 @@ while IFS= read -r -d '' archive; do
         *.gz | *.tgz) tar -xzf "$archive" -C "$scan_tree" || die "cannot read the members of $archive" ;;
         *) tar -xf "$archive" -C "$scan_tree" || die "cannot read the members of $archive" ;;
     esac
+    if [[ $archive == *-oci.tar ]]; then
+        scan_oci "$archive" "$scan_tree"
+    fi
     while IFS= read -r -d '' member; do
         scan_file "$archive (member ${member#"$scan_tree"/})" "$member"
         scan_inside "$archive (member ${member#"$scan_tree"/})" "$member" 2
