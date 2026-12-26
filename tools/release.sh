@@ -68,7 +68,10 @@ command -v "$HELM" >/dev/null || die 'no helm: pass HELM_BIN or use nix develop 
 GITVERSION=${GITVERSION_BIN:-}
 if [[ -z $GITVERSION ]]; then
     for name in gitversion go-gitsemver; do
-        command -v "$name" >/dev/null && { GITVERSION=$name; break; }
+        if command -v "$name" >/dev/null; then
+            GITVERSION=$name
+            break
+        fi
     done
 fi
 [[ -n $GITVERSION ]] ||
@@ -88,7 +91,10 @@ if [[ -n $TAG && ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     die "RELEASE_VERSION=$TAG is not a version like v0.1.0"
 fi
 if [[ -z $TAG ]]; then
-    TAG=$(git tag --points-at HEAD --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+    # The refusal of grep with nothing to name is the ordinary case: most
+    # commits carry no release tag, and that answer is empty, not an error.
+    TAG=$(git tag --points-at HEAD --list 'v*' |
+        { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | head -1)
 fi
 if [[ -z $TAG ]]; then
     SEMVER=$("$GITVERSION" --show-variable SemVer) || die 'the version tool refused to answer'
@@ -240,7 +246,8 @@ run_as "${RUNTIME[@]}" save -o "$OUT/rainvector-cache_${VERSION}_linux_${HOSTARC
     "$IMAGE_REF" || die 'saving the image failed'
 # The image answers with its own stamp, which is how "the artifacts match"
 # is a fact an operator can check rather than a promise in a file.
-printed=$(run_as "${RUNTIME[@]}" run --rm "$IMAGE_REF" --version)
+printed=$(run_as "${RUNTIME[@]}" run --rm "$IMAGE_REF" --version) ||
+    die 'the built image would not answer --version'
 [[ $printed == "rainvector-cache $VERSION ($COMMIT)" ]] ||
     die "the image answers '$printed' for --version, not the release stamp"
 say "  rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar ($IMAGE_REF answers '$printed')"
@@ -329,7 +336,7 @@ else
         --dir "$WORK/state") || die 'refresh with the release binary failed'
     kill $provider_pid 2>/dev/null || true
     wait "$provider_pid" 2>/dev/null || true
-    snapshot=$(grep -m1 '^snapshot=' <<<"$refreshed" | cut -d= -f2-)
+    snapshot=$(grep -m1 '^snapshot=' <<<"$refreshed" | cut -d= -f2- || true)
     [[ $snapshot == "$WORK/state/"* && -f $snapshot ]] ||
         die "refresh did not name an installed snapshot: $refreshed"
     cat >"$WORK/ride.gpx" <<'GPX'
