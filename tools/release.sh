@@ -237,7 +237,8 @@ for pair in linux-amd64 linux-arm64; do
 done
 
 say 'Cache image'
-"$RUNTIME" version >/dev/null 2>&1 || die 'no container runtime: pass RUNTIME_CMD'
+run_as "${RUNTIME[@]}" version >/dev/null 2>&1 ||
+    die 'no container runtime: pass RUNTIME_CMD (and SUDO for a runtime that wants privilege)'
 IMAGE_REF=$IMAGE:$VERSION
 run_as "${RUNTIME[@]}" build \
     --build-arg "VERSION=$VERSION" --build-arg "REVISION=$COMMIT" \
@@ -280,7 +281,7 @@ base_digest=$(run_as "${RUNTIME[@]}" inspect --format '{{.Digest}}' docker.io/li
     printf '## Toolchain\n\n'
     printf -- '- %s\n' "$("$GO" version)"
     printf -- '- %s\n' "$("$HELM" version --short 2>/dev/null || "$HELM" version | head -1)"
-    printf -- '- %s (container runtime)\n' "$("$RUNTIME" version --format '{{.Client.Version}}' 2>/dev/null || "$RUNTIME" version | head -1)"
+    printf -- '- %s (container runtime)\n' "$(run_as "${RUNTIME[@]}" version --format '{{.Client.Version}}' 2>/dev/null || echo unknown)"
     printf -- '- %s\n' "$(tar --version | head -1)"
     printf -- '- builder base: golang:1.27-alpine%s\n\n' \
         "${base_digest:+, digest ${base_digest}}, pinned by tag; record its digest at pull time for a rebuild you must trust"
