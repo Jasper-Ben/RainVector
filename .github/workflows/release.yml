@@ -466,6 +466,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2016  # GraphQL query strings are literal on purpose
           v=$VERSION
           check_tag() {
               # The publish job's first step proved the tag; prove it again
@@ -482,7 +483,6 @@ jobs:
           (verify with: gh attestation verify <file> --owner ${GITHUB_REPOSITORY_OWNER})."
           check_tag
           to_upload=()
-          # shellcheck disable=SC2016  # the GraphQL query is literal on purpose
           # One successful, authenticated query answers existence — and
           # unlike the release-view shortcut, it answers it including
           # drafts, which a half-finished run leaves behind. A failed
@@ -508,9 +508,15 @@ jobs:
                       | jq -e '.data.repository.release.isDraft == true' >/dev/null
               }
               was_draft=$(jq -r .isDraft "$RUNNER_TEMP/release.json")
-              mapfile -t existing < <(gh api \
-                  "repos/${GITHUB_REPOSITORY}/releases/$release_id/assets?per_page=100" \
-                  --paginate --jq '.[].name')
+              # The asset list is fetched once, with its exit status in
+              # hand (a process substitution would swallow it), and both
+              # the comparison loop and the missing-asset decision read
+              # that one answer.
+              if ! gh api "repos/${GITHUB_REPOSITORY}/releases/$release_id/assets?per_page=100" \
+                  --paginate >"$RUNNER_TEMP/assets.json" 2>"$RUNNER_TEMP/assets.err"; then
+                  echo "could not list the assets release v$v already has" >&2
+                  cat "$RUNNER_TEMP/assets.err" >&2; exit 1; fi
+              mapfile -t existing < <(jq -r '.[].name' "$RUNNER_TEMP/assets.json")
               # Asset facts come from the registry, not from what a
               # download happens to leave behind: an interrupted upload
               # shows as a non-"uploaded" asset, and only such a proven
@@ -551,9 +557,8 @@ jobs:
                       echo "asset $name already published differs from this run's bytes" >&2
                       echo "refusing to replace it; docs/releasing.md, \"Re-running a failed release\"" >&2
                       exit 1; }
-              done < <(gh api "repos/${GITHUB_REPOSITORY}/releases/$release_id/assets?per_page=100" \
-                  --paginate \
-                  --jq '.[] | [.id, .name, .state, (.digest // "null")] | @tsv')
+              done < <(jq -r '.[] | [.id, .name, .state, (.digest // "null")] | @tsv' \
+                  "$RUNNER_TEMP/assets.json")
               for file in assets/*; do
                   name=${file#assets/}
                   [[ " ${existing[*]-} " == *" $name "* ]] || to_upload+=("$file")
