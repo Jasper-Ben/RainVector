@@ -466,7 +466,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # shellcheck disable=SC2016  # GraphQL query strings are literal on purpose
+          # GraphQL query strings: literal on purpose ($name placeholders are
+          # GraphQL's own, not the shell's).
+          # shellcheck disable=SC2016
+          existence_query='query($owner:String!,$repo:String!,$tag:String!){
+              repository(owner:$owner,name:$repo){
+                  release(tagName:$tag){ databaseId isDraft } } }'
+          # shellcheck disable=SC2016
+          draft_query='query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){isDraft}}}'
           v=$VERSION
           check_tag() {
               # The publish job's first step proved the tag; prove it again
@@ -489,10 +496,7 @@ jobs:
           # query is this step failing; only a proven null answer creates.
           if ! gh api graphql \
               -f owner="${GITHUB_REPOSITORY%%/*}" -f repo="${GITHUB_REPOSITORY##*/}" \
-              -f tag="v$v" \
-              -f query='query($owner:String!,$repo:String!,$tag:String!){
-                  repository(owner:$owner,name:$repo){
-                      release(tagName:$tag){ databaseId isDraft } } }' \
+              -f tag="v$v" -f query="$existence_query" \
               | jq -c '.data.repository.release' >"$RUNNER_TEMP/release.json" 2>&1; then
               echo "cannot tell whether release v$v exists; refusing to guess" >&2
               cat "$RUNNER_TEMP/release.json" >&2; exit 1; fi
@@ -504,7 +508,7 @@ jobs:
               is_draft() {
                   gh api graphql -f owner="${GITHUB_REPOSITORY%%/*}" \
                       -f repo="${GITHUB_REPOSITORY##*/}" -f tag="v$v" \
-                      -f 'query=query($owner:String!,$repo:String!,$tag:String!){repository(owner:$owner,name:$repo){release(tagName:$tag){isDraft}}}' \
+                      -f query="$draft_query" \
                       | jq -e '.data.repository.release.isDraft == true' >/dev/null
               }
               was_draft=$(jq -r .isDraft "$RUNNER_TEMP/release.json")
