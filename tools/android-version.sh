@@ -35,7 +35,7 @@ die() { printf 'android-version: %s\n' "$*" >&2; exit 1; }
 
 # code_of <semver> — echo the versionCode, or fail explaining why not.
 code_of() {
-    local v=$1 major minor pre stage n
+    local v=$1 major minor stage
     [[ $v =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-([a-zA-Z0-9]+)\.([0-9]+))?(\+[a-zA-Z0-9.-]+)?$ ]] ||
         die "'$v' is not X.Y.Z (optionally -alpha.N|-beta.N|-rc.N, optionally +build)"
     major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
@@ -83,6 +83,7 @@ case ${1:-} in
         ;;
     check)
         [[ $# -ge 2 ]] || die 'usage: android-version.sh check <semver> [tag…]'
+        wanted=${2%%+*}
         new=$(code_of "$2")
         shift 2
         if [[ $# -eq 0 ]]; then
@@ -95,6 +96,11 @@ case ${1:-} in
         worst_tag='' worst_code=-1
         for tag in ${tags[@]+"${tags[@]}"}; do
             [[ $tag =~ ^v(.+)$ ]] || continue
+            # The version being published is excluded by name: a tag push
+            # has already recorded it, and a retry of the same release is
+            # legitimate — reusing this version's own code is not a step
+            # backwards. Any *other* tag at an equal-or-higher code is.
+            [[ ${BASH_REMATCH[1]%%+*} == "$wanted" ]] && continue
             code=0
             if code=$(code_of "${BASH_REMATCH[1]}" 2>/dev/null); then
                 if ((code > worst_code)); then worst_code=$code; worst_tag=$tag; fi
@@ -102,7 +108,7 @@ case ${1:-} in
         done
         if ((worst_code >= new)); then
             printf 'android-version: %s would get versionCode %s, but published %s already holds %s\n' \
-                "$2" "$new" "$worst_tag" "$worst_code" >&2
+                "$wanted" "$new" "$worst_tag" "$worst_code" >&2
             printf 'android-version: Android cannot downgrade an installed app; publish a higher version\n' >&2
             exit 1
         fi

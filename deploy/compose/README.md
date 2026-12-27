@@ -137,7 +137,9 @@ docker compose -f compose.yaml -f store-filesystem.yaml restart cache ingest
 To run a *released* cache instead of a local build — the image the Helm chart
 and the release notes name, built for `linux/amd64` and `linux/arm64` from
 the tag — name it and decline the build (an air-gapped host can
-`podman load`/`docker load` the release's `…-oci.tar` instead of pulling):
+`podman load`/`docker load` the release's `…-oci.tar` instead of pulling;
+the loaded name carries the architecture, `…:X.Y.Z-amd64`, and that is the
+reference to name):
 
 ```sh
 RAINVECTOR_CACHE_IMAGE=ghcr.io/jasper-ben/rainvector-cache:X.Y.Z \

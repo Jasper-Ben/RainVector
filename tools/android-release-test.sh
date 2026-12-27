@@ -24,7 +24,6 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-repo=$PWD
 
 fails=0
 checks=0
@@ -123,11 +122,17 @@ expect_check() { # expect_check <ok|refuse> <semver> <tag…>
     return 0
 }
 expect_check ok '0.3.0' v0.1.0 v0.2.0
-expect_check refuse '0.2.0' v0.2.0
+# Republishing (or retrying) a version whose own tag is the only tag is not
+# a downgrade: the version's own tag is excluded from the comparison.
+expect_check ok '0.2.0' v0.2.0
 expect_check ok '0.3.0-rc.1' v0.2.0
 expect_check refuse '0.2.1' v0.3.0-rc.1
 expect_check ok '0.3.0' v0.2.0 v0.1-cache-preview
 expect_check refuse '22.0.0' v0.2.0
+# and a same-number tag carrying build metadata is the same claim, not a
+# competing publication.
+expect_check ok '0.3.0' v0.3.0 v0.2.0
+expect_check ok '0.3.0' v0.3.0+build7 v0.2.0
 
 # --- seam: android-verify-apk.sh -----------------------------------------------
 
@@ -289,6 +294,9 @@ run_provision() {
 
 backup=$sandbox/.keystore/rainvector-release-signing-backup.tar.gz.gpg
 ksfile=$sandbox/.keystore/rainvector-release-keystore.jks
+# The stub keytool's certificate for alias N is the bytes CERT-N; the
+# fingerprint published for identity 1 is its SHA-256.
+want_fp=$(sha256sum <(printf 'CERT-1') | cut -d' ' -f1)
 
 # First provision: keystore, encrypted backup beside it, all secrets set.
 if run_provision provision; then
@@ -316,11 +324,14 @@ if gpg --quiet --output "$b/backup.tar" --decrypt "$backup" 2>/dev/null && tar -
         fail 'the backup does not hold the keystore it generated'
     fi
     cred=$(find "$b" -name 'credentials*' -o -name '*.env' | head -1)
-    if [[ -n $cred ]] && grep -q 'KEYSTORE_PASSWORD=' "$cred" && grep -q 'KEY_ALIAS=' "$cred"; then
+    if [[ -n $cred ]] && grep -q 'KEYSTORE_PASSWORD=' "$cred" && grep -q 'KEY_ALIAS=' "$cred" &&
+        grep -q 'CERT_FINGERPRINT=' "$cred"; then
         pass 'the backup carries the recovery credentials'
     else
         fail "the backup lacks the recovery credentials: $(tar -tf "$b/backup.tar")"
     fi
+    assert_eq 'the backed-up fingerprint is the certificate hash' \
+        "$want_fp" "$(sed -nE 's/RAINVECTOR_ANDROID_CERT_FINGERPRINT=//p' "$cred" | head -1)"
     stored_pw=$(sed -nE 's/RAINVECTOR_ANDROID_KEYSTORE_PASSWORD=//p' "$cred" | head -1)
     [[ -n $stored_pw ]] &&
         { grep -qF "$stored_pw" "$pg/keytool.log" && fail 'a password reached a keytool command line' ||
@@ -341,7 +352,6 @@ if base64 -d <(sed -nE 's/^RAINVECTOR_ANDROID_KEYSTORE=//p' "$pg/secrets") |
 else
     fail 'the keystore secret does not decode to the keystore bytes'
 fi
-want_fp=$(sha256sum <(printf 'CERT-1') | cut -d' ' -f1)
 got_fp=$(sed -nE 's/^RAINVECTOR_ANDROID_CERT_FINGERPRINT=//p' "$pg/secrets")
 assert_eq 'the published fingerprint is the certificate SHA-256' "$want_fp" "$got_fp"
 # keytool was told RSA 4096 and 10000 days, the documented identity.
@@ -420,6 +430,8 @@ if run_provision "restore-secrets --fingerprint $want_fp --confirm-recover"; the
     pass 'restore-secrets restores from the backup'
     grep -q '^RAINVECTOR_ANDROID_KEYSTORE=' "$pg/secrets" &&
         pass 'the restored keystore secret is in place' || fail 'restore-secrets set no keystore'
+    assert_eq 'the restored fingerprint secret is the verified identity' "$want_fp" \
+        "$(sed -nE 's/^RAINVECTOR_ANDROID_CERT_FINGERPRINT=//p' "$pg/secrets")"
 else
     fail "restore-secrets failed: $out"
 fi
@@ -432,6 +444,23 @@ if run_provision "restore-secrets --fingerprint 11111111111111111111111111111111
     fail 'restore-secrets ran with the wrong identity'
 else
     pass 'restore-secrets refuses when the backup is not the expected identity'
+fi
+
+# Encryption honours the public key file, not the maintainer's keyring:
+# provisioning on a machine whose keyring never saw those keys still works,
+# because the recipients were imported from .keystore/public-key.asc.
+sandbox4=$pg/repo4
+mkdir -p "$sandbox4/.keystore" "$pg/empty-keyring"
+cp "$sandbox/.keystore/public-key.asc" "$sandbox4/.keystore/"
+: >"$pg/secrets4"
+if out=$(KEYTOOL_LOG=/dev/null GH_LOG=/dev/null GH_SECRETS="$pg/secrets4" GH_FAIL_ON= \
+    PATH="$stub:$PATH" GNUPGHOME="$pg/empty-keyring" KEYSTORE_DIR="$sandbox4/.keystore" \
+    bash "$provision_tool" provision 2>&1) &&
+    gpg --output "$pg/dec4.tar" --decrypt "$sandbox4/.keystore/rainvector-release-signing-backup.tar.gz.gpg" 2>/dev/null &&
+    tar -tf "$pg/dec4.tar" credentials.env >/dev/null 2>&1; then
+    pass 'provision encrypts to the public key file alone, and the holder can decrypt'
+else
+    fail "provision on an empty keyring failed: $out"
 fi
 
 # Rotation is never a side effect of provisioning.

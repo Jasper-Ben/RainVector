@@ -17,9 +17,9 @@ val releaseVersionCode = providers.environmentVariable("RAINVECTOR_VERSION_CODE"
 val keystoreFile = providers.environmentVariable("RAINVECTOR_KEYSTORE_FILE")
 val keystorePassword = providers.environmentVariable("RAINVECTOR_KEYSTORE_PASSWORD")
 val signingKeyAlias = providers.environmentVariable("RAINVECTOR_KEY_ALIAS")
-val keyPassword = providers.environmentVariable("RAINVECTOR_KEY_PASSWORD")
+val signingKeyPassword = providers.environmentVariable("RAINVECTOR_KEY_PASSWORD")
 
-val signingComplete = listOf(keystoreFile, keystorePassword, signingKeyAlias, keyPassword)
+val signingComplete = listOf(keystoreFile, keystorePassword, signingKeyAlias, signingKeyPassword)
     .all { it.orNull?.isNotEmpty() == true } && keystoreFile.orNull?.let { file(it).isFile } == true
 val unsignedRelease = providers.environmentVariable("RAINVECTOR_UNSIGNED_RELEASE").orNull == "1"
 
@@ -75,7 +75,7 @@ android {
                 storeFile = file(keystoreFile.get())
                 storePassword = keystorePassword.get()
                 keyAlias = signingKeyAlias.get()
-                keyPassword = keyPassword.get()
+                keyPassword = signingKeyPassword.get()
             }
         }
     }

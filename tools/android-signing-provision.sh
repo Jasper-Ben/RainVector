@@ -213,7 +213,7 @@ set_secret() {
 # set_all_secrets <keystore> <credentials.env> — the five, in a documented
 # order; any failure aborts, and the message names the retry path.
 set_all_secrets() {
-    local ks=$1 cred=$2 name value
+    local ks=$1 name
     base64 <"$ks" >"$WORK/keystore.b64"
     printf '%s' "$RECOVERED_ALIAS" >"$WORK/alias"
     printf '%s' "$RECOVERED_STOREPASS" >"$WORK/storepass"
@@ -239,22 +239,27 @@ set_all_secrets() {
 # generate_identity — the keystore itself, then its fingerprint; passwords
 # only ever existed in the environment and the credentials file.
 generate_identity() {
-    local storepass keypass
-    storepass=$(new_password) keypass=$(new_password)
-    export RV_TMP_STOREPASS=$storepass RV_TMP_KEYPASS=$keypass
+    local storepass
+    storepass=$(new_password)
+    # PKCS12 — keytool's default keystore type — stores one password for
+    # the whole file: a distinct key password would be generated, warned
+    # about, and ignored. One password, named twice, so the secret layout
+    # keeps its meaning if the format ever allows the split.
+    export RV_TMP_STOREPASS=$storepass RV_TMP_KEYPASS=$storepass
     rm -f "$keystore"
     "$keytool" -genkeypair -keystore "$keystore" -alias "$alias_name" \
         -keyalg RSA -keysize 4096 -validity 10000 \
         -storepass:env RV_TMP_STOREPASS -keypass:env RV_TMP_KEYPASS \
         -dname 'CN=RainVector Release, O=RainVector, C=NL' ||
         die 'keytool refused to generate the identity'
-    printf 'RAINVECTOR_ANDROID_KEYSTORE_PASSWORD=%s\nRAINVECTOR_ANDROID_KEY_PASSWORD=%s\nRAINVECTOR_ANDROID_KEY_ALIAS=%s\n' \
-        "$storepass" "$keypass" "$alias_name" >"$WORK/credentials.env"
-    RECOVERED_STOREPASS=$storepass RECOVERED_KEYPASS=$keypass RECOVERED_ALIAS=$alias_name
+    RECOVERED_STOREPASS=$storepass RECOVERED_KEYPASS=$storepass RECOVERED_ALIAS=$alias_name
     # Read the certificate back while the password is still in the
     # environment: the fingerprint comes from the keystore's own key, not
-    # from a claim beside it.
+    # from a claim beside it. It travels in the backup, so recovery can
+    # restore all five secrets, not four and a gap.
     RECOVERED_FINGERPRINT=$(fingerprint_of "$keystore" RV_TMP_STOREPASS)
+    printf 'RAINVECTOR_ANDROID_KEYSTORE_PASSWORD=%s\nRAINVECTOR_ANDROID_KEY_PASSWORD=%s\nRAINVECTOR_ANDROID_KEY_ALIAS=%s\nRAINVECTOR_ANDROID_CERT_FINGERPRINT=%s\n' \
+        "$storepass" "$storepass" "$alias_name" "$RECOVERED_FINGERPRINT" >"$WORK/credentials.env"
     unset RV_TMP_STOREPASS RV_TMP_KEYPASS
 }
 
@@ -272,14 +277,24 @@ write_backup() {
     cp "$keystore" "$WORK/rainvector-release-keystore.jks"
     (cd "$WORK" && tar -cf "$WORK/payload.tar" rainvector-release-keystore.jks credentials.env) ||
         die 'could not assemble the backup payload'
-    "$gpg" --batch --quiet "${enc[@]}" --encrypt -o "$WORK/backup.gpg" "$WORK/payload.tar" ||
+    # Encrypt through the keyring imported from the public key file, not
+    # whatever the maintainer's default keyring happens to hold: the public
+    # key is the promise, and the encryption must honour it on a machine
+    # that has never seen those keys.
+    "$gpg" --batch --quiet --no-default-keyring \
+        --keyring "$WORK/pubring/pubring.kbx" --trust-model always \
+        "${enc[@]}" --encrypt -o "$WORK/backup.gpg" "$WORK/payload.tar" ||
         die 'encryption of the backup failed; nothing was configured'
-    # Structure check of the ciphertext: it must demand a key (PKESK) and
-    # carry data — not an empty or plaintext file.
-    "$gpg" --batch --list-packets "$WORK/backup.gpg" >/dev/null 2>&1 ||
-        die 'the encrypted backup is not readable even as ciphertext'
-    "$gpg" --batch --list-packets "$WORK/backup.gpg" | grep -q 'pubkey enc packet' ||
-        die 'the backup is not encrypted to a recipient key'
+    # Structure check of the ciphertext: the packet dump must open with a
+    # recipient packet (PKESK). The exit status cannot be the test — gpg
+    # tries to decrypt while listing, and a machine that legitimately holds
+    # only the public key (any maintainer who is not the key holder) must
+    # still be able to verify that the bytes demand that key.
+    packets=$("$gpg" --batch --list-packets "$WORK/backup.gpg" 2>&1) || true
+    grep -q ':pubkey enc packet:' <<<"$packets" ||
+        die 'the encrypted backup is not encrypted to a recipient key'
+    grep -qE ':encrypted (data|packet)' <<<"$packets" ||
+        die 'the encrypted backup carries no data'
     mv "$WORK/backup.gpg" "$backup"
     rm -f "$WORK/payload.tar"
 }
@@ -341,6 +356,9 @@ case $cmd in
         unset RV_VERIFY_STOREPASS
         [[ $got == "$parse_expect" ]] ||
             die "the backup is not the expected identity ($got ≠ $parse_expect); refusing to publish secrets for a key nobody vouched for"
+        # The fingerprint secret is set to what was just verified against
+        # the keystore's own certificate — not to what the file claimed.
+        RECOVERED_FINGERPRINT=$got
         say 'Restoring the GitHub Actions signing secrets'
         set_all_secrets "$d/rainvector-release-keystore.jks" "$d/credentials.env"
         say 'Secrets restored from the verified backup'

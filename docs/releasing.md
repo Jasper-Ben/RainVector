@@ -142,7 +142,7 @@ builds and verifies in two jobs and publishes in a third:
 | --- | --- |
 | `release` | `tools/release.sh` with `RELEASE_IMAGE_ARCHES="amd64 arm64"`: the CLI for both platforms, the cache image for both platforms (the foreign half under qemu), the chart, the records — verified by the CLI workflows and the Compose smoke before any artifact leaves the job. |
 | `android` | `tools/android-build.sh release` from the tagged source: the APK signed with the one release key, then verified — signature, certificate fingerprint, package identity and both version fields — before its bytes leave the job. Missing signing secrets fail the job; the release is never downgraded to a debug or unsigned APK. |
-| `publish` | the GitHub Release with every asset, the image index and the chart to GHCR, SHA-256 records, and build attestations. A destination that already holds this version aborts the publish rather than replacing bytes (see *Re-running a failed release*). |
+| `publish` | registries first — the image index and the chart to GHCR, each refused if that version already exists — then the GitHub Release itself, created last because creation is what marks the version published; nothing is downloadable until what the chart renders is already in place. SHA-256 records and build attestations close the job. |
 
 What lands, under the names users will type:
 
@@ -168,8 +168,8 @@ attestation made by the workflow run that built it. Verify:
 
 ```sh
 gh attestation verify rainvector_X.Y.Z_linux_amd64.tar.gz --owner Jasper-Ben
-gh attestation verify --owner Jasper-Ben \
-    --digest sha256:<image digest> ghcr.io/jasper-ben/rainvector-cache
+gh attestation verify "ghcr.io/jasper-ben/rainvector-cache@sha256:<image digest>" \
+    --owner Jasper-Ben
 ```
 
 Installing a release follows the two deployment guides with the artifact
@@ -180,8 +180,11 @@ named instead of built:
 RAINVECTOR_CACHE_IMAGE=ghcr.io/jasper-ben/rainvector-cache:X.Y.Z \
     podman compose -f compose.yaml -f store-filesystem.yaml up -d --no-build
 # (With a Docker runtime: docker compose, the same line.)
-# Air-gapped: load the archive instead of pulling —
-podman load -i rainvector-cache_X.Y.Z_linux_<arch>-oci.tar
+# Air-gapped: load the archive instead of pulling; it arrives named with
+# its architecture, so that is the reference to run:
+podman load -i rainvector-cache_X.Y.Z_linux_amd64-oci.tar
+RAINVECTOR_CACHE_IMAGE=ghcr.io/jasper-ben/rainvector-cache:X.Y.Z-amd64 \
+    podman compose -f compose.yaml -f store-filesystem.yaml up -d --no-build
 # Kubernetes (deploy/helm/README.md; the released chart already names the
 # published image, its appVersion supplying the tag):
 helm install rainvector oci://ghcr.io/jasper-ben/rainvector \
