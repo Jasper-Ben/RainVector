@@ -138,7 +138,7 @@ jobs:
         # finished bundle for credential shapes before hashing it.
         run: |
           set -euo pipefail
-          sudo git config --global --add "safe.directory=$GITHUB_WORKSPACE"
+          sudo git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sudo env PATH="$PATH" RELEASE_IMAGE_ARCHES="amd64 arm64" \
               RELEASE_REQUIRE_QEMU="$RELEASE_REQUIRE_QEMU" \
               nix develop .#deploy --command bash tools/release.sh

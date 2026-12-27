@@ -21,6 +21,13 @@ artifacts by hash so a substituted binary fails the build.
 | Go module `golang.org/x/mobile` (tool) | v0.0.0-20261210021432-8278c22f72ca | BSD-3-Clause | gomobile/gobind; `bind/` runtime linked into the AAR |
 | `app/libs/rainvector.aar` | built, never downloaded | MIT + BSD-3-Clause (Go runtime) | this repository's `mobile` package |
 
+Release lint also resolves AGP's lint, IntelliJ and UAST tools and their
+build-time dependencies, including Groovy, Apache HttpClient, Commons Codec
+and Kotlin reflection; these do not ship in the APK. Their SHA-256 pins were
+calculated from Google Maven or Maven Central artifacts. Google's published
+SHA-256 checksums were compared where available; the Kotlin reflection files
+were also compared with Google's Maven Central mirror.
+
 Transitive runtime code in the APK reaches only through these roots: the
 AndroidX/Compose family (AOSP artifacts, Apache-2.0 throughout), the Kotlin
 stdlib and coroutines (Apache-2.0), and the Go runtime plus `golang.org/x`
