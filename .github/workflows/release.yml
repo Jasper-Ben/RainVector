@@ -139,8 +139,14 @@ jobs:
         run: |
           set -euo pipefail
           sudo git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # The Nix-pinned Podman uses Netavark 2, which no longer supports
+          # the iptables driver that the runner's configuration may select.
+          # Preserve the runner's other settings while choosing nftables for
+          # all rootful Podman and podman-compose calls in the release cut.
+          printf '[network]\nfirewall_driver = "nftables"\n' >"$RUNNER_TEMP/rainvector-containers.conf"
           sudo env PATH="$PATH" RELEASE_IMAGE_ARCHES="amd64 arm64" \
               RELEASE_REQUIRE_QEMU="$RELEASE_REQUIRE_QEMU" \
+              CONTAINERS_CONF_OVERRIDE="$RUNNER_TEMP/rainvector-containers.conf" \
               nix develop .#deploy --command bash tools/release.sh
       - uses: actions/upload-artifact@v4
         with:
