@@ -41,6 +41,14 @@ below, because the stamp and the tag are compared, not assumed.
 
 ## Cutting the release
 
+Before creating a tag, run **Actions → Release preflight → Run workflow**.
+Leave `commit` empty for the current `develop` tip, or supply a commit on
+`develop`. The summary reports the checked commit, GitVersion's answer, the
+candidate tag and commands to tag that exact commit. The preflight creates
+nothing. It refuses an existing candidate tag; rerun it if `develop` or tags
+change before you push. The manual workflow must first be present on the
+repository's default branch. The tag-push workflow remains the final proof.
+
 The normal cut is hosted: pushing the tag `vX.Y.Z` runs
 [`.github/workflows/release.yml`](../.github/workflows/release.yml), which
 proves the tag, runs the cut below from that exact commit, verifies what it
@@ -53,7 +61,7 @@ git push origin v0.4.0                     # this push *is* the release
 ```
 
 The workflow refuses a tag that does not point at the triggering commit, is
-not on `main`, or disagrees with what GitVersion computes from that
+not on `develop`, or disagrees with what GitVersion computes from that
 history — inconsistent tags are rejected, not published around.
 
 The same cut can be run locally — as a rehearsal, or to cut from a machine

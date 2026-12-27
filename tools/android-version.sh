@@ -27,7 +27,7 @@
 # band width), and the whole code must fit Android's 32-bit ceiling of
 # 2,147,483,647 — versions up to 21.474.836 fit; anything beyond is refused,
 # not silently wrapped. The repository's GitVersion rules (tags plus the
-# `+semver:` directives on main) keep releases increasing, which is what makes
+# `+semver:` directives on develop) keep releases increasing, which is what makes
 # the mapping safe to publish; `check` is the belt.
 set -euo pipefail
 

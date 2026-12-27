@@ -32,7 +32,7 @@ permissions: {}
 jobs:
   # What every other job first proves, so no credential-bearing or
   # artifact-producing work runs against a tag the history disputes: the tag
-  # names exactly this run's commit, sits on the main line, and equals the
+  # names exactly this run's commit, sits on develop, and equals the
   # version GitVersion computes from that history (tags plus the `+semver:`
   # directives the commits carry).
   prove:
@@ -63,9 +63,9 @@ jobs:
               echo "'$TAG' names commit $tag_commit, not the triggering commit $GITHUB_SHA" >&2
               echo "inconsistent tag: the release would stamp artifacts the tag does not name" >&2
               exit 1; }
-          git fetch -q origin main
-          git merge-base --is-ancestor "refs/tags/$TAG" refs/remotes/origin/main || {
-              echo "'$TAG' is not on main; releases ship from the main line" >&2; exit 1; }
+          git fetch -q origin develop
+          git merge-base --is-ancestor "refs/tags/$TAG" refs/remotes/origin/develop || {
+              echo "'$TAG' is not on develop; releases ship from develop" >&2; exit 1; }
           # GitVersion asked with the triggering tag in place would just
           # echo the tag back — so the tag is removed from this clone and
           # GitVersion recomputes from what remains: previous tags plus

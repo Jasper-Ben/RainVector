@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: MIT
+# Read-only version preflight; pushing the reported tag starts release.yml.
+name: Release preflight
+
+"on":
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Commit on develop to release (empty means the current develop tip)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.commit || 'develop' }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Calculate the release tag
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse 'HEAD^{commit}')
+          git fetch -q origin develop
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/develop || {
+              echo "Commit $commit is not on develop; the release workflow would reject it" >&2
+              exit 1
+          }
+          # Match release.yml's proof, which removes the candidate tag before
+          # invoking the version tool on a detached checkout of the commit.
+          computed=$(nix develop .#deploy --command gitversion --show-variable SemVer)
+          [[ $computed =~ ^([0-9]+\.[0-9]+\.[0-9]+)($|-) ]] || {
+              echo "GitVersion answered '$computed'; cannot determine a release tag" >&2
+              exit 1
+          }
+          tag="v${BASH_REMATCH[1]}"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "Tag $tag already exists; refusing to suggest it as a new release" >&2
+              exit 1
+          fi
+          {
+              echo '## Release preflight'
+              echo
+              echo "- Commit: \`$commit\`"
+              echo "- GitVersion: \`$computed\`"
+              echo "- Candidate tag: \`$tag\`"
+              echo
+              echo 'No tag or release was created. Re-run preflight if develop or tags change.'
+              echo 'To release this exact commit:'
+              echo '```sh'
+              echo "git tag -a $tag -m 'RainVector $tag' $commit"
+              echo "git push origin $tag"
+              echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
