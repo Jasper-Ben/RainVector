@@ -1,27 +1,25 @@
 # SPDX-License-Identifier: MIT
 #
-# The hosted release cut (issue #35): pushing the tag vX.Y.Z releases from
-# that exact commit, and a rerun of this workflow is the retry documented in
-# docs/releasing.md. It is the same release process the maintainer runs
-# locally — tools/release.sh, tools/android-build.sh, the same verification
-# smokes — never a second one. The version is not typed here either: GitVersion
-# computes it from history, and the tag must agree with that answer, or the
-# release refuses to exist.
+# A maintainer starts the hosted release (issue #35). GitVersion names the
+# version, this workflow creates its annotated tag, and every artifact is
+# built from the selected commit. A rerun retries the same immutable tag.
 name: Release
 
 "on":
-  push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Full commit SHA on develop (empty means the dispatched develop commit)'
+        required: false
+        type: string
 
-# One release at a time across the whole repository — not one per tag: two
-# tags pushed close together must not let the older build pass the
-# versionCode gate before the newer one exists and then publish after it.
+# One release at a time across the repository: an older build must not pass
+# the versionCode gate before a newer one exists and then publish after it.
 # Never cancel a publishing half-way.
 concurrency:
   group: release
   cancel-in-progress: false
-  # Queue without ever replacing a pending run: a later tag push must not
+  # Queue without ever replacing a pending run: a later dispatch must not
   # cancel a release already waiting behind it, then fail on the older
   # one's gate. (`queue: max` is GitHub's documented schema since 2026-05;
   # actionlint schemas shipped before then reject the key.)
@@ -30,64 +28,48 @@ concurrency:
 permissions: {}
 
 jobs:
-  # What every other job first proves, so no credential-bearing or
-  # artifact-producing work runs against a tag the history disputes: the tag
-  # names exactly this run's commit, sits on develop, and equals the
-  # version GitVersion computes from that history (tags plus the `+semver:`
-  # directives the commits carry).
+  # Select the source, calculate its version, and create or verify its tag
+  # before any artifact-producing work runs. This job alone can create tags.
   prove:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: release
     permissions:
-      contents: read
+      contents: write
     outputs:
       version: ${{ steps.tag.outputs.version }}
       commit: ${{ steps.tag.outputs.commit }}
     steps:
+      - name: Require the develop workflow
+        env:
+          SELECTED_COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ $GITHUB_REF == refs/heads/develop ]] || {
+              echo 'Run the release workflow from develop' >&2; exit 1; }
+          [[ -z $SELECTED_COMMIT || $SELECTED_COMMIT =~ ^[a-fA-F0-9]{40}$ ]] || {
+              echo 'The selected commit must be a full 40-digit Git SHA' >&2; exit 1; }
+      # Keep the dispatched workflow's release-tag helper even when an older
+      # source commit was selected; its checkout is a separate directory.
       - uses: actions/checkout@v5
         with:
-          # The whole history and every tag: GitVersion computes the version
-          # from both, and the cut compares what it computes with the tag
-          # that triggered this run. A shallow clone makes both blind.
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          path: release-source
           fetch-depth: 0
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
-      - name: Prove the tag
+      - name: Prepare the release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="$GITHUB_REF_NAME"
-          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-              echo "release runs from a vX.Y.Z tag, not '$TAG'" >&2; exit 1; }
-          tag_commit=$(git rev-parse "refs/tags/$TAG^{commit}")
-          [[ $tag_commit == "$GITHUB_SHA" ]] || {
-              echo "'$TAG' names commit $tag_commit, not the triggering commit $GITHUB_SHA" >&2
-              echo "inconsistent tag: the release would stamp artifacts the tag does not name" >&2
-              exit 1; }
-          git fetch -q origin develop
-          git merge-base --is-ancestor "refs/tags/$TAG" refs/remotes/origin/develop || {
-              echo "'$TAG' is not on develop; releases ship from develop" >&2; exit 1; }
-          # GitVersion asked with the triggering tag in place would just
-          # echo the tag back — so the tag is removed from this clone and
-          # GitVersion recomputes from what remains: previous tags plus
-          # the `+semver:` directives since. Equality is what proves the
-          # tag is the number the history intends; and because
-          # base-version/next-version in GitVersion.yml anchor the answer
-          # even with no tags at all, there is no history this check has
-          # to excuse itself from.
-          git tag -d "$TAG" >/dev/null
-          computed=$(nix develop .#deploy --command gitversion --show-variable SemVer)
-          # With no tags left at all the tool labels the head
-          # (X.Y.Z-HEAD.N); the number itself is the anchor either way.
-          [[ $computed =~ ^([0-9]+\.[0-9]+\.[0-9]+)($|-) ]] || {
-              echo "GitVersion answered '$computed'; cannot reconcile a tag with that" >&2
-              exit 1; }
-          [[ "v${BASH_REMATCH[1]}" == "$TAG" ]] || {
-              echo "GitVersion computes ${BASH_REMATCH[1]} from this history without '$TAG'; the tag says ${TAG#v}" >&2
-              echo "inconsistent tag: artifacts would disagree about the version" >&2
-              exit 1; }
-          echo "version=${TAG#v}" >>"$GITHUB_OUTPUT"
-          echo "commit=$GITHUB_SHA" >>"$GITHUB_OUTPUT"
-        id: tag
+          cd release-source
+          nix develop .#deploy --command bash "$GITHUB_WORKSPACE/tools/release-tag.sh"
 
   # Name the version, cut and verify the bundle. Nothing is published from here.
   release:
@@ -105,6 +87,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.prove.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
@@ -171,6 +154,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.prove.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
@@ -263,12 +247,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.prove.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
       - name: Anchor on the remote tag
         # Before anything is pushed: the release, existing or new, may
-        # only describe the commit this run was triggered from — the tag
+        # only describe the selected commit — the tag
         # as the remote holds it NOW, fetched fresh and never trusting
         # what the checkout happened to remember. A failed fetch is a
         # failed release, not a licence to compare against stale state.
@@ -428,13 +413,31 @@ jobs:
               | grep -qF "$IMAGE:$v" || {
               echo 'the published chart does not resolve to the published image' >&2; exit 1; }
           rm -rf "$pull"
+      # GitHub's generated predicate names the dispatched workflow commit.
+      # Record the selected source as an additional dependency when it differs
+      # (and also when equal), without falsifying the workflow identity.
+      - name: Generate build provenance
+        id: provenance
+        uses: actions/attest-build-provenance/predicate@v2
+      - name: Record the release source in provenance
+        env:
+          PREDICATE: ${{ steps.provenance.outputs.predicate }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PREDICATE" | jq \
+              --arg uri "git+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY@refs/tags/v$VERSION" \
+              --arg commit "$COMMIT" \
+              'if (.buildDefinition.resolvedDependencies | type) == "array" then
+                 .buildDefinition.resolvedDependencies += [{"uri": $uri, "digest": {"gitCommit": $commit}}]
+               else error("missing workflow provenance dependencies") end' \
+              >"$RUNNER_TEMP/release-provenance.json"
       - name: Attest the release assets
-        # Attestations precede the release: a broken attestation step must
-        # fail a run whose registries are already consistent, not leave a
-        # published release whose promised attestation never landed.
-        uses: actions/attest-build-provenance@v2
+        # Attestations precede publication; a failure leaves no release.
+        uses: actions/attest@v2
         with:
           subject-path: assets/*
+          predicate-type: ${{ steps.provenance.outputs.predicate-type }}
+          predicate-path: ${{ runner.temp }}/release-provenance.json
       - name: Stage registry credentials for attestation
         # The registry-copy attestation authenticates like Docker: same
         # token, one more shape, on the ephemeral runner — and deleted by
@@ -454,10 +457,12 @@ jobs:
           # argument vector of any process anyone could list.
           printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" >"$HOME/.docker/config.json"
       - name: Attest the published image
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest@v2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.image.outputs.digest }}
+          predicate-type: ${{ steps.provenance.outputs.predicate-type }}
+          predicate-path: ${{ runner.temp }}/release-provenance.json
           push-to-registry: true
       - name: Forget the registry credentials
         if: always()

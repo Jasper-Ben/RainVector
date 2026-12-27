@@ -41,28 +41,20 @@ below, because the stamp and the tag are compared, not assumed.
 
 ## Cutting the release
 
-Before creating a tag, run **Actions → Release preflight → Run workflow**.
-Leave `commit` empty for the current `develop` tip, or supply a commit on
-`develop`. The summary reports the checked commit, GitVersion's answer, the
-candidate tag and commands to tag that exact commit. The preflight creates
-nothing. It refuses an existing candidate tag; rerun it if `develop` or tags
-change before you push. The manual workflow must first be present on the
-repository's default branch. The tag-push workflow remains the final proof.
+Run **Actions → Release → Run workflow**, selecting `develop` as the workflow
+branch. Leave `commit` empty to release the `develop` commit captured when
+the run was dispatched, or supply a full commit SHA on `develop`. The workflow must
+first exist on the repository's default branch, and the `release` environment
+must permit the run to create tags.
 
-The normal cut is hosted: pushing the tag `vX.Y.Z` runs
-[`.github/workflows/release.yml`](../.github/workflows/release.yml), which
-proves the tag, runs the cut below from that exact commit, verifies what it
-built, and publishes it (see *Publishing*). Tag pushes are the maintainer's
-act of will; nothing publishes without one.
-
-```sh
-git tag -a v0.4.0 -m 'RainVector v0.4.0'   # at the commit GitVersion agrees on
-git push origin v0.4.0                     # this push *is* the release
-```
-
-The workflow refuses a tag that does not point at the triggering commit, is
-not on `develop`, or disagrees with what GitVersion computes from that
-history — inconsistent tags are rejected, not published around.
+The workflow calculates the stable version with GitVersion, creates the
+annotated `vX.Y.Z` tag on that exact commit, then builds, verifies and
+publishes the artifacts (see *Publishing*). Starting the workflow is the
+maintainer's decision to release; pushing a tag alone does not start it.
+The workflow refuses commits outside `develop`, inconsistent or multiple
+release tags on the selected commit, and version collisions with a tag on a
+different commit. It never moves a tag. An existing tag is reused only when
+it names the selected commit and agrees with GitVersion.
 
 The same cut can be run locally — as a rehearsal, or to cut from a machine
 without the hosted pipeline:
@@ -142,12 +134,13 @@ To assemble without any verification (a rehearsal, not a distribution cut):
 
 ## Publishing
 
-Publishing is the workflow's job, not the maintainer's: the tag push runs
-[`.github/workflows/release.yml`](../.github/workflows/release.yml), which
-builds and verifies in two jobs and publishes in a third:
+Publishing is the workflow's job, not the maintainer's: the manually started
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) prepares
+the tag, builds and verifies in two jobs, and publishes in a third:
 
 | Step | What it does, and refuses |
 | --- | --- |
+| `prove` | Calculates the version, creates an annotated tag without overwriting an existing tag, and proves it names the selected commit on `develop`. |
 | `release` | `tools/release.sh` with `RELEASE_IMAGE_ARCHES="amd64 arm64"`: the CLI for both platforms, the cache image for both platforms (the foreign half under qemu), the chart, the records — verified by the CLI workflows and the Compose smoke before any artifact leaves the job. |
 | `android` | `tools/android-build.sh release` from the tagged source: the APK signed with the one release key, then verified — signature, certificate fingerprint, package identity and both version fields — before its bytes leave the job. Missing signing secrets fail the job; the release is never downgraded to a debug or unsigned APK. |
 | `publish` | registries first — the image index and the chart to GHCR, each decided by digest: identical bytes already published are skipped, different bytes abort the job — then build attestations for every asset and the image (a missing attestation therefore fails a rerun *before* publication, not after), and only then the GitHub Release, created last because creation is what marks the version published. Nothing is downloadable until what the chart renders is already in place. |
@@ -184,7 +177,9 @@ GitHub Release — including the bundle tarball and the APK — so a downloader
 who took one file can ask what the whole release hashed to.
 
 Each file asset, and the image at its digest, also carries a signed build
-attestation made by the workflow run that built it. Verify:
+attestation made by the workflow run that built it. Its provenance records
+both the dispatched workflow commit and the selected source tag and commit,
+which may differ. Verify:
 
 ```sh
 gh attestation verify rainvector_X.Y.Z_linux_amd64.tar.gz --owner Jasper-Ben
@@ -217,9 +212,13 @@ helm install rainvector oci://ghcr.io/jasper-ben/rainvector \
 ## Re-running a failed release
 
 A failed run is retried from the Actions UI — *Run again* re-runs the failed
-jobs, and re-running just `publish` reuses the artifacts the successful
-jobs uploaded. Each destination decides what a pre-existing publication
-means, and none of them silently replaces bytes users may already hold:
+jobs against the original selected commit, and re-running just `publish`
+reuses the artifacts the successful jobs uploaded. A new manual run can
+select the same commit: it reuses its tag only after verifying the tag and
+version. To include a fix committed after the tag, start a new release from
+the newer commit; never move the old tag. Each destination decides what a
+pre-existing publication means, and none silently replaces bytes users may
+already hold:
 
 - **GitHub Release** — an existing release stays; the rerun downloads
   what is already published and compares bytes, skipping what matches and

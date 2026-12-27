@@ -106,7 +106,7 @@ case ${1:-} in
         worst_tag='' worst_code=-1
         for tag in ${tags[@]+"${tags[@]}"}; do
             [[ $tag =~ ^v(.+)$ ]] || continue
-            # The version being published is excluded by name: a tag push
+            # The version being published is excluded by name: its tag
             # has already recorded it, and a retry of the same release is
             # legitimate — reusing this version's own code is not a step
             # backwards. Any *other* tag at an equal-or-higher code is.

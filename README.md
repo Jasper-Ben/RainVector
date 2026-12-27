@@ -191,9 +191,9 @@ the whole contract, and no hosted runner decides whether this repository's
 tests passed.
 
 Releases are the one thing a runner does run, because publishing is exactly
-the work a clean, auditable machine is for: pushing a `vX.Y.Z` tag runs
-[the release workflow](.github/workflows/release.yml), which refuses tags
-GitVersion disagrees with, runs the same cut the maintainer can run locally
+the work a clean, auditable machine is for: a maintainer starts
+[the release workflow](.github/workflows/release.yml), which calculates and
+creates the GitVersion tag, then runs the same cut the maintainer can run locally
 (`nix develop .#deploy --command bash tools/release.sh` — it computes the
 next version from the `+semver:` directives the commit messages already
 carry, stamps that one number into the CLI binaries for both platforms, the
