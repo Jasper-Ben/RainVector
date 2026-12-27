@@ -286,8 +286,8 @@ jobs:
           owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           {
               echo "IMAGE=ghcr.io/$owner/rainvector-cache"
-              echo "CHART_OCI=oci://ghcr.io/$owner"
-              echo "CHART_REF=ghcr.io/$owner/rainvector"
+              echo "CHART_OCI=oci://ghcr.io/$owner/charts"
+              echo "CHART_REF=ghcr.io/$owner/charts/rainvector"
           } >>"$GITHUB_ENV"
       - name: Assemble the asset set
         run: |
@@ -338,51 +338,12 @@ jobs:
           printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io \
               -u "$GITHUB_ACTOR" --password-stdin
       - name: Publish and verify the container image
+        # The selected source may predate this workflow. Use the helper from
+        # the dispatched workflow commit, not the historical source checkout.
         run: |
           set -euo pipefail
-          v=$VERSION
-          podman load -i "assets/rainvector-cache_${v}_linux_amd64-oci.tar"
-          podman load -i "assets/rainvector-cache_${v}_linux_arm64-oci.tar"
-          podman manifest create "$IMAGE:$v" >/dev/null
-          podman manifest add "$IMAGE:$v" "$IMAGE:$v-amd64" >/dev/null
-          podman manifest add "$IMAGE:$v" "$IMAGE:$v-arm64" >/dev/null
-          # An existing tag is decided by digest, not by absence — and
-          # absence must be proven, not assumed. The probe asks for the
-          # tag's own manifest and nothing else (--raw): a full inspect
-          # can 404 on a child manifest, and that must never read as an
-          # absent tag. The published digest is the hash of that exact
-          # manifest body, the same quantity computed locally. Only a
-          # definitive manifest-unknown answer authorizes a push; an
-          # authentication or network failure is fatal, not a licence.
-          if skopeo inspect --raw --authfile "$RUNNER_TEMP/auth.json" \
-              "docker://$IMAGE:$v" >"$RUNNER_TEMP/remote-manifest.json" \
-              2>"$RUNNER_TEMP/preflight.err"; then
-              want=$(skopeo inspect --raw "containers-storage:$IMAGE:$v" |
-                  sha256sum | cut -d' ' -f1)
-              got=$(sha256sum <"$RUNNER_TEMP/remote-manifest.json" | cut -d' ' -f1)
-              if [[ $got == "$want" ]]; then
-                  echo "$IMAGE:$v already holds exactly these bytes; nothing to push"
-              else
-                  echo "$IMAGE:$v already exists with different bytes (sha256:$got ≠ sha256:$want)" >&2
-                  echo "refusing to replace a published image; docs/releasing.md, \"Re-running a failed release\"" >&2
-                  exit 1
-              fi
-          else
-              grep -qiE 'manifest unknown|manifest not found|name unknown' \
-                  "$RUNNER_TEMP/preflight.err" || {
-                  echo "the registry did not definitively say '$IMAGE:$v' is absent" >&2
-                  cat "$RUNNER_TEMP/preflight.err" >&2; exit 1; }
-              podman push --authfile "$RUNNER_TEMP/auth.json" "$IMAGE:$v"
-          fi
-          # The published image — pulled back from the registry, not the copy
-          # in local storage — must answer the way the release promised, with
-          # the tag and the full commit in parentheses like every stamp.
-          podman pull --authfile "$RUNNER_TEMP/auth.json" "$IMAGE:$v" >/dev/null
-          [[ $(podman run --rm "$IMAGE:$v" --version) == \
-              "rainvector-cache $v ($COMMIT)" ]] ||
-              { echo 'the published image does not print the release stamp' >&2; exit 1; }
-          echo "digest=$(skopeo inspect --authfile "$RUNNER_TEMP/auth.json" \
-              "docker://$IMAGE:$v" | jq -r .Digest)" >>"$GITHUB_OUTPUT"
+          git show "$GITHUB_SHA:tools/publish-image.sh" >"$RUNNER_TEMP/publish-image.sh"
+          bash "$RUNNER_TEMP/publish-image.sh"
         id: image
       - name: Publish and verify the chart
         run: |

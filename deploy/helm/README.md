@@ -79,7 +79,7 @@ kubectl -n rainvector create secret generic shelf-credentials \
 
 Then, for whatever combination you meant. To install the *released* chart —
 `version` and `appVersion` both the release, naming the published image — say
-`oci://ghcr.io/jasper-ben/rainvector --version X.Y.Z` where the four lines
+`oci://ghcr.io/jasper-ben/charts/rainvector --version X.Y.Z` where the four lines
 below say `./rainvector`. Each names `baseUrl`: the chart will
 not render without an https address, because the containers bind `0.0.0.0` and
 the cache itself refuses to publish documents whose addresses it does not know

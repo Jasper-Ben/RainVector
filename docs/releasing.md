@@ -151,7 +151,12 @@ What lands, under the names users will type:
 | --- | --- |
 | CLI tarballs, the OCI archives, the chart `.tgz`, the bundle, `PROVENANCE.md`, `SHA256SUMS`, `rainvector-X.Y.Z-ASSETS-SHA256SUMS`, `rainvector-X.Y.Z-android.apk` | the GitHub Release for `vX.Y.Z` |
 | the cache image, a `linux/amd64` + `linux/arm64` index | `ghcr.io/jasper-ben/rainvector-cache:X.Y.Z` |
-| the Helm chart | `oci://ghcr.io/jasper-ben/rainvector` at version `X.Y.Z` (`version` and `appVersion` both) |
+| the Helm chart | `oci://ghcr.io/jasper-ben/charts/rainvector` at version `X.Y.Z` (`version` and `appVersion` both) |
+
+Version `0.4.1` remains at the former chart URL,
+`oci://ghcr.io/jasper-ben/rainvector`; only later releases use the `charts`
+namespace. Its image tag is amd64-only; ARM64 can use the release's OCI
+archive. Later image tags are verified as multi-platform indexes.
 
 The first push creates each GHCR package **private**; set both to public
 (packages → settings) before publishing the URLs below. Note that the
@@ -202,7 +207,7 @@ RAINVECTOR_CACHE_IMAGE=ghcr.io/jasper-ben/rainvector-cache:X.Y.Z-amd64 \
     podman compose -f compose.yaml -f store-filesystem.yaml up -d --no-build
 # Kubernetes (deploy/helm/README.md; the released chart already names the
 # published image, its appVersion supplying the tag):
-helm install rainvector oci://ghcr.io/jasper-ben/rainvector \
+helm install rainvector oci://ghcr.io/jasper-ben/charts/rainvector \
     --version X.Y.Z -f values-production.yaml
 # The commuter's app: download rainvector-X.Y.Z-android.apk from the
 # GitHub Release, and verify it before installing (see *Android release
