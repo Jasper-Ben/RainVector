@@ -67,6 +67,31 @@ case $target in
     *) fail "unknown target '$target' (want debug, release, or aar)" ;;
 esac
 
+if [[ $target == release ]]; then
+    # One release version, four artifacts (docs/releasing.md): the version
+    # comes from the pipeline that cut the tag, or from the tag this checkout
+    # sits on — never from a version field in this repository. The code is
+    # that version mapped (tools/android-version.sh) and proved greater than
+    # every published code, so an installed app can always be upgraded.
+    if [[ -z ${RAINVECTOR_VERSION:-} ]]; then
+        tag=$(git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --exact-match 2>/dev/null) ||
+            fail 'a release build is cut from a release tag; check it out or export RAINVECTOR_VERSION'
+        RAINVECTOR_VERSION=${tag#v}
+    fi
+    RAINVECTOR_VERSION=$("$checkout/tools/android-version.sh" name "$RAINVECTOR_VERSION")
+    RAINVECTOR_VERSION_CODE=$("$checkout/tools/android-version.sh" code "$RAINVECTOR_VERSION")
+    "$checkout/tools/android-version.sh" check "$RAINVECTOR_VERSION"
+    export RAINVECTOR_VERSION RAINVECTOR_VERSION_CODE
+    # Report the signing environment by presence, never by value; Gradle
+    # refuses the release itself if a piece is missing (or opt out of signing
+    # explicitly with RAINVECTOR_UNSIGNED_RELEASE=1).
+    for var in RAINVECTOR_KEYSTORE_FILE RAINVECTOR_KEYSTORE_PASSWORD \
+        RAINVECTOR_KEY_ALIAS RAINVECTOR_KEY_PASSWORD; do
+        [[ -n ${!var:-} ]] || printf 'note: %s is not set (Gradle will refuse a signed build)\n' "$var"
+    done
+    printf 'release build: version %s (versionCode %s)\n' "$RAINVECTOR_VERSION" "$RAINVECTOR_VERSION_CODE"
+fi
+
 printf '\n== Go bindings: gomobile %s against this checkout ==\n' "$gomobile_version"
 gomobile_bin=$checkout/android/.gomobile/gomobile
 mkdir -p "$checkout/android/.gomobile"

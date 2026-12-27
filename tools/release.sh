@@ -285,48 +285,83 @@ say 'Cache image'
 run_as "${RUNTIME[@]}" version >/dev/null 2>&1 ||
     die 'no container runtime: pass RUNTIME_CMD (and SUDO for a runtime that wants privilege)'
 IMAGE_REF=$IMAGE:$VERSION
+# The architectures the release promises. The default is the cutting
+# machine's own — what every cut has always made — and a hosted cut names
+# both supported platforms. Building for a foreign architecture runs its
+# compile steps under the runtime's binfmt (qemu); a cut that cannot *run*
+# what it built stops there rather than shipping an unverified image.
+read -r -a IMAGE_ARCHES <<<"${RELEASE_IMAGE_ARCHES:-$HOSTARCH}"
+for want in ${IMAGE_ARCHES[@]+"${IMAGE_ARCHES[@]}"}; do
+    [[ $want == amd64 || $want == arm64 ]] ||
+        die "RELEASE_IMAGE_ARCHES names '$want'; the release supports amd64 and arm64"
+done
 # One timestamp for the whole image, the commit's own: podman stamps builds
 # with the wall clock otherwise, and every rebuild would carry a different
 # config — and a different digest — from bytes that did not change.
 build_epoch=$(git log -1 --format=%ct HEAD)
-# Pull first, build second: the pull fixes the builder bytes at cut time,
-# and the digest it names becomes the reference the build — and every
-# rebuild instruction — actually consumes. The tag alone drifts; a rebuild
-# months later must not silently start from different bytes.
-run_as "${RUNTIME[@]}" pull docker.io/library/golang:1.27-alpine >/dev/null ||
-    die 'could not pull the builder base (docker.io/library/golang:1.27-alpine)'
-base_digest=$(run_as "${RUNTIME[@]}" inspect --format '{{index .RepoDigests 0}}' \
-    docker.io/library/golang:1.27-alpine 2>/dev/null || true)
-[[ -n $base_digest ]] ||
-    die 'the runtime reported no digest for the builder base; a release may not build from a tag that can still drift'
-base_ref=$base_digest
-run_as "${RUNTIME[@]}" build --timestamp "$build_epoch" \
-    --build-arg "GO_BASE=$base_ref" \
-    --build-arg "VERSION=$VERSION" --build-arg "REVISION=$COMMIT" \
-    -t "$IMAGE_REF" -f deploy/compose/Dockerfile . || die 'building the image failed'
-# An OCI archive is what ships: `podman load` and `docker load` both read
-# it, and the name says what is inside rather than leaving the runtime's
-# default to decide the format.
-# The archive is staged where the runtime can write it: some workspace
-# filesystems answer a streaming tar writer with I/O errors, and a release
-# artifact does not live where a runtime stumbles.
-image_archive=$WORK/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar
-run_as "${RUNTIME[@]}" save --format=oci-archive -o "$image_archive" \
-    "$IMAGE_REF" || die 'saving the image failed'
-# Opened to the world inside the scratch directory, carried in by the
-# unprivileged user: some shared workspace filesystems refuse writes by the
-# runtime's privileged user outright, while the ordinary user who owns the
-# checkout writes them fine.
-run_as chmod 644 "$image_archive" || die 'the image archive was left unreadable'
-mv "$image_archive" \
-    "$OUT/rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar" || die 'staging the image failed'
-# The image answers with its own stamp, which is how "the artifacts match"
-# is a fact an operator can check rather than a promise in a file.
-printed=$(run_as "${RUNTIME[@]}" run --rm "$IMAGE_REF" --version) ||
-    die 'the built image would not answer --version'
-[[ $printed == "rainvector-cache $VERSION ($COMMIT)" ]] ||
-    die "the image answers '$printed' for --version, not the release stamp"
-say "  rainvector-cache_${VERSION}_linux_${HOSTARCH}-oci.tar ($IMAGE_REF answers '$printed')"
+declare -a arch_refs=() arch_bases=()
+host_ref=$IMAGE_REF
+for arch in ${IMAGE_ARCHES[@]+"${IMAGE_ARCHES[@]}"}; do
+    # With one architecture the image answers to the release reference
+    # itself; with several, each gets a staging reference and the release
+    # reference becomes the index that stands over them.
+    ref=$IMAGE_REF
+    ((${#IMAGE_ARCHES[@]} > 1)) && ref=$IMAGE:$VERSION-$arch
+    [[ $arch == "$HOSTARCH" ]] && host_ref=$ref
+    # Pull first, build second: the pull fixes the builder bytes at cut time
+    # for that architecture, and the digest it names becomes the reference
+    # the build — and every rebuild instruction — actually consumes. The tag
+    # alone drifts; a rebuild months later must not start from other bytes.
+    run_as "${RUNTIME[@]}" pull --platform "linux/$arch" \
+        docker.io/library/golang:1.27-alpine >/dev/null ||
+        die "could not pull the builder base for linux/$arch (foreign builds need qemu binfmt: apt install qemu-user-static)"
+    base_digest=$(run_as "${RUNTIME[@]}" inspect --format '{{index .RepoDigests 0}}' \
+        docker.io/library/golang:1.27-alpine 2>/dev/null || true)
+    [[ -n $base_digest ]] ||
+        die 'the runtime reported no digest for the builder base; a release may not build from a tag that can still drift'
+    run_as "${RUNTIME[@]}" build --platform "linux/$arch" --timestamp "$build_epoch" \
+        --build-arg "GO_BASE=$base_digest" \
+        --build-arg "VERSION=$VERSION" --build-arg "REVISION=$COMMIT" \
+        -t "$ref" -f deploy/compose/Dockerfile . ||
+        die "building the linux/$arch image failed"
+    # An OCI archive is what ships: `podman load` and `docker load` both
+    # read it, and the name says what is inside and for what, rather than
+    # leaving the runtime's default to decide.
+    # The archive is staged where the runtime can write it: some workspace
+    # filesystems answer a streaming tar writer with I/O errors, and a
+    # release artifact does not live where a runtime stumbles.
+    image_archive=$WORK/rainvector-cache_${VERSION}_linux_${arch}-oci.tar
+    run_as "${RUNTIME[@]}" save --format=oci-archive -o "$image_archive" \
+        "$ref" || die "saving the linux/$arch image failed"
+    # Opened to the world inside the scratch directory, carried in by the
+    # unprivileged user: some shared workspace filesystems refuse writes by
+    # the runtime's privileged user outright, while the ordinary user who
+    # owns the checkout writes them fine.
+    run_as chmod 644 "$image_archive" || die 'the image archive was left unreadable'
+    mv "$image_archive" \
+        "$OUT/rainvector-cache_${VERSION}_linux_${arch}-oci.tar" || die 'staging the image failed'
+    # The image answers with its own stamp, which is how "the artifacts
+    # match" is a fact an operator can check rather than a promise in a
+    # file — and every architecture answers before the cut continues, under
+    # emulation where the machine is not of that architecture itself.
+    printed=$(run_as "${RUNTIME[@]}" run --rm "$ref" --version) ||
+        die "the linux/$arch image would not answer --version (foreign architectures need qemu binfmt)"
+    [[ $printed == "rainvector-cache $VERSION ($COMMIT)" ]] ||
+        die "the linux/$arch image answers '$printed' for --version, not the release stamp"
+    arch_refs+=("$ref") arch_bases+=("$base_digest")
+    say "  rainvector-cache_${VERSION}_linux_${arch}-oci.tar ($ref answers '$printed')"
+done
+if ((${#IMAGE_ARCHES[@]} > 1)); then
+    # One reference, both platforms: an OCI image index so a pull from any
+    # supported host resolves to the image built for it (issue #35).
+    run_as "${RUNTIME[@]}" manifest create "$IMAGE_REF" >/dev/null ||
+        die 'creating the multi-platform index failed'
+    for ref in "${arch_refs[@]}"; do
+        run_as "${RUNTIME[@]}" manifest add "$IMAGE_REF" "$ref" >/dev/null ||
+            die 'adding an image to the index failed'
+    done
+    say "  $IMAGE_REF is now the ${IMAGE_ARCHES[*]} index (each image verified on its own first)"
+fi
 
 say 'Helm chart'
 # The tag's version replaces what Chart.yaml says, in both of its fields:
@@ -357,14 +392,22 @@ say 'Provenance'
     printf -- '- %s\n' "$("$HELM" version --short 2>/dev/null || "$HELM" version | head -1)"
     printf -- '- %s (%s)\n' "$(run_as "${RUNTIME[@]}" version --format '{{.Client.Version}}' 2>/dev/null || echo unknown)" "container runtime"
     printf -- '- %s\n' "$(tar --version | head -1)"
-    printf -- '- builder base: %s\n' "$base_ref"
+    for i in "${!arch_refs[@]}"; do
+        printf -- '- builder base (linux/%s): %s\n' "${IMAGE_ARCHES[i]}" "${arch_bases[i]}"
+    done
     printf -- '- image build timestamp: @%s (the commit time, `--timestamp`)\n\n' "$build_epoch"
     printf '## Artifacts and how to rebuild each\n\n'
     printf -- '- CLI tarballs: `CGO_ENABLED=0 GOOS=linux GOARCH=<arch> go build %s -o rainvector ./cmd/rainvector`,\n' \
         "${GOBUILD[*]@Q}"
     printf '  packed with `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0` and `gzip -n`\n  alongside `LICENSE`, `LICENSES/` and a `VERSION` file naming this tag and commit.\n'
-    printf -- '- Image: `%s build --timestamp %s --build-arg GO_BASE=%s --build-arg VERSION=%s --build-arg REVISION=%s -f deploy/compose/Dockerfile .`,\n' "${RUNTIME[*]}" "$build_epoch" "$base_ref" "$VERSION" "$COMMIT"
-    printf '  then `%s save --format=oci-archive`. The image carries no credentials: the Dockerfile copies\n  the built binary, the CA bundle, and nothing else.\n' "${RUNTIME[*]}"
+    for i in "${!arch_refs[@]}"; do
+        printf -- '- Image (linux/%s): `%s build --platform linux/%s --timestamp %s --build-arg GO_BASE=%s --build-arg VERSION=%s --build-arg REVISION=%s -f deploy/compose/Dockerfile .`,\n' \
+            "${IMAGE_ARCHES[i]}" "${RUNTIME[*]}" "${IMAGE_ARCHES[i]}" "$build_epoch" "${arch_bases[i]}" "$VERSION" "$COMMIT"
+        printf '  then `%s save --format=oci-archive`. The image carries no credentials: the Dockerfile\n  copies the built binary, the CA bundle, and nothing else.\n' "${RUNTIME[*]}"
+    done
+    if ((${#IMAGE_ARCHES[@]} > 1)); then
+        printf '  A reference to the release version without an architecture suffix is the image index\n  naming both: `%s manifest create` and `manifest add` of the two builds above.\n' "${RUNTIME[*]}"
+    fi
     printf -- '- Chart: `%s package deploy/helm/rainvector --version %s --app-version %s`.\n\n' "$HELM" "$VERSION" "$VERSION"
     printf 'A rebuild from the same tag should produce byte-identical CLI tarballs and, from the same\nbuilder base digest, the same image. Helm records file times from the checkout, so a\nchart package can differ in tar metadata while its contents hash the same; compare\n`Chart.yaml` and the templates before trusting a mismatch.\n\n'
     printf 'Verify every file of the bundle against SHA256SUMS (`sha256sum -c`), then ask each\nbinary `--version`: the tag and commit above are what they must print.\n'
@@ -598,7 +641,7 @@ GPX
             command -v podman-compose >/dev/null; then
             export COMPOSE_CMD="$SUDO $(command -v podman-compose)"
         fi
-        SMOKE_CACHE_IMAGE=$IMAGE_REF SMOKE_PROVIDER_IMAGE=$smoke_provider \
+        SMOKE_CACHE_IMAGE=$host_ref SMOKE_PROVIDER_IMAGE=$smoke_provider \
             SMOKE_UP_ARGS=--no-build SUDO=$SUDO RAINVECTOR_BIN=${RV[0]} \
             PATH=$shimmed_path \
             bash tools/compose-smoke.sh ||
@@ -610,7 +653,7 @@ GPX
     if [[ $k8s_want == auto ]] && command -v kind >/dev/null; then k8s_want=1; fi
     if [[ $k8s_want == 1 ]]; then
         say 'Verifying the release image and package with the Kubernetes smoke'
-        SMOKE_CACHE_IMAGE=$IMAGE_REF SMOKE_CHART=$CHART_TGZ PATH=$shimmed_path \
+        SMOKE_CACHE_IMAGE=$host_ref SMOKE_CHART=$CHART_TGZ PATH=$shimmed_path \
             SUDO=$SUDO bash tools/helm-smoke.sh ||
             die 'the packaged chart and release image failed the Kubernetes smoke'
         verified+=('the packaged chart and release image passed the Kubernetes smoke')
