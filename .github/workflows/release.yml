@@ -112,9 +112,14 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y podman podman-compose qemu-user-static binfmt-support
+          # qemu-user-binfmt is the concrete provider of the emulators on
+          # current Ubuntu, where qemu-user-static has become a virtual
+          # name; asking for the concrete one cannot stall on a provider
+          # choice the runner cannot answer.
+          sudo apt-get install -y podman podman-compose qemu-user-binfmt binfmt-support
           sudo systemctl enable --now proc-sys-fs-binfmt_misc.automount 2>/dev/null ||
-              sudo update-binfmts --import "$(command -v qemu-aarch64-static)" 2>/dev/null || true
+              sudo update-binfmts --import "$(command -v qemu-aarch64 || command -v qemu-aarch64-static)" \
+                  2>/dev/null || true
           sudo podman system migrate
       - name: Cut and verify the release
         # tools/release.sh with the flake's pinned tools: same version rule,
@@ -433,10 +438,20 @@ jobs:
         run: |
           set -euo pipefail
           v=$VERSION
+          check_tag() {
+              # The publish job's first step proved the tag; prove it again
+              # at attach time — a tag that moved between the registries
+              # and this step must not receive this run's bytes either.
+              git fetch -q origin "refs/tags/v$v"
+              [[ $(git rev-parse -q --verify 'FETCH_HEAD^{commit}') == "$COMMIT" ]] || {
+                  echo "tag v$v moved out from under this run before attaching assets" >&2
+                  exit 1; }
+          }
           notes="Release v$v, cut by this repository's release workflow from $COMMIT.
           Every artifact traces to this tag and commit; PROVENANCE.md names the toolchain and the
           rebuild commands, SHA256SUMS verifies the bundle, and the assets carry build attestations
           (verify with: gh attestation verify <file> --owner ${GITHUB_REPOSITORY_OWNER})."
+          check_tag
           to_upload=()
           if gh release view "v$v" --json assets >"$RUNNER_TEMP/assets.json" 2>/dev/null; then
               while read -r name digest; do
@@ -458,10 +473,11 @@ jobs:
                   name=${file#assets/}
                   [[ " ${existing[*]-} " == *" $name "* ]] || to_upload+=("$file")
               done
-              (( ${#to_upload[@]} == 0 )) || gh release upload "v$v" "${to_upload[@]}"
+              (( ${#to_upload[@]} == 0 )) || { check_tag; gh release upload "v$v" "${to_upload[@]}"; }
           else
               # --verify-tag refuses a tag the remote has lost entirely;
-              # the anchor above already proved it names this commit.
+              # check_tag above proved it names this commit.
+              check_tag
               gh release create "v$v" assets/* --title "RainVector v$v" \
                   --notes "$notes" --verify-tag --target "$COMMIT"
           fi

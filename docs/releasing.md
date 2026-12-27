@@ -156,6 +156,10 @@ The first push creates each GHCR package **private**; set both to public
 (packages → settings, and enable immutable tags there too) before
 publishing the URLs below — the immutable-tag setting is also what makes a
 repush of different bytes fail at the registry rather than silently retag.
+Also turn on **tag protection** for the `v*` pattern (repository →
+settings → tags): the workflow proves the tag names its commit before it
+pushes anything and again before it attaches assets, but protection is
+what makes a mid-run retag impossible in the first place.
 
 The two checksum records do different jobs: `SHA256SUMS` inside the bundle
 verifies every file the bundle holds (`sha256sum -c` after extraction, as
