@@ -5,6 +5,7 @@ package mobile
 import (
 	"context"
 
+	"github.com/Jasper-Ben/RainVector/internal/direct"
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
@@ -69,6 +70,16 @@ func TestCache(request string) (string, error) {
 			"status":  "failed",
 			"kind":    "address",
 			"message": err.Error(),
+		}), nil
+	}
+	if client.Base.String() == direct.SourceName {
+		// The same refusal a cache refresh makes: a test must not hand a
+		// cache password to the provider's API, and the question to ask
+		// KNMI is TestKNMI, with a key (issue #18 criterion 3).
+		return answer(map[string]any{
+			"status":  "failed",
+			"kind":    "address",
+			"message": "that address is the KNMI Open Data API, not a RainVector cache; direct mode tests it with a personal key",
 		}), nil
 	}
 	report, err := client.Test(context.Background(), snapshot.RegionKNMI)

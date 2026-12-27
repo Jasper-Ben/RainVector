@@ -37,6 +37,12 @@ sealed class RefreshState {
 sealed class WeatherSource(val base: String) {
     data class Hosted(val address: String) : WeatherSource(address)
     data class SelfHosted(val address: String) : WeatherSource(address)
+
+    /** KNMI direct access: the provider's own API, asked with the
+     *  traveler's personal key and no RainVector service between (DESIGN.md
+     *  4.3; issue #18). The address is the provider's canonical constant —
+     *  a source chosen, never typed. */
+    data class Direct(val address: String = SettingsStore.DIRECT_BASE) : WeatherSource(address)
 }
 
 /** The result of testing an endpoint, stated apart from the refresh panel's
@@ -77,6 +83,15 @@ data class UiState(
     val draftPassword: String = "",
     val hasSavedCredential: Boolean = false,
     val connection: ConnectionState = ConnectionState.Idle,
+    // Direct mode's editor, in the same image: the draft key lives only
+    // between the field and the next save or test, and the saved key is
+    // read from the vault only inside the call that offers it — the state
+    // never holds a key, exactly as it never holds a password (issue #18
+    // criterion 1). keyCheck states the verdict of testing the draft key.
+    val editingDirect: Boolean = false,
+    val draftKey: String = "",
+    val hasSavedKey: Boolean = false,
+    val keyCheck: ConnectionState = ConnectionState.Idle,
     val segments: List<SegmentInfo>? = null,
     val selectedSegment: Long = 0,
     val speedKMH: Double = 15.0,
@@ -238,6 +253,7 @@ class TripViewModel(
     private val backend: RainvectorBackend,
     private val gate: ConfirmationGate,
     private val secrets: CredentialStore,
+    private val apiKeys: ApiKeyStore,
     private val weatherDir: String,
     private val routesDir: String,
     private val scope: CoroutineScope,
@@ -274,12 +290,15 @@ class TripViewModel(
     private val savedSource: WeatherSource =
         if (gate.sourceKind == SettingsStore.KIND_CACHE && gate.cacheBase.isNotBlank())
             WeatherSource.SelfHosted(gate.cacheBase)
+        else if (gate.sourceKind == SettingsStore.KIND_DIRECT)
+            WeatherSource.Direct()
         else
             WeatherSource.Hosted(SettingsStore.HOSTED_BASE)
 
     private val _state = MutableStateFlow(
         UiState(
-            confirmed = gate.hostedConfirmed || savedSource is WeatherSource.SelfHosted,
+            confirmed = gate.hostedConfirmed || savedSource is WeatherSource.SelfHosted ||
+                savedSource is WeatherSource.Direct,
             source = savedSource,
         ),
     )
@@ -288,11 +307,18 @@ class TripViewModel(
     init {
         // The vault answers for the chosen source's address before the
         // editor ever opens, so "a credential is saved here" is true on
-        // screen rather than remembered optimistically (issue #1 story 36).
+        // screen rather than remembered optimistically (issue #1 story 36),
+        // and the same promise about a saved key (issue #18 criterion 1).
         if (savedSource is WeatherSource.SelfHosted) {
             scope.launch(io) {
                 val held = secrets.has(savedSource.base)
                 _state.update { if (it.source == savedSource) it.copy(hasSavedCredential = held) else it }
+            }
+        }
+        if (savedSource is WeatherSource.Direct) {
+            scope.launch(io) {
+                val held = apiKeys.hasKey(savedSource.base)
+                _state.update { if (it.source == savedSource) it.copy(hasSavedKey = held) else it }
             }
         }
     }
@@ -404,13 +430,15 @@ class TripViewModel(
     private fun switchTo(source: WeatherSource) {
         _state.update {
             if (it.source == source) {
-                it.copy(confirmed = true, editingSource = false, draftPassword = "")
+                it.copy(confirmed = true, editingSource = false, editingDirect = false, draftPassword = "", draftKey = "")
             } else {
                 it.copy(
                     confirmed = true,
                     source = source,
                     editingSource = false,
+                    editingDirect = false,
                     draftPassword = "",
+                    draftKey = "",
                     snapshotGeneration = it.snapshotGeneration + 1,
                     snapshot = null,
                     result = null,
@@ -435,6 +463,7 @@ class TripViewModel(
         _state.update {
             it.copy(
                 editingSource = true,
+                editingDirect = false,
                 draftBase = base,
                 validatedDraftBase = base.takeIf { b -> b.isNotBlank() },
                 draftProblem = null,
@@ -553,6 +582,23 @@ class TripViewModel(
                 }
                 return@launch
             }
+            if (namesKNMIEndpoint(canonical)) {
+                // A cache password must never be aimed at the provider's
+                // API; the question to ask KNMI is a key's question, and
+                // direct mode's editor is where it gets asked (issue #18
+                // criterion 3).
+                _state.update {
+                    if (it.draftBase != typed) it
+                    else it.copy(
+                        connection = ConnectionState.Done(
+                            "failed", "address",
+                            "That address is the KNMI Open Data API, not a RainVector cache. Ask KNMI a key's question in the direct-mode editor instead.",
+                            emptyList(),
+                        ),
+                    )
+                }
+                return@launch
+            }
             val request = JSONObject().put("base", typed)
             val credential = typedPassword.takeIf { it.isNotEmpty() }?.let { Credential(typedUser, it) }
                 ?: secrets.credential(canonical)
@@ -627,6 +673,19 @@ class TripViewModel(
                 }
                 return@launch
             }
+            if (namesKNMIEndpoint(canonical)) {
+                // Saving the provider's address as a cache address would
+                // dress direct mode in a cache's promises — and put a
+                // password field where a key belongs (issue #18 criterion 3).
+                _state.update {
+                    if (it.draftBase != typed) it
+                    else it.copy(
+                        draftProblem = "That is the KNMI Open Data API.",
+                        error = "That address is the KNMI Open Data API, not a RainVector cache. Enter your key under the KNMI direct source instead.",
+                    )
+                }
+                return@launch
+            }
             if (typedPassword.isNotEmpty()) {
                 secrets.save(canonical, Credential(typedUser, typedPassword))
             }
@@ -659,6 +718,125 @@ class TripViewModel(
         val defaultPort = port.isEmpty() || port.toIntOrNull() == 443
         val path = "/" + withoutScheme.substringAfter('/', "").trimEnd('/')
         return defaultPort && host.equals(SettingsStore.HOSTED_BASE.removePrefix("https://"), ignoreCase = true) && path == "/"
+    }
+
+    /** Direct mode's key: entered, tested, saved, replaced or deleted, in the
+     *  shape the cache editor set and the provider's answer decides (issue #18
+     *  criterion 1). Nothing here is a source change: only saving the key and
+     *  choosing direct mode moves the source, and testing a key is a question
+     *  to KNMI, not a commitment to anything. */
+    fun startDirectSetup() {
+    _state.update {
+        it.copy(
+            editingDirect = true,
+            editingSource = false,
+            draftKey = "",
+            keyCheck = ConnectionState.Idle,
+        )
+    }
+    scope.launch(io) {
+        val held = apiKeys.hasKey(SettingsStore.DIRECT_BASE)
+        _state.update { if (it.editingDirect) it.copy(hasSavedKey = held) else it }
+    }
+    }
+
+    /** Leave the editor; the typed key goes with leaving, saved or discarded,
+     *  never half — the same rule the password field lives by. */
+    fun cancelDirectSetup() {
+    _state.update { it.copy(editingDirect = false, draftKey = "") }
+    }
+
+    fun setDraftKey(value: String) {
+    _state.update { it.copy(draftKey = value, keyCheck = ConnectionState.Idle) }
+    }
+
+    /** Validate a key the only way that means anything: one bounded question
+     *  to KNMI's own API, no download, no install, no source moved, and no
+     *  RainVector service asked (issue #18 criterion 1). A blank field tests
+     *  the saved key if one is saved — "does what this device holds still
+     *  work" — and is itself the answer when nothing is. */
+    fun testKey() {
+    val draft = _state.value.draftKey
+    _state.update { it.copy(keyCheck = ConnectionState.Running, error = null) }
+    scope.launch(io) {
+        val request = JSONObject().put("base", SettingsStore.DIRECT_BASE)
+        val typed = draft
+        val key = when {
+            typed.isNotEmpty() -> typed
+            apiKeys.hasKey(SettingsStore.DIRECT_BASE) -> apiKeys.apiKey(SettingsStore.DIRECT_BASE)
+            else -> null
+        }
+        if (key == null) {
+            _state.update {
+                it.copy(keyCheck = ConnectionState.Done("failed", "credential", "No key was given, and none is saved.", emptyList()))
+            }
+            return@launch
+        }
+        request.put("key", key)
+        val answer = try {
+            JSONObject(backend.testKNMI(request.toString()))
+        } catch (e: Exception) {
+            _state.update { if (it.draftKey != typed) it else it.copy(keyCheck = failConnection(e)) }
+            return@launch
+        }
+        val check = ConnectionState.Done(
+            status = answer.optString("status"),
+            kind = answer.optString("kind").ifEmpty { null },
+            // On an ok answer the message field names the newest forecast
+            // the provider will hand out — the proof a key can reach real
+            // weather; on a failed one, the reason the screen explains.
+            message = if (answer.optString("status") == "ok") answer.optString("latestFile").ifEmpty { null }
+            else answer.optString("message").ifEmpty { null },
+            forecasts = emptyList(),
+        )
+        _state.update { if (it.draftKey != typed) it else it.copy(keyCheck = check) }
+    }
+    }
+
+    /** Save the key and switch to direct mode. An empty field means "leave
+     *  the saved key alone" — but with no key saved and none typed there is
+     *  nothing to switch to, and that is said, not guessed. Deletion is the
+     *  explicit button, never the blank field. */
+    fun saveDirectSource() {
+    val typed = _state.value.draftKey
+    scope.launch(io) {
+        if (typed.isNotEmpty()) {
+            apiKeys.saveKey(SettingsStore.DIRECT_BASE, typed)
+        }
+        val held = if (typed.isNotEmpty()) true else apiKeys.hasKey(SettingsStore.DIRECT_BASE)
+        if (!held) {
+            _state.update {
+                it.copy(error = "Direct mode needs your KNMI Open Data key; nothing was switched.")
+            }
+            return@launch
+        }
+        gate.sourceKind = SettingsStore.KIND_DIRECT
+        _state.update { it.copy(draftKey = "", hasSavedKey = true, error = null) }
+        switchTo(WeatherSource.Direct())
+    }
+    }
+
+    /** Delete the saved key. The source may still name direct mode; the next
+     *  refresh then answers credential with no request made, and the traveler
+     *  decides what comes next — no source is silently switched (issue #18
+     *  criterion 2's no-switching rule, in the other direction). */
+    fun clearDirectKey() {
+    scope.launch(io) {
+        apiKeys.clearKey(SettingsStore.DIRECT_BASE)
+        _state.update { it.copy(hasSavedKey = false) }
+    }
+    }
+
+    /** Whether a canonical address names the KNMI Open Data API under any
+     *  spelling — the host is the provider's, and neither the port nor the
+     *  case is a different service. The cache editor must never aim a cache
+     *  password at it; direct mode is where that host is spoken to, and it
+     *  takes a key (issue #18 criterion 3). */
+    private fun namesKNMIEndpoint(canonical: String): Boolean {
+    val withoutScheme = canonical.removePrefix("https://").removePrefix("http://")
+    val authority = withoutScheme.substringBefore('/')
+    val host = authority.substringBeforeLast(':', authority)
+    return host.equals(SettingsStore.DIRECT_BASE.removePrefix("https://").substringBefore('/'), ignoreCase = true)
     }
 
     /** Delete the saved credential for the address in the editor — replace
@@ -705,7 +883,18 @@ class TripViewModel(
                 }
             }
             try {
-                val answer = JSONObject(backend.refreshFromCache(request.toString()))
+                // Direct mode's key travels only here and only to the
+                // provider, read at the moment of the call; with no key
+                // saved the answer is credential and no request is made
+                // (issue #18 criteria 1 and 3).
+                val answer = JSONObject(
+                    if (source is WeatherSource.Direct) {
+                        apiKeys.apiKey(source.base)?.let { request.put("key", it) }
+                        backend.refreshDirect(request.toString())
+                    } else {
+                        backend.refreshFromCache(request.toString())
+                    },
+                )
                 val notes = answer.optJSONArray("notes").stringList()
                 val status = answer.optString("status")
                 val replaced = status == "refreshed"

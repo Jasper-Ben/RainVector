@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
+	"github.com/Jasper-Ben/RainVector/internal/direct"
 	"github.com/Jasper-Ben/RainVector/internal/fsutil"
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
@@ -90,6 +91,18 @@ func RefreshFromCache(request string) (string, error) {
 			"status":  "failed",
 			"kind":    "address",
 			"message": err.Error(),
+		}), nil
+	}
+	if client.Base.String() == direct.SourceName {
+		// The KNMI endpoint speaks the provider's Open Data API, not the
+		// RainVector protocol, and a cache password offered there would be
+		// one credential handed to the wrong service (DESIGN.md 4.3; issue
+		// #18 criterion 3). Direct mode is the path that speaks to KNMI,
+		// and it carries a key, not a password.
+		return answer(map[string]any{
+			"status":  "failed",
+			"kind":    "address",
+			"message": "that address is the KNMI Open Data API, not a RainVector cache; direct mode refreshes it with a personal key",
 		}), nil
 	}
 	result, err := cacheclient.Refresh(context.Background(), client, req.Dir)
@@ -177,8 +190,7 @@ func SnapshotStatus(request string) (string, error) {
 // listing: the payload itself carries the spans, the provenance and the
 // reference time (#9's rule, that a payload says what a forecast is).
 func snapshotStatus(dir, base string, now time.Time, staleAfter time.Duration) map[string]any {
-	book, _ := cacheclient.ReadBook(dir)
-	state := book.Record(base)
+	state, _ := sourceRecord(dir, base)
 	if state.File == "" {
 		return map[string]any{"installed": false}
 	}

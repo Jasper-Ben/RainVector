@@ -37,6 +37,12 @@ class SettingsStore(context: Context) : ConfirmationGate {
     companion object {
         const val KIND_HOSTED = "hosted"
         const val KIND_CACHE = "cache"
+        const val KIND_DIRECT = "direct"
+
+        /** Direct mode's source, named by the provider's canonical API
+         *  address — the one spelling the phone's direct code, the vault
+         *  entry and the saved setting all agree on (issue #18). */
+        const val DIRECT_BASE = "https://api.dataplatform.knmi.nl/"
 
         // The address the hosted cache will have. It is a constant in a
         // preview whose hosted mode is the only source a traveler has
@@ -47,8 +53,11 @@ class SettingsStore(context: Context) : ConfirmationGate {
     }
 }
 
-/** Which of the two sources the traveler last chose, and the saved private
- *  address. A device remembers the choice; it never decides one by itself. */
+/** Which of the sources the traveler last chose, and the saved private
+ *  address. KIND_DIRECT selects KNMI direct access, whose identity is the
+ *  DIRECT_BASE constant and needs no address of its own; cacheBase belongs
+ *  to the cache alone. A device remembers the choice; it never decides one
+ *  by itself. */
 interface SourceChoice {
     var sourceKind: String
     var cacheBase: String

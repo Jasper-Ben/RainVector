@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
@@ -489,4 +491,22 @@ func PayloadDigest(payload []byte) string {
 // without reading it.
 func PayloadFileName(digest string) string {
 	return "snapshot-" + digest + ".bin.zz"
+}
+
+// payloadName matches both spellings a digest-addressed payload file wears:
+// the publisher's objects under the bare hex name of docs/protocol.md, and
+// the installs an adapter files under PayloadFileName's prefix. The prefix
+// tells the formats apart, not who owns a file.
+var payloadName = regexp.MustCompile(`^(?:snapshot-)?([0-9a-f]{64})\.bin\.zz$`)
+
+// PayloadNameDigest reads the digest a payload's file name states, and says
+// whether the name states one at all: a file so named can be weighed against
+// its own name without opening it, which is the whole check a directory can
+// make before trusting a record that points at it (issue #9).
+func PayloadNameDigest(name string) (digest string, named bool) {
+	match := payloadName.FindStringSubmatch(filepath.Base(name))
+	if match == nil {
+		return "", false
+	}
+	return match[1], true
 }

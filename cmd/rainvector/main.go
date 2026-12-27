@@ -185,8 +185,8 @@ func (flags snapshotFlags) open() (*decoded, error) {
 	}
 	digest := snapshot.PayloadDigest(payload)
 	name := filepath.Base(flags.Snapshot)
-	if match := digestAddressedPayloadName.FindStringSubmatch(name); match != nil && digest != match[1] {
-		return nil, fmt.Errorf("%s: snapshot digest mismatch: file hashes to %s, name says %s", name, digest, match[1])
+	if stated, named := snapshot.PayloadNameDigest(name); named && digest != stated {
+		return nil, fmt.Errorf("%s: snapshot digest mismatch: file hashes to %s, name says %s", name, digest, stated)
 	}
 	opened, err := snapshot.Open(payload)
 	if err != nil {

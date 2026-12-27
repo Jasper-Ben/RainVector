@@ -91,6 +91,13 @@ func (f File) Original() bool {
 	return f.Size >= 0 && !f.Created.IsZero() && f.Created.Equal(f.LastModified)
 }
 
+// ErrTransport marks a failure whose cause is the request itself not
+// arriving or not completing — DNS, TLS, dial, timeout, a cut body — as
+// opposed to a refusal the provider stated in an HTTP answer: the kind of
+// failure an app answers with "check your connection" rather than with a
+// key or a wait (DESIGN.md 4.3; issue #18 criterion 2).
+var ErrTransport = errors.New("transport")
+
 // NotFoundError says the provider lists no file by that name.
 type NotFoundError struct{ Name string }
 
@@ -285,7 +292,7 @@ func fetch(ctx context.Context, base *http.Client, link, name string, limit int6
 		if errors.Is(err, context.Canceled) {
 			return nil, 0, false, ctx.Err()
 		}
-		return nil, 0, true, fmt.Errorf("download %s: %s", name, transportReason(err))
+		return nil, 0, true, fmt.Errorf("download %s: %w: %w", name, ErrTransport, transportReason(err))
 	}
 	defer response.Body.Close()
 	switch {
@@ -314,7 +321,7 @@ func fetch(ctx context.Context, base *http.Client, link, name string, limit int6
 		if errors.Is(err, context.Canceled) {
 			return nil, 0, false, ctx.Err()
 		}
-		return nil, 0, true, fmt.Errorf("download %s: %s", name, transportReason(err))
+		return nil, 0, true, fmt.Errorf("download %s: %w: %w", name, ErrTransport, transportReason(err))
 	}
 	if int64(len(data)) > limit {
 		return nil, 0, false, fmt.Errorf("download %s: the response exceeded the %d byte limit", name, limit)
@@ -350,7 +357,7 @@ func decodeJSON(out any) func(*http.Response) error {
 	return func(response *http.Response) error {
 		raw, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 		if err != nil {
-			return errors.New(transportReason(err))
+			return fmt.Errorf("%w: %w", ErrTransport, transportReason(err))
 		}
 		if int64(len(raw)) > maxResponseBytes {
 			return errors.New("the response exceeded the 1 MiB response limit")
@@ -398,7 +405,7 @@ func (c *Client) apiRequest(ctx context.Context, endpoint string, handle func(*h
 			if errors.Is(err, context.Canceled) {
 				return ctx.Err()
 			}
-			lastErr = errors.New(transportReason(err))
+			lastErr = fmt.Errorf("%w: %w", ErrTransport, transportReason(err))
 			wait = backoffDelay(attempt)
 			continue
 		}
@@ -628,10 +635,10 @@ func stayOnHTTPS(request *http.Request, via []*http.Request) error {
 // carries a temporary credential in its query string. The URL lives in the
 // url.Error wrapper, so the reason is whatever that wrapper carries inside:
 // one less place where a URL can escape by way of string surgery.
-func transportReason(err error) string {
+func transportReason(err error) error {
 	var request *url.Error
 	if errors.As(err, &request) {
 		err = request.Unwrap()
 	}
-	return err.Error()
+	return err
 }

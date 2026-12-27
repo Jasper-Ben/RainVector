@@ -30,6 +30,20 @@ interface CredentialStore {
     fun clear(base: String)
 }
 
+/** What the app can do with a personal provider key — direct mode's KNMI
+ *  Open Data key (DESIGN.md 4.3; issue #18 criterion 1). A key is one
+ *  token, not a user and a password, and it is offered to one named host,
+ *  so it is its own kind of secret on the vault rather than a password
+ *  wearing a user name it will never be sent with. Like every secret here
+ *  it belongs to an address and leaves no trace of its own in backups,
+ *  logs or exports. */
+interface ApiKeyStore {
+    fun apiKey(base: String): String?
+    fun hasKey(base: String): Boolean
+    fun saveKey(base: String, key: String)
+    fun clearKey(base: String)
+}
+
 /** The encryption the vault trusts for its whole content; the vault itself
  *  knows no crypto, which is what lets a JVM test drive it with a software
  *  key over the same code. */
@@ -39,11 +53,13 @@ interface CipherBox {
 }
 
 /**
- * The vault: one file holding the map from cache address to credential,
- * encrypted as a whole and written atomically. The file lives under
- * noBackupFilesDir and the key under the Android Keystore, so neither
- * cloud backup nor a device-to-device export can carry a password off the
- * device that learned it (issue #1 story 42; issue #17 criterion 2).
+ * The vault: one file holding the map from address to secret — a cache's
+ * user and password, or direct mode's personal provider key, keyed by that
+ * source's canonical base — encrypted as a whole and written atomically.
+ * The file lives under noBackupFilesDir and the key under the Android
+ * Keystore, so neither cloud backup nor a device-to-device export can carry
+ * a password or a key off the device that learned it (issue #1 story 42,
+ * issue #17 criterion 2, issue #18 criterion 1).
  *
  * A blob that will not decrypt — a factory-reset key, an edited byte — is
  * treated as the absence of credentials rather than as a crash: what the
@@ -51,29 +67,69 @@ interface CipherBox {
  * traveler is asked again. The file is removed with that verdict so the
  * question is not asked of a broken file forever.
  */
-class SecretVault(private val file: File, private val box: CipherBox) : CredentialStore {
+class SecretVault(private val file: File, private val box: CipherBox) : CredentialStore, ApiKeyStore {
     private companion object {
         // The same 12-byte IV every blob begins with; see KeystoreCipherBox.
         const val IV_BYTES = 12
     }
 
-    override fun credential(base: String): Credential? = synchronized(this) { read()[base] }
+    override fun credential(base: String): Credential? = synchronized(this) {
+        val one = read().optJSONObject(base) ?: return@synchronized null
+        if (!one.has("password")) null
+        else Credential(one.optString("user"), one.getString("password"))
+    }
 
-    override fun has(base: String): Boolean = synchronized(this) { read().containsKey(base) }
+    // "A credential is saved here" means a user-password credential, and
+    // says nothing about a key: the two are different secrets with
+    // different editors, and the screens ask about each only its own way.
+    override fun has(base: String): Boolean = credential(base) != null
 
     override fun save(base: String, credential: Credential) = synchronized(this) {
-        val all = read().toMutableMap()
-        all[base] = credential
+        val all = read()
+        entry(all, base).put("user", credential.user).put("password", credential.password)
         write(all)
     }
 
     override fun clear(base: String) = synchronized(this) {
-        val all = read().toMutableMap()
+        val all = read()
         if (all.remove(base) != null) write(all)
     }
 
-    private fun read(): Map<String, Credential> {
-        if (!file.exists()) return emptyMap()
+    override fun apiKey(base: String): String? = synchronized(this) {
+        read().optJSONObject(base)?.optString("key")?.takeIf { it.isNotEmpty() }
+    }
+
+    override fun hasKey(base: String): Boolean = apiKey(base) != null
+
+    override fun saveKey(base: String, key: String) = synchronized(this) {
+        val all = read()
+        entry(all, base).put("key", key)
+        write(all)
+    }
+
+    // Delete removes the key and, with it, an entry that now states
+    // nothing; whatever some other address's secrets hold is untouched.
+    override fun clearKey(base: String) = synchronized(this) {
+        val all = read()
+        val one = all.optJSONObject(base) ?: return@synchronized
+        one.remove("key")
+        if (one.length() == 0) all.remove(base)
+        write(all)
+    }
+
+    private fun entry(all: JSONObject, base: String): JSONObject {
+        all.optJSONObject(base)?.let { return it }
+        // An address whose stored value is not an object at all is a file
+        // we cannot read as ours; it gets the vault's one verdict for
+        // nonsense rather than a silent overwrite of whatever it was.
+        if (all.has(base) && all.optJSONObject(base) == null) throw org.json.JSONException("stored value is not an entry")
+        val one = JSONObject()
+        all.put(base, one)
+        return one
+    }
+
+    private fun read(): JSONObject {
+        if (!file.exists()) return JSONObject()
         val blob = file.readBytes()
         // A blob shorter than the IV it must begin with cannot be one of
         // our ciphertexts — a truncated write, a zeroed page. It gets the
@@ -81,35 +137,25 @@ class SecretVault(private val file: File, private val box: CipherBox) : Credenti
         // way there.
         if (blob.size <= IV_BYTES) {
             if (blob.isNotEmpty()) file.delete()
-            return emptyMap()
+            return JSONObject()
         }
         val plain = try {
             box.decrypt(blob)
         } catch (e: java.security.GeneralSecurityException) {
             file.delete()
-            return emptyMap()
+            return JSONObject()
         }
         return try {
-            val map = JSONObject(String(plain, Charsets.UTF_8))
-            buildMap {
-                for (base in map.keys()) {
-                    val one = map.getJSONObject(base)
-                    put(base, Credential(one.getString("user"), one.getString("password")))
-                }
-            }
+            JSONObject(String(plain, Charsets.UTF_8))
         } catch (e: org.json.JSONException) {
             file.delete()
-            emptyMap()
+            JSONObject()
         }
     }
 
-    private fun write(all: Map<String, Credential>) {
-        val body = JSONObject()
-        for ((base, one) in all) {
-            body.put(base, JSONObject().put("user", one.user).put("password", one.password))
-        }
+    private fun write(all: JSONObject) {
         val staged = File(file.parentFile, file.name + ".part")
-        staged.writeBytes(box.encrypt(body.toString().toByteArray(Charsets.UTF_8)))
+        staged.writeBytes(box.encrypt(all.toString().toByteArray(Charsets.UTF_8)))
         if (!staged.renameTo(file)) {
             staged.delete()
             throw java.io.IOException("the credential vault could not be replaced")

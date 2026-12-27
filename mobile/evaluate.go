@@ -10,7 +10,6 @@ import (
 	"math"
 	"time"
 
-	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
 )
 
@@ -84,8 +83,7 @@ func EvaluateTrip(request string) (string, error) {
 		return "", err
 	}
 
-	book, _ := cacheclient.ReadBook(req.Dir)
-	state := book.Record(base)
+	state, _ := sourceRecord(req.Dir, base)
 	if state.File == "" {
 		return answer(map[string]any{"installed": false}), nil
 	}

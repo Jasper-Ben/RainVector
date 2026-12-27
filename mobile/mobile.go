@@ -34,8 +34,8 @@
 // no weather source among them (issue #16). gomobile hands no
 // cancellable context across this boundary: every call runs synchronously to
 // completion on the caller's thread (the app calls from a worker), and no
-// call waits on anything slower than local disk — RefreshFromCache and
-// TestCache alone touch the network, each on an explicit traveler action
-// and bounded by its own HTTP timeouts, never by a cancellation the app
-// must remember to honour (issue #17).
+// call waits on anything slower than local disk — RefreshFromCache,
+// RefreshDirect, TestCache and TestKNMI alone touch the network, each on an
+// explicit traveler action and bounded by their own HTTP timeouts, never by
+// a cancellation the app must remember to honour (issue #17; issue #18).
 package mobile

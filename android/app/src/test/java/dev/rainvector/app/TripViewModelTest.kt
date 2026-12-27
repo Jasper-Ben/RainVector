@@ -62,6 +62,11 @@ class TripViewModelTest {
         var validate = """{"ok":true,"canonical":"https://private.example/rainvector/"}"""
         var test = """{"status":"ok","base":"https://private.example/rainvector/","protocol":"1.0",
             "forecasts":[{"provider":"knmi","region":"nl","schemaVersion":1}]}"""
+        // The direct-mode answers, swapped per test for the same reason:
+        // the KNMI fake that decides them lives on the Go side of the
+        // binding (issue #18).
+        var refreshDirect = """{"status":"refreshed"}"""
+        var knmiTest = """{"status":"ok","latestFile":"RAD_NL25_RAC_FM_202612130600.h5"}"""
         var compare = comparisonAnswer
         // Makes a comparison call fail the way one does when the cache it was
         // reading was replaced underneath it.
@@ -89,7 +94,9 @@ class TripViewModelTest {
         }
         override fun snapshotStatus(request: String): String { calls += "status($request)"; return status }
         override fun refreshFromCache(request: String): String { calls += "refresh($request)"; return refresh }
+        override fun refreshDirect(request: String): String { calls += "refreshDirect($request)"; return refreshDirect }
         override fun testCache(request: String): String { calls += "test($request)"; return test }
+        override fun testKNMI(request: String): String { calls += "testKNMI($request)"; return knmiTest }
         override fun validateCacheAddress(request: String): String {
             calls += "validate($request)"; return validate
         }
@@ -152,8 +159,9 @@ class TripViewModelTest {
     /** The Keystore vault as a map, with the lookups recorded: which
      *  address a credential was fetched for is a fact a test can see
      *  (issue #17 criterion 2). */
-    class Secrets : CredentialStore {
+    class Secrets : CredentialStore, ApiKeyStore {
         val saved = mutableMapOf<String, Credential>()
+        val keys = mutableMapOf<String, String>()
         val calls = mutableListOf<String>()
         override fun credential(base: String): Credential? {
             calls += "credential($base)"
@@ -168,6 +176,19 @@ class TripViewModelTest {
             calls += "clear-credential($base)"
             saved.remove(base)
         }
+        override fun apiKey(base: String): String? {
+            calls += "apiKey($base)"
+            return keys[base]
+        }
+        override fun hasKey(base: String): Boolean = keys.containsKey(base)
+        override fun saveKey(base: String, key: String) {
+            calls += "save-key($base)"
+            keys[base] = key
+        }
+        override fun clearKey(base: String) {
+            calls += "clear-key($base)"
+            keys.remove(base)
+        }
     }
 
     private fun viewModel(
@@ -178,7 +199,7 @@ class TripViewModelTest {
     ) {
         val dispatcher = StandardTestDispatcher()
         runTest(dispatcher) {
-            val model = TripViewModel(fake, gate, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher)
+            val model = TripViewModel(fake, gate, secrets, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher)
             runCurrent()
             body(model, fake)
         }
