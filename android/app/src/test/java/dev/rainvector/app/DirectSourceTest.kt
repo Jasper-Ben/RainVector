@@ -231,6 +231,25 @@ class DirectSourceTest {
     }
 
     @Test
+    fun `a queued key test answers the draft that was tapped, not one typed after`() {
+        val (gate, secrets) = directGate()
+        val fake = TripViewModelTest.Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startDirectSetup()
+            model.setDraftKey("knmi-draft")
+            model.testKey()
+            model.setDraftKey("knmi-draft-2")
+            runCurrent()
+            val asked = fake.calls.filter { it.startsWith("testKNMI(") }
+            assertEquals(1, asked.size)
+            val request = JSONObject(asked[0].removePrefix("testKNMI(").removeSuffix(")"))
+            assertEquals("the provider is asked about the tapped draft", "knmi-draft", request.getString("key"))
+            assertEquals("the field moved before the question ran, so the answer states nothing",
+                ConnectionState.Idle, model.state.value.keyCheck)
+        }
+    }
+
+    @Test
     fun `a replaced key retires the old key verdict that is still in flight`() {
         val (gate, secrets) = directGate("knmi-key-1")
         val fake = TripViewModelTest.Fake()

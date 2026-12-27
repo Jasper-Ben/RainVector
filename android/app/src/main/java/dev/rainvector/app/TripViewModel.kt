@@ -766,6 +766,7 @@ class TripViewModel(
      *  the saved key if one is saved — "does what this device holds still
      *  work" — and is itself the answer when nothing is. */
     fun testKey() {
+        val draft = _state.value.draftKey
         // The ticket is this question's signature: only its own answers
         // speak for it, and an answer that arrives retired goes quiet
         // rather than leaving the spinner of a question nobody waits for.
@@ -774,7 +775,9 @@ class TripViewModel(
         }.keyTicket
         scope.launch(io) {
             val request = JSONObject().put("base", SettingsStore.DIRECT_BASE)
-            val typed = _state.value.draftKey
+            // The question is about the key the field held at the tap,
+            // however the field moved while the question was queued.
+            val typed = draft
             val key = typed.ifEmpty { apiKeys.apiKey(SettingsStore.DIRECT_BASE) }
             if (key == null) {
                 _state.update {
@@ -808,11 +811,15 @@ class TripViewModel(
             // replaced while the question was on its way — an answer about
             // a different secret states nothing (issue #18 criterion 1:
             // replacing and deleting are the last word, not the answer).
-            val heldNow = if (typed.isEmpty()) apiKeys.apiKey(SettingsStore.DIRECT_BASE) else typed
             _state.update {
                 when {
                     it.keyTicket != ticket -> it
-                    it.draftKey != typed || heldNow != key -> it.copy(keyCheck = ConnectionState.Idle)
+                    it.draftKey != typed -> it.copy(keyCheck = ConnectionState.Idle)
+                    // The vault is asked at the moment of publication,
+                    // not before: a deletion that lands even a hair
+                    // earlier retires the answer itself.
+                    typed.isEmpty() && apiKeys.apiKey(SettingsStore.DIRECT_BASE) != key ->
+                        it.copy(keyCheck = ConnectionState.Idle)
                     else -> it.copy(keyCheck = check)
                 }
             }
@@ -928,9 +935,7 @@ class TripViewModel(
                             JSONArray().apply {
                                 listOf(SettingsStore.HOSTED_BASE, gate.cacheBase)
                                     .filter { it.isNotBlank() }
-                                    .forEach {
-                                        put(it.substringAfter("//").substringBefore("/").substringBefore(":"))
-                                    }
+                                    .forEach { put(java.net.URI(it).host?.removePrefix("[")?.removeSuffix("]") ?: it) }
                             },
                         )
                         backend.refreshDirect(request.toString())
