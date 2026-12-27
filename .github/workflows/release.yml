@@ -502,15 +502,50 @@ jobs:
                   "$RUNNER_TEMP/release.json")
               if [[ $(jq -r .isDraft "$RUNNER_TEMP/release.json") == true ]]; then
                   # A crashed run leaves an unfinished draft — possibly with
-                  # empty placeholders from an interrupted upload. Nothing
-                  # public is at stake inside a draft, so the rerun resets
-                  # it wholesale, then publishes what this run built.
-                  check_tag
+                  # empty placeholders from an interrupted upload. The
+                  # recovery is surgical, because a maintainer may publish
+                  # the draft while this runs: every mutation re-checks the
+                  # tag AND the draft flag first, completed assets are
+                  # compared by bytes like any published ones, and only
+                  # confirmed placeholders — zero bytes — are deleted.
+                  is_draft() {
+                      [[ $(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v$v" \
+                          --jq .draft) == true ]]
+                  }
+                  mkdir -p "$RUNNER_TEMP/published"
+                  # A draft's assets may include placeholders that never
+                  # finished uploading — the very state recovery exists
+                  # for — so the download is best-effort and each asset
+                  # decides for itself: present-and-equal is kept,
+                  # absent-or-empty counts as an unfinished placeholder,
+                  # present-but-different is an anomaly nothing replaces.
+                  if ((${#existing[@]})); then
+                      gh release download "v$v" -D "$RUNNER_TEMP/published" >/dev/null || true
+                  fi
                   for name in ${existing[@]+"${existing[@]}"}; do
-                      gh release delete-asset "v$v" "$name" --yes
+                      pub="$RUNNER_TEMP/published/$name"
+                      file="assets/$name"
+                      if [[ -e $pub ]] && cmp -s "$pub" "$file"; then continue; fi
+                      if [[ ! -e $pub || ! -s $pub ]]; then
+                          check_tag
+                          is_draft || { echo "v$v was published mid-recovery; touching nothing" >&2
+                              exit 1; }
+                          gh release delete-asset "v$v" "$name" --yes
+                          if [[ -f $file ]]; then to_upload+=("$file"); fi
+                      else
+                          echo "draft asset $name is complete but differs from this run's bytes" >&2
+                          echo "refusing to replace it; docs/releasing.md, \"Re-running a failed release\"" >&2
+                          exit 1
+                      fi
                   done
-                  gh release upload "v$v" assets/*
+                  for file in assets/*; do
+                      name=${file#assets/}
+                      [[ " ${existing[*]-} " == *" $name "* ]] || to_upload+=("$file")
+                  done
+                  ((${#to_upload[@]} == 0)) || { check_tag; gh release upload "v$v" "${to_upload[@]}"; }
                   check_tag
+                  is_draft || { echo "v$v was published mid-recovery; leaving it as published" >&2
+                      exit 1; }
                   gh release edit "v$v" --draft=false
               else
                   # What is already published is compared as bytes, not

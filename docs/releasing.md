@@ -208,9 +208,13 @@ jobs, and re-running just `publish` reuses the artifacts the successful
 jobs uploaded. Each destination decides what a pre-existing publication
 means, and none of them silently replaces bytes users may already hold:
 
-- **GitHub Release** — an existing release stays; assets that hash exactly
-  as this run's bytes are skipped, and any asset whose published bytes
-  differ fails the run.
+- **GitHub Release** — an existing release stays; the rerun downloads
+  what is already published and compares bytes, skipping what matches and
+  failing on anything that differs. A half-finished run may leave an
+  unpublished *draft*; a rerun completes it — byte-identical assets are
+  kept, zero-byte upload placeholders are replaced, missing assets are
+  added, and the draft is published. Should a maintainer publish the
+  draft while a rerun is mid-flight, the rerun notices and stops.
 - **The registry (image and chart)** — a pre-existing `X.Y.Z` is compared
   by digest, not by absence: the rerun's own manifest digest (image) or
   tarball hash (chart) against what the tag holds. Identical bytes mean the
