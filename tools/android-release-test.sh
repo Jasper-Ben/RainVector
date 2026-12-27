@@ -198,6 +198,11 @@ verify_apk() { # verify_apk <ok|refuse> <certs-file> <badging-file> <status> <ar
 good_args=(--fingerprint ab34ef56ab34ef56ab34ef56ab34ef56ab34ef56ab34ef56ab34ef56ab34ef56 \
     --version-name 0.3.0 --version-code 203099)
 verify_apk ok "$stub/good-certs.txt" "$stub/good-badging.txt" 0 "${good_args[@]}"
+# Build-tools 37 reports the signing scheme before the signer.
+sed 's/^Signer #1 /V3.0 Signer: /' "$stub/good-certs.txt" >"$stub/v3-certs.txt"
+sed 's/^Signer #1 /V2 Signer: /' "$stub/good-certs.txt" >"$stub/v2-certs.txt"
+verify_apk ok "$stub/v3-certs.txt" "$stub/good-badging.txt" 0 "${good_args[@]}"
+verify_apk ok "$stub/v2-certs.txt" "$stub/good-badging.txt" 0 "${good_args[@]}"
 # A lowercase/uppercase hex difference is the same fingerprint.
 verify_apk ok "$stub/good-certs.txt" "$stub/good-badging.txt" 0 \
     --fingerprint AB34EF56AB34EF56AB34EF56AB34EF56AB34EF56AB34EF56AB34EF56AB34EF56 \
@@ -219,6 +224,13 @@ Signer #1 certificate SHA-256 digest: ab34ef56ab34ef56ab34ef56ab34ef56ab34ef56ab
 Signer #2 certificate SHA-256 digest: ab34ef56ab34ef56ab34ef56ab34ef56ab34ef56ab34ef56ab34ef56ab34ef56
 EOF
 verify_apk refuse "$stub/two-signers.txt" "$stub/good-badging.txt" 0 "${good_args[@]}"
+sed -E 's/^Signer #([0-9]+) /V2 Signer #\1: /' "$stub/two-signers.txt" >"$stub/two-v2-signers.txt"
+verify_apk refuse "$stub/two-v2-signers.txt" "$stub/good-badging.txt" 0 "${good_args[@]}"
+# No certificate or a malformed digest must not be accepted.
+printf 'V3.0 Signer: certificate DN: CN=Test\n' >"$stub/no-digest.txt"
+printf 'V3.0 Signer: certificate SHA-256 digest: invalid\n' >"$stub/bad-digest.txt"
+verify_apk refuse "$stub/no-digest.txt" "$stub/good-badging.txt" 0 "${good_args[@]}"
+verify_apk refuse "$stub/bad-digest.txt" "$stub/good-badging.txt" 0 "${good_args[@]}"
 # Missing facts are failures, not defaults: no fingerprint to compare against
 # is an unverified APK.
 verify_apk refuse "$stub/good-certs.txt" "$stub/good-badging.txt" 0 \

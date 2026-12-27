@@ -57,7 +57,9 @@ if ! certs=$("$apksigner" verify --print-certs "$apk" 2>&1); then
     printf '%s\n' "$certs" >&2
     die 'apksigner rejects the APK: unsigned, corrupt, or an unsupported scheme — never publish it'
 fi
-mapfile -t digests < <(grep -oE 'Signer #[0-9]+ certificate SHA-256 digest: [0-9a-fA-F]+' <<<"$certs" |
+# Build-tools 37 prefixes signer lines with the signature scheme; older
+# apksigner releases use "Signer #1" without a scheme.
+mapfile -t digests < <(grep -E '^(Signer #[0-9]+ |V[0-9]+(\.[0-9]+)? Signer( #[0-9]+)?: )certificate SHA-256 digest:' <<<"$certs" |
     sed -E 's/.*: //' | tr 'A-F' 'a-f')
 [[ ${#digests[@]} -gt 0 ]] ||
     die 'apksigner verified the APK but named no certificate digest: nothing proves who signed it'
