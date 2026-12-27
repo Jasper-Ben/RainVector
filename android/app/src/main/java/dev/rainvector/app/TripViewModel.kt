@@ -781,8 +781,13 @@ class TripViewModel(
             val key = typed.ifEmpty { apiKeys.apiKey(SettingsStore.DIRECT_BASE) }
             if (key == null) {
                 _state.update {
-                    if (it.keyTicket != ticket) it
-                    else it.copy(keyCheck = ConnectionState.Done("failed", "credential", "No key was given, and none is saved.", emptyList()))
+                    when {
+                        it.keyTicket != ticket -> it
+                        // The field holds a key now; the nothing-was-given
+                        // answer describes a question nobody is asking.
+                        it.draftKey != typed -> it.copy(keyCheck = ConnectionState.Idle)
+                        else -> it.copy(keyCheck = ConnectionState.Done("failed", "credential", "No key was given, and none is saved.", emptyList()))
+                    }
                 }
                 return@launch
             }

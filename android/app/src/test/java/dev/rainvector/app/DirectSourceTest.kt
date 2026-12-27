@@ -231,6 +231,23 @@ class DirectSourceTest {
     }
 
     @Test
+    fun `typing a draft after an empty tap retires the nothing-was-given answer`() {
+        val (gate, secrets) = directGate()
+        val fake = TripViewModelTest.Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startDirectSetup()
+            runCurrent()
+            model.testKey()
+            model.setDraftKey("knmi-typed")
+            runCurrent()
+            assertEquals("the field holds a key now, so the nothing-was-given answer is stale",
+                ConnectionState.Idle, model.state.value.keyCheck)
+            assertTrue("with no key anywhere the provider was asked nothing",
+                fake.calls.none { it.startsWith("testKNMI(") })
+        }
+    }
+
+    @Test
     fun `a queued key test answers the draft that was tapped, not one typed after`() {
         val (gate, secrets) = directGate()
         val fake = TripViewModelTest.Fake()
