@@ -153,10 +153,10 @@ What lands, under the names users will type:
 | the cache image, a `linux/amd64` + `linux/arm64` index | `ghcr.io/jasper-ben/rainvector-cache:X.Y.Z` |
 | the Helm chart | `oci://ghcr.io/jasper-ben/charts/rainvector` at version `X.Y.Z` (`version` and `appVersion` both) |
 
-Version `0.4.1` remains at the former chart URL,
-`oci://ghcr.io/jasper-ben/rainvector`; only later releases use the `charts`
-namespace. Its image tag is amd64-only; ARM64 can use the release's OCI
-archive. Later image tags are verified as multi-platform indexes.
+Version `0.4.1`'s chart was removed from its former OCI URL; its packaged chart
+remains attached to the GitHub Release. Its image tag is amd64-only; ARM64
+can use the release's OCI archive. Later chart releases use the `charts`
+namespace, and later image tags are verified as multi-platform indexes.
 
 The first push creates each GHCR package **private**; set both to public
 (packages → settings) before publishing the URLs below. Note that the

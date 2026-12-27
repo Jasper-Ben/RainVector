@@ -77,10 +77,11 @@ kubectl -n rainvector create secret generic shelf-credentials \
   --from-literal=secret_access_key="$AWS_SECRET_ACCESS_KEY"
 ```
 
-Then, for whatever combination you meant. To install the *released* chart —
-`version` and `appVersion` both the release, naming the published image — say
-`oci://ghcr.io/jasper-ben/charts/rainvector --version X.Y.Z` where the four lines
-below say `./rainvector`. Each names `baseUrl`: the chart will
+Then, for whatever combination you meant. To install a chart released after
+`0.4.1` — `version` and `appVersion` both the release, naming the published
+image — say `oci://ghcr.io/jasper-ben/charts/rainvector --version X.Y.Z` where
+the four lines below say `./rainvector`. The `0.4.1` chart remains available
+as a GitHub Release asset. Each names `baseUrl`: the chart will
 not render without an https address, because the containers bind `0.0.0.0` and
 the cache itself refuses to publish documents whose addresses it does not know
 (`cmd/rainvector-cache/main.go`, `checkTransport`). Where an Ingress exists, the
