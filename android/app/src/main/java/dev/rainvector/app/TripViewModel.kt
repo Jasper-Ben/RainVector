@@ -727,7 +727,10 @@ class TripViewModel(
      *  either (issue #1 story 37; issue #18 criterion 3). */
     private fun canonicalHost(canonical: String): String {
         val authority = canonical.substringAfter("//").substringBefore('/')
-        return authority.substringBeforeLast(':', authority).lowercase()
+        // Root-dot aside: the endpoint spelled formally is the same
+        // endpoint, and no guard may let one password past what the other
+        // is refused for.
+        return authority.substringBeforeLast(':', authority).removeSuffix(".").lowercase()
     }
 
     /** Direct mode's key: entered, tested, saved, replaced or deleted, in the
@@ -799,6 +802,8 @@ class TripViewModel(
                     when {
                         it.keyTicket != ticket -> it
                         it.draftKey != typed -> it.copy(keyCheck = ConnectionState.Idle)
+                        typed.isEmpty() && apiKeys.apiKey(SettingsStore.DIRECT_BASE) != key ->
+                            it.copy(keyCheck = ConnectionState.Idle)
                         else -> it.copy(keyCheck = failConnection(e))
                     }
                 }

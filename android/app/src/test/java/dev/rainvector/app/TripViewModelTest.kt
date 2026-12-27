@@ -99,8 +99,14 @@ class TripViewModelTest {
         // Fires while a key test is on its way, the way the store hook
         // races a listing: the race a deletion can win over a verdict.
         var onKNMITest: (() -> Unit)? = null
+        // When set, the question dies on the wire instead: the hook fires
+        // first, the failure after — the race a deletion can win even when
+        // the answer never arrives.
+        var knmiDown: (() -> Unit)? = null
         override fun testKNMI(request: String): String {
-            calls += "testKNMI($request)"; onKNMITest?.invoke(); return knmiTest
+            calls += "testKNMI($request)"; onKNMITest?.invoke()
+            knmiDown?.let { it(); throw java.io.IOException("the wire went dead") }
+            return knmiTest
         }
         override fun validateCacheAddress(request: String): String {
             calls += "validate($request)"; return validate

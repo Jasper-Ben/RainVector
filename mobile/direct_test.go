@@ -418,6 +418,22 @@ func TestRefreshDirectAnswersEveryFailureWithoutMovingAnything(t *testing.T) {
 	})
 }
 
+// countingListener ticks the counter for every connection, so an attempt
+// that dies before the first byte — a TLS handshake with no certificate to
+// trust, say — still leaves evidence the guard had better have stopped.
+type countingListener struct {
+	net.Listener
+	hits *int32
+}
+
+func (l countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		atomic.AddInt32(l.hits, 1)
+	}
+	return conn, err
+}
+
 // TestRefreshDirectNeedsAKeyAndANamedSource: the guards a miswired UI would
 // trip — a deleted key, a cache address on the direct call, a wrong host on
 // the transport — each answered before the provider is asked anything.
@@ -472,13 +488,20 @@ func TestRedirectsAndContentQuotaAnswerTheirKind(t *testing.T) {
 	// test that passed only because the open internet refused instead
 	// would prove nothing.
 	var hits int32
-	decoy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	decoyListener, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback for the decoy:", err)
+	}
+	decoy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
 	}))
+	decoy.Listener.Close()
+	decoy.Listener = countingListener{decoyListener, &hits} // connections count too:
+	decoy.StartTLS()                                        // a TLS failure is still an attempt
 	defer decoy.Close()
 	fake.set(knmi.RadarForecastDataset, knmi.RadarForecastVersion, fmName,
 		&directFile{created: fm.Created, lastModified: fm.LastModified, serve: func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Location", "https://localhost"+decoy.URL[strings.LastIndex(decoy.URL, ":"):]+"/elsewhere.h5")
+			w.Header().Set("Location", "https://"+decoyListener.Addr().String()+"/elsewhere.h5")
 			w.WriteHeader(http.StatusFound)
 		}})
 	fake.set(knmi.DomainMaskDataset, knmi.DomainMaskVersion, rtName,
@@ -486,7 +509,7 @@ func TestRedirectsAndContentQuotaAnswerTheirKind(t *testing.T) {
 	// The fake answers at 127.0.0.1; the decoy is handed out under its
 	// other loopback name, so the signed link itself clears the refusal
 	// and it is the redirect the guard must stop.
-	decoyHost := "localhost:" + decoy.URL[strings.LastIndex(decoy.URL, ":")+1:]
+	decoyHost := decoyListener.Addr().String()
 	out, err := RefreshDirect(requestJSON(t, map[string]any{
 		"base": direct.SourceName, "dir": t.TempDir(), "key": key,
 		"endpoint": fake.server.URL, "blockHosts": []string{decoyHost},
@@ -588,6 +611,20 @@ func TestTheCachePathsRefuseTheKNMIEndpoint(t *testing.T) {
 	}
 	if got := mustKind(t, answerJSON(t, out)); got != "address" {
 		t.Errorf("a cache test aimed at KNMI answered kind %q", got)
+	}
+	// The guard compares the host, not one spelling of it: a password
+	// must not travel to KNMI because someone added a port, a capital, or
+	// the formal trailing dot.
+	for _, spelling := range []string{
+		"https://API.dataplatform.knmi.nl", "https://api.dataplatform.knmi.nl:443", "https://api.dataplatform.knmi.nl.",
+	} {
+		out, err = TestCache(requestJSON(t, map[string]any{"base": spelling, "user": "u", "password": "p"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := mustKind(t, answerJSON(t, out)); got != "address" {
+			t.Errorf("a cache test aimed at %s answered kind %q, want address", spelling, got)
+		}
 	}
 }
 

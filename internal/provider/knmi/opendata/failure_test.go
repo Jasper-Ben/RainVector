@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -361,6 +362,22 @@ func TestDownloadRedirectCarriesNoCredentialReferrer(t *testing.T) {
 	}
 }
 
+// countingListener ticks the counter for every connection, so an attempt
+// that dies before the first byte — a TLS handshake with no certificate to
+// trust, say — still leaves evidence the guard had better have stopped.
+type countingListener struct {
+	net.Listener
+	hits *int32
+}
+
+func (l countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		atomic.AddInt32(l.hits, 1)
+	}
+	return conn, err
+}
+
 // TestEndpointAllowedLocksTheKeyToKNMI: an endpoint override may name the
 // KNMI API or a loopback test server, nothing else: a personal key must
 // never ride to another host (DESIGN.md 4.3).
@@ -389,9 +406,16 @@ func TestDownloadRedirectToRefusedHostIsNeverDialed(t *testing.T) {
 	// test that passed only because the open internet refused instead
 	// would prove nothing.
 	var hits int32
-	decoy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	decoyListener, listenErr := net.Listen("tcp", "[::1]:0")
+	if listenErr != nil {
+		t.Skip("no IPv6 loopback for the decoy:", listenErr)
+	}
+	decoy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
 	}))
+	decoy.Listener.Close()
+	decoy.Listener = countingListener{decoyListener, &hits} // connections count too:
+	decoy.StartTLS()                                        // a TLS failure is still an attempt
 	defer decoy.Close()
 	var api *httptest.Server
 	api = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -399,7 +423,7 @@ func TestDownloadRedirectToRefusedHostIsNeverDialed(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/url"):
 			w.Write([]byte(`{"temporaryDownloadUrl":"` + api.URL + `/signed/a.h5?signature=x"}`))
 		case r.URL.Path == "/signed/a.h5":
-			w.Header().Set("Location", "https://localhost"+decoy.URL[strings.LastIndex(decoy.URL, ":"):]+"/stolen.h5")
+			w.Header().Set("Location", "https://"+decoyListener.Addr().String()+"/stolen.h5")
 			w.WriteHeader(http.StatusFound)
 		default:
 			http.NotFound(w, r)
@@ -409,7 +433,7 @@ func TestDownloadRedirectToRefusedHostIsNeverDialed(t *testing.T) {
 	// The API answers at 127.0.0.1; the decoy is handed out under its
 	// other loopback name, so the signed link itself clears the refusal
 	// and it is the redirect the guard must stop.
-	decoyHost := "localhost:" + strings.TrimPrefix(decoy.URL[strings.LastIndex(decoy.URL, ":")+1:], "")
+	decoyHost := decoyListener.Addr().String()
 	client := &opendata.Client{BaseURL: api.URL, APIKey: "k", RefusedHosts: []string{decoyHost}}
 	_, err := client.Download(context.Background(), "radar_forecast", "2.0", "a.h5")
 	if err == nil {

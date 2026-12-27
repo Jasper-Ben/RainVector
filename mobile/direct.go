@@ -220,7 +220,10 @@ func directFailureKind(err error) string {
 // under that host are spellings, not servers — so no cache password can
 // reach the place a key belongs (DESIGN.md 4.3; issue #18 criterion 3).
 func namesKNMIEndpoint(base *url.URL) bool {
-	return strings.EqualFold(base.Hostname(), opendata.DefaultAPIHost)
+	// Root-dot aside: the endpoint spelled formally is the same endpoint,
+	// and a password guard cannot let one spelling past what the other is
+	// refused for.
+	return strings.EqualFold(strings.TrimSuffix(base.Hostname(), "."), opendata.DefaultAPIHost)
 }
 
 // directState is direct access's record in the fields every source's answer

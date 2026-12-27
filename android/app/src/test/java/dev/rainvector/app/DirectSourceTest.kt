@@ -267,6 +267,21 @@ class DirectSourceTest {
     }
 
     @Test
+    fun `a deletion while a failing key test is in flight retires its failure too`() {
+        val (gate, secrets) = directGate("knmi-key-1")
+        val fake = TripViewModelTest.Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startDirectSetup()
+            runCurrent()
+            fake.knmiDown = { secrets.keys.remove(SettingsStore.DIRECT_BASE) }
+            model.testKey()
+            runCurrent()
+            assertEquals("an error about a key the vault no longer holds states nothing",
+                ConnectionState.Idle, model.state.value.keyCheck)
+        }
+    }
+
+    @Test
     fun `a replaced key retires the old key verdict that is still in flight`() {
         val (gate, secrets) = directGate("knmi-key-1")
         val fake = TripViewModelTest.Fake()
@@ -305,6 +320,17 @@ class DirectSourceTest {
             assertNotNull(model.state.value.error)
             assertEquals(SettingsStore.KIND_HOSTED, gate.sourceKind)
             assertTrue("no credential was saved for the provider's address", secrets.saved.isEmpty())
+            // The formal spelling is the same endpoint: a host guard that
+            // stopped one must stop the other (issue #18 criterion 3).
+            fake.validate = """{"ok":true,"canonical":"https://api.dataplatform.knmi.nl."}"""
+            model.setDraftBase("https://mirror.example/")
+            runCurrent()
+            model.testConnection()
+            runCurrent()
+            val dotted = model.state.value.connection as ConnectionState.Done
+            assertEquals("failed", dotted.status)
+            assertEquals("address", dotted.kind)
+            assertTrue("the password never goes there either", fake.calls.none { it.startsWith("test(") })
         }
     }
 }

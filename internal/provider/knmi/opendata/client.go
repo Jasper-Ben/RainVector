@@ -579,6 +579,9 @@ func endpointPolicy(endpoint string) (host string, insecureLocal bool) {
 // included — are whatever some /etc/hosts file says they are, and a prefix
 // test would let "127.example.com" through.
 func isLoopback(host string) bool {
+	// Literals only, root dot included not even tolerated as a spelling:
+	// what the transport dials is this string, and an address that needs
+	// a lookup first is not a literal whatever it resolves to.
 	address, err := netip.ParseAddr(host)
 	return err == nil && address.IsLoopback()
 }
