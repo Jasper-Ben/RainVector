@@ -99,7 +99,17 @@ jobs:
           # current Ubuntu, where qemu-user-static has become a virtual
           # name; asking for the concrete one cannot stall on a provider
           # choice the runner cannot answer.
-          sudo apt-get install -y podman podman-compose qemu-user-binfmt binfmt-support
+          sudo apt-get install -y podman podman-compose iptables qemu-user-binfmt binfmt-support
+          # Docker on hosted runners can leave the iptables FORWARD policy at
+          # DROP. Netavark's nftables ACCEPT rules do not override that chain.
+          # Allow Podman bridge egress, replies and published-port traffic
+          # without opening forwarding between unrelated host interfaces.
+          sudo iptables -C FORWARD -i podman+ -j ACCEPT 2>/dev/null ||
+              sudo iptables -I FORWARD 1 -i podman+ -j ACCEPT
+          sudo iptables -C FORWARD -o podman+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null ||
+              sudo iptables -I FORWARD 1 -o podman+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+          sudo iptables -C FORWARD -o podman+ -m conntrack --ctstate DNAT -j ACCEPT 2>/dev/null ||
+              sudo iptables -I FORWARD 1 -o podman+ -m conntrack --ctstate DNAT -j ACCEPT
           # The package registers its emulators as systemd binfmt entries;
           # reload the registrar, then PROVE the arm64 handler is live —
           # an unregistered emulator means an unverifiable foreign half,
