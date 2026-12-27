@@ -28,6 +28,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Hosted runners may deny Skopeo's user-namespace attempt for local Podman
+# storage, while Podman itself and Skopeo's OCI/registry transports work.
+# Exercise every case with that exact restriction, including retry.
+real_skopeo=$(command -v skopeo)
+mkdir "$work/bin"
+cat >"$work/bin/skopeo" <<'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in
+        containers-storage:*)
+            echo 'Error during unshare(...): Operation not permitted' >&2
+            exit 125 ;;
+    esac
+done
+exec "$RV_TEST_REAL_SKOPEO" "$@"
+EOF
+chmod +x "$work/bin/skopeo"
+export RV_TEST_REAL_SKOPEO="$real_skopeo" PATH="$work/bin:$PATH"
+
 export VERSION=1.2.3 COMMIT=fixture-commit
 export CONTAINERS_REGISTRIES_CONF="$work/registries.conf"
 cat >"$CONTAINERS_REGISTRIES_CONF" <<'EOF'

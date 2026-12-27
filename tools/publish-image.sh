@@ -14,11 +14,11 @@ remote_index="$RUNNER_TEMP/remote-image-index.json"
 
 for arch in amd64 arm64; do
     podman load -i "assets/rainvector-cache_${VERSION}_linux_${arch}-oci.tar"
-    # Check the image configuration, not just the archive filename or an
-    # index descriptor that could mislabel the image's real architecture.
-    skopeo --override-os linux --override-arch "$arch" inspect --config \
-        "containers-storage:$IMAGE:$VERSION-$arch" |
-        jq -e --arg arch "$arch" '.os == "linux" and .architecture == $arch' >/dev/null ||
+    # Podman already has access to its own rootless storage. Skopeo's
+    # containers-storage transport attempts an additional user namespace,
+    # which hosted runners can deny even when Podman itself works.
+    platform=$(podman image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE:$VERSION-$arch")
+    [[ $platform == "linux/$arch" ]] ||
         die "the $arch archive does not contain a linux/$arch image"
 done
 podman manifest create "$ref" >/dev/null
@@ -26,9 +26,14 @@ for arch in amd64 arm64; do
     podman manifest add "$ref" "$IMAGE:$VERSION-$arch" >/dev/null
 done
 
-# --raw on the list returns the top-level index, not the host-selected image.
-# Verify the exact two promised platforms before touching the registry.
-skopeo inspect --raw "containers-storage:$ref" >"$local_index"
+# Stage the index in an OCI layout to obtain the exact bytes that Podman will
+# publish. Podman manifest inspect rewrites JSON field order, so hashing its
+# output cannot safely establish an existing tag's byte-for-byte identity.
+# Skopeo's OCI transport reads the layout without entering a user namespace.
+local_layout=$(mktemp -d "$RUNNER_TEMP/image-index.XXXXXX")
+trap 'rm -rf "$local_layout"' EXIT
+podman manifest push --all "$ref" "oci:$local_layout:$VERSION" >/dev/null
+skopeo inspect --raw "oci:$local_layout:$VERSION" >"$local_index"
 verify_index() {
     jq -e '
       .schemaVersion == 2 and
