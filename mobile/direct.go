@@ -41,9 +41,13 @@ import (
 // the file the cache path installs.
 func RefreshDirect(request string) (string, error) {
 	var req struct {
-		Base     string `json:"base"`
-		Dir      string `json:"dir"`
-		Key      string `json:"key"`
+		Base string `json:"base"`
+		Dir  string `json:"dir"`
+		Key  string `json:"key"`
+		// Endpoint replaces the provider's API origin for the test fake
+		// that speaks exactly as KNMI (opendata.EndpointAllowed
+		// decides); never a stand-in for a RainVector service, because
+		// the traveler's key travels only where KNMI's key belongs.
 		Endpoint string `json:"endpoint"`
 		// BlockHosts names the RainVector services this device knows
 		// (DESIGN.md 4.3): no request of this refresh, and no redirect of
@@ -128,8 +132,12 @@ func RefreshDirect(request string) (string, error) {
 // the KNMI host or the tests' loopback and to nothing else.
 func TestKNMI(request string) (string, error) {
 	var req struct {
-		Base     string `json:"base"`
-		Key      string `json:"key"`
+		Base string `json:"base"`
+		Key  string `json:"key"`
+		// Endpoint replaces the provider's API origin for the test fake
+		// that speaks exactly as KNMI (opendata.EndpointAllowed
+		// decides); never a stand-in for a RainVector service, because
+		// the traveler's key travels only where KNMI's key belongs.
 		Endpoint string `json:"endpoint"`
 	}
 	if err := decodeRequest(request, &req); err != nil {

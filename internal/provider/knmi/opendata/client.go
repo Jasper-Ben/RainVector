@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -296,6 +297,16 @@ func (c *Client) resolve(ctx context.Context, endpoint, name string) (string, er
 // worth sleeping for before another attempt, the third says whether the
 // failure could plausibly answer differently at all.
 func fetch(ctx context.Context, base *http.Client, link, name string, limit int64, refused []string) ([]byte, time.Duration, bool, error) {
+	// The refusal holds for the link the provider just handed out as well,
+	// not only for where a redirect would go next: refusing at the dial is
+	// the point, whoever named the address.
+	if parsed, err := url.Parse(link); err == nil {
+		for _, host := range refused {
+			if sameHost(parsed.Hostname(), host) {
+				return nil, 0, false, fmt.Errorf("download %s: the signed link reaches %s, which direct mode never contacts", name, host)
+			}
+		}
+	}
 	downloads := *base
 	downloads.CheckRedirect = downloadRedirect(refused)
 	response, err := downloads.Do(newRequest(ctx, link, ""))
@@ -640,12 +651,22 @@ func downloadRedirect(refused []string) func(*http.Request, []*http.Request) err
 			return err
 		}
 		for _, host := range refused {
-			if strings.EqualFold(request.URL.Hostname(), host) {
+			if sameHost(request.URL.Hostname(), host) {
 				return fmt.Errorf("a download redirect reaches %s, which direct mode never contacts", host)
 			}
 		}
 		return nil
 	}
+}
+
+// sameHost compares a URL's host with a refused-host entry, which the app
+// may state with or without a port: a service refused by name is refused
+// however it is addressed.
+func sameHost(urlHost, refused string) bool {
+	if host, _, err := net.SplitHostPort(refused); err == nil {
+		refused = host
+	}
+	return strings.EqualFold(urlHost, refused)
 }
 
 // stayOnHTTPS is the host and plaintext half of that rule.

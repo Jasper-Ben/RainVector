@@ -92,6 +92,8 @@ data class UiState(
     val draftKey: String = "",
     val hasSavedKey: Boolean = false,
     val keyCheck: ConnectionState = ConnectionState.Idle,
+    // Counts the key questions asked, so an answer knows whose it was.
+    val keyTicket: Int = 0,
     val segments: List<SegmentInfo>? = null,
     val selectedSegment: Long = 0,
     val speedKMH: Double = 15.0,
@@ -764,15 +766,20 @@ class TripViewModel(
      *  the saved key if one is saved — "does what this device holds still
      *  work" — and is itself the answer when nothing is. */
     fun testKey() {
-        val draft = _state.value.draftKey
-        _state.update { it.copy(keyCheck = ConnectionState.Running, error = null) }
+        // The ticket is this question's signature: only its own answers
+        // speak for it, and an answer that arrives retired goes quiet
+        // rather than leaving the spinner of a question nobody waits for.
+        val ticket = _state.updateAndGet {
+            it.copy(keyCheck = ConnectionState.Running, error = null, keyTicket = it.keyTicket + 1)
+        }.keyTicket
         scope.launch(io) {
             val request = JSONObject().put("base", SettingsStore.DIRECT_BASE)
-            val typed = draft
+            val typed = _state.value.draftKey
             val key = typed.ifEmpty { apiKeys.apiKey(SettingsStore.DIRECT_BASE) }
             if (key == null) {
                 _state.update {
-                    it.copy(keyCheck = ConnectionState.Done("failed", "credential", "No key was given, and none is saved.", emptyList()))
+                    if (it.keyTicket != ticket) it
+                    else it.copy(keyCheck = ConnectionState.Done("failed", "credential", "No key was given, and none is saved.", emptyList()))
                 }
                 return@launch
             }
@@ -780,7 +787,10 @@ class TripViewModel(
             val answer = try {
                 JSONObject(backend.testKNMI(request.toString()))
             } catch (e: Exception) {
-                _state.update { if (it.draftKey != typed) it else it.copy(keyCheck = failConnection(e)) }
+                _state.update {
+                    if (it.keyTicket != ticket) it
+                    else it.copy(keyCheck = failConnection(e))
+                }
                 return@launch
             }
             val check = ConnectionState.Done(
@@ -793,16 +803,21 @@ class TripViewModel(
                 else answer.optString("message").ifEmpty { null },
                 forecasts = emptyList(),
             )
-        _state.update {
-            // An answer about a key the vault no longer holds — deleted
-            // while the question was on its way — states nothing (issue
-            // #18 criterion 1: deleting is the last word).
-            if (it.draftKey != typed) it
-            else if (typed.isEmpty() && !it.hasSavedKey) it
-            else it.copy(keyCheck = check)
+            // The verdict belongs to the one key the provider actually
+            // answered. Whatever became of that key meanwhile — deleted, or
+            // replaced while the question was on its way — an answer about
+            // a different secret states nothing (issue #18 criterion 1:
+            // replacing and deleting are the last word, not the answer).
+            val heldNow = if (typed.isEmpty()) apiKeys.apiKey(SettingsStore.DIRECT_BASE) else typed
+            _state.update {
+                when {
+                    it.keyTicket != ticket -> it
+                    it.draftKey != typed || heldNow != key -> it.copy(keyCheck = ConnectionState.Idle)
+                    else -> it.copy(keyCheck = check)
+                }
+            }
         }
     }
-}
 
     /** Save the key and switch to direct mode. An empty field means "leave
      *  the saved key alone" — but with no key saved and none typed there is
@@ -910,9 +925,13 @@ class TripViewModel(
                         apiKeys.apiKey(source.base)?.let { request.put("key", it) }
                         request.put(
                             "blockHosts",
-                            listOf(SettingsStore.HOSTED_BASE, gate.cacheBase)
-                                .filter { it.isNotBlank() }
-                                .map { it.substringAfter("//").substringBefore("/") },
+                            JSONArray().apply {
+                                listOf(SettingsStore.HOSTED_BASE, gate.cacheBase)
+                                    .filter { it.isNotBlank() }
+                                    .forEach {
+                                        put(it.substringAfter("//").substringBefore("/").substringBefore(":"))
+                                    }
+                            },
                         )
                         backend.refreshDirect(request.toString())
                     } else {

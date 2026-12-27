@@ -439,3 +439,23 @@ func TestDownloadQuotaWallIsAFailureOfKindQuota(t *testing.T) {
 		t.Errorf("the wait is %v, want the 7200 seconds the content host named", quota.RetryAfter)
 	}
 }
+
+// TestSignedLinkToRefusedHostIsNeverDialed: the refusal holds for the link
+// the provider hands out, not only for a redirect's next hop, and a refused
+// entry stated with a port refuses the service however it is addressed.
+func TestSignedLinkToRefusedHostIsNeverDialed(t *testing.T) {
+	var api *httptest.Server
+	api = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/url") {
+			w.Write([]byte(`{"temporaryDownloadUrl":"http://127.0.0.1:1/signed/a.h5?signature=x"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer api.Close()
+	client := &opendata.Client{BaseURL: api.URL, APIKey: "k", RefusedHosts: []string{"127.0.0.1:8080"}}
+	_, err := client.Download(context.Background(), "radar_forecast", "2.0", "a.h5")
+	if err == nil || !strings.Contains(err.Error(), "never contacts") {
+		t.Fatalf("err = %v, want the refused address refused before any dial", err)
+	}
+}

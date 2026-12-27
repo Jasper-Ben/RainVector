@@ -218,14 +218,32 @@ class DirectSourceTest {
         val fake = TripViewModelTest.Fake()
         viewModel(fake, gate, secrets) { model, _ ->
             model.startDirectSetup()
+            runCurrent()
             // The vault empties while the provider is still answering the
-            // blank-field question about it.
-            fake.onKNMITest = { model.clearDirectKey() }
+            // blank-field question about it: the answer arrives for a key
+            // that no longer exists, and states nothing.
+            fake.onKNMITest = { secrets.keys.remove(SettingsStore.DIRECT_BASE) }
             model.testKey()
             runCurrent()
             assertEquals(ConnectionState.Idle, model.state.value.keyCheck)
-            assertFalse(model.state.value.hasSavedKey)
             assertTrue(fake.calls.any { it.startsWith("testKNMI(") })
+        }
+    }
+
+    @Test
+    fun `a replaced key retires the old key verdict that is still in flight`() {
+        val (gate, secrets) = directGate("knmi-key-1")
+        val fake = TripViewModelTest.Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startDirectSetup()
+            runCurrent()
+            // An "accepted" verdict belongs to the one secret the provider
+            // answered: a different key saved mid-flight cannot inherit
+            // the old key's stamp of approval.
+            fake.onKNMITest = { secrets.keys[SettingsStore.DIRECT_BASE] = "knmi-key-2" }
+            model.testKey()
+            runCurrent()
+            assertEquals(ConnectionState.Idle, model.state.value.keyCheck)
         }
     }
 
