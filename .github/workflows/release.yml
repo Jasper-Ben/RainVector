@@ -21,6 +21,11 @@ name: Release
 concurrency:
   group: release
   cancel-in-progress: false
+  # Queue without ever replacing a pending run: a later tag push must not
+  # cancel a release already waiting behind it, then fail on the older
+  # one's gate. (`queue: max` is GitHub's documented schema since 2026-05;
+  # actionlint schemas shipped before then reject the key.)
+  queue: max
 
 permissions: {}
 
@@ -61,17 +66,23 @@ jobs:
           git fetch -q origin main
           git merge-base --is-ancestor "refs/tags/$TAG" refs/remotes/origin/main || {
               echo "'$TAG' is not on main; releases ship from the main line" >&2; exit 1; }
-          # GitVersion on the tagged commit resolves to that tag's own number
-          # and only then grows from the `+semver:` directives after it:
-          # agreement here is what proves the tag is the number the history
-          # intends, not a repainted old one — and the publish job refuses to
-          # overwrite any artifact a previous publication of this number
-          # already placed.
-          computed=$(nix develop .#deploy --command gitversion --show-variable SemVer)
-          [[ "v$computed" == "$TAG" ]] || {
-              echo "GitVersion computes $computed from this history; the tag says ${TAG#v}" >&2
-              echo "inconsistent tag: artifacts would disagree about the version" >&2
-              exit 1; }
+          # GitVersion asked with the triggering tag in place would just
+          # echo the tag back — so the tag is removed from this clone and
+          # GitVersion recomputes the version from what remains: the
+          # previous tags and the `+semver:` directives since. Equality is
+          # what proves the tag is the number the history intends. (The
+          # first tag ever, with no predecessors to compute from, is the
+          # documented exception.)
+          git tag -d "$TAG" >/dev/null
+          if [[ -n $(git tag --list 'v[0-9]*' | head -1) ]]; then
+              computed=$(nix develop .#deploy --command gitversion --show-variable SemVer)
+              [[ "v$computed" == "$TAG" ]] || {
+                  echo "GitVersion computes $computed from this history without '$TAG'; the tag says ${TAG#v}" >&2
+                  echo "inconsistent tag: artifacts would disagree about the version" >&2
+                  exit 1; }
+          else
+              echo "no earlier tags to recompute from: this is the first tagged release"
+          fi
           echo "version=${TAG#v}" >>"$GITHUB_OUTPUT"
           echo "commit=$GITHUB_SHA" >>"$GITHUB_OUTPUT"
         id: tag
@@ -85,8 +96,10 @@ jobs:
       contents: read
     env:
       # The release promises both platforms for the cache image
-      # (docs/releasing.md); the arm64 half compiles under qemu.
+      # (docs/releasing.md); the arm64 half compiles under qemu — and the
+      # foreign release binary must run under it, not just be listed.
       RELEASE_IMAGE_ARCHES: amd64 arm64
+      RELEASE_REQUIRE_QEMU: '1'
     steps:
       - uses: actions/checkout@v5
         with:
@@ -235,8 +248,11 @@ jobs:
         run: |
           set -euo pipefail
           owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-          echo "IMAGE=ghcr.io/$owner/rainvector-cache" >>"$GITHUB_ENV"
-          echo "CHART_OCI=oci://ghcr.io/$owner" >>"$GITHUB_ENV"
+          {
+              echo "IMAGE=ghcr.io/$owner/rainvector-cache"
+              echo "CHART_OCI=oci://ghcr.io/$owner"
+              echo "CHART_REF=ghcr.io/$owner/rainvector"
+          } >>"$GITHUB_ENV"
       - name: Assemble the asset set
         run: |
           set -euo pipefail
@@ -285,28 +301,30 @@ jobs:
           podman manifest add "$IMAGE:$v" "$IMAGE:$v-amd64" >/dev/null
           podman manifest add "$IMAGE:$v" "$IMAGE:$v-arm64" >/dev/null
           # An existing tag is decided by digest, not by absence — and
-          # absence must be proven, not assumed: an authentication or
-          # network failure is not a licence to push over an unknown.
-          if out=$(skopeo inspect --authfile "$RUNNER_TEMP/auth.json" \
-              "docker://$IMAGE:$v" 2>"$RUNNER_TEMP/preflight.err"); then
+          # absence must be proven, not assumed. The probe asks for the
+          # tag's own manifest and nothing else (--raw): a full inspect
+          # can 404 on a child manifest, and that must never read as an
+          # absent tag. The published digest is the hash of that exact
+          # manifest body, the same quantity computed locally. Only a
+          # definitive manifest-unknown answer authorizes a push; an
+          # authentication or network failure is fatal, not a licence.
+          if skopeo inspect --raw --authfile "$RUNNER_TEMP/auth.json" \
+              "docker://$IMAGE:$v" >"$RUNNER_TEMP/remote-manifest.json" \
+              2>"$RUNNER_TEMP/preflight.err"; then
               want=$(skopeo inspect --raw "containers-storage:$IMAGE:$v" |
                   sha256sum | cut -d' ' -f1)
-              got=$(jq -r .Digest <<<"$out")
-              if [[ $got == "sha256:$want" ]]; then
+              got=$(sha256sum <"$RUNNER_TEMP/remote-manifest.json" | cut -d' ' -f1)
+              if [[ $got == "$want" ]]; then
                   echo "$IMAGE:$v already holds exactly these bytes; nothing to push"
               else
-                  echo "$IMAGE:$v already exists with different bytes ($got ≠ sha256:$want)" >&2
+                  echo "$IMAGE:$v already exists with different bytes (sha256:$got ≠ sha256:$want)" >&2
                   echo "refusing to replace a published image; docs/releasing.md, \"Re-running a failed release\"" >&2
                   exit 1
               fi
           else
-              if grep -qiE 'unauthorized|denied' "$RUNNER_TEMP/preflight.err"; then
-                  echo "the registry refused to answer whether $IMAGE:$v exists" >&2
-                  cat "$RUNNER_TEMP/preflight.err" >&2; exit 1
-              fi
-              grep -qiE 'manifest unknown|name unknown|no such (image|file)|not found' \
+              grep -qiE 'manifest unknown|manifest not found|name unknown' \
                   "$RUNNER_TEMP/preflight.err" || {
-                  echo "registry preflight failed" >&2
+                  echo "the registry did not definitively say '$IMAGE:$v' is absent" >&2
                   cat "$RUNNER_TEMP/preflight.err" >&2; exit 1; }
               podman push --authfile "$RUNNER_TEMP/auth.json" "$IMAGE:$v"
           fi
@@ -321,35 +339,34 @@ jobs:
               "docker://$IMAGE:$v" | jq -r .Digest)" >>"$GITHUB_OUTPUT"
         id: image
       - name: Publish and verify the chart
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           v=$VERSION
-          # Same rule as the image, answered over the registry API: the
-          # chart artifact's layer digest *is* the tarball's SHA-256, so a
-          # rerun can tell "already published, identical" from "someone
-          # else's bytes" — and treats an unclear answer as fatal.
-          path=${CHART_OCI#oci://}
-          code=$(curl -sS -o "$RUNNER_TEMP/chart.json" -w '%{http_code}' \
-              -H "Authorization: Bearer $GITHUB_TOKEN" \
-              -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
-              "https://$path/rainvector/manifests/$v")
-          case $code in
-              200)
-                  want=$(sha256sum "assets/rainvector-$v.tgz" | cut -d' ' -f1)
-                  got=$(jq -r '.layers[0].digest' "$RUNNER_TEMP/chart.json")
-                  if [[ $got == "sha256:$want" ]]; then
-                      echo "the chart $v is already published with these exact bytes; nothing to push"
-                  else
-                      echo "the chart $v already exists with different bytes ($got ≠ sha256:$want)" >&2
-                      echo "refusing to overwrite it; docs/releasing.md, \"Re-running a failed release\"" >&2
-                      exit 1
-                  fi ;;
-              404) helm push "assets/rainvector-$v.tgz" "$CHART_OCI" >/dev/null ;;
-              *)   echo "the registry refused to answer whether chart $v exists (HTTP $code)" >&2
-                   exit 1 ;;
-          esac
+          # Same rule as the image, through the same registry client (the
+          # authfile speaks the registry's real auth protocol; a hand-rolled
+          # token request does not): the chart artifact's content layer
+          # digest *is* the tarball's SHA-256, so a rerun can tell "already
+          # published, identical" from "someone else's bytes" — and an
+          # answer that is not a definitive manifest-unknown is fatal.
+          if skopeo inspect --raw --authfile "$RUNNER_TEMP/auth.json" \
+              "docker://$CHART_REF:$v" >"$RUNNER_TEMP/chart-manifest.json" \
+              2>"$RUNNER_TEMP/chart-preflight.err"; then
+              want=$(sha256sum "assets/rainvector-$v.tgz" | cut -d' ' -f1)
+              got=$(jq -r '.layers[0].digest' "$RUNNER_TEMP/chart-manifest.json")
+              if [[ $got == "sha256:$want" ]]; then
+                  echo "the chart $v is already published with these exact bytes; nothing to push"
+              else
+                  echo "the chart $v already exists with different bytes ($got ≠ sha256:$want)" >&2
+                  echo "refusing to overwrite it; docs/releasing.md, \"Re-running a failed release\"" >&2
+                  exit 1
+              fi
+          else
+              grep -qiE 'manifest unknown|manifest not found|name unknown' \
+                  "$RUNNER_TEMP/chart-preflight.err" || {
+                  echo "the registry did not definitively say chart $v is absent" >&2
+                  cat "$RUNNER_TEMP/chart-preflight.err" >&2; exit 1; }
+              helm push "assets/rainvector-$v.tgz" "$CHART_OCI" >/dev/null
+          fi
           # What a user gets from the registry must render the published
           # image, at this version, without them naming either (baseUrl is
           # the one value the chart refuses to render without).
@@ -399,8 +416,12 @@ jobs:
         run: |
           set -euo pipefail
           v=$VERSION
-          git rev-parse -q --verify "refs/tags/v$v" >/dev/null || {
-              echo "tag v$v is missing from this checkout; refusing to create a release at some other commit" >&2
+          # Anchor first: the release, existing or new, may only describe
+          # the commit this run was triggered from — the tag as the remote
+          # holds it now, not as the clone remembered it at checkout time.
+          git fetch -q origin "+refs/tags/v$v:refs/tags/v$v" 2>/dev/null || true
+          [[ $(git rev-parse -q --verify "refs/tags/v$v^{commit}") == "$COMMIT" ]] || {
+              echo "tag v$v does not name commit $COMMIT on the remote; nothing publishes under it" >&2
               exit 1; }
           notes="Release v$v, cut by this repository's release workflow from $COMMIT.
           Every artifact traces to this tag and commit; PROVENANCE.md names the toolchain and the
@@ -429,9 +450,8 @@ jobs:
               done
               (( ${#to_upload[@]} == 0 )) || gh release upload "v$v" "${to_upload[@]}"
           else
-              # --verify-tag and --target pin the release to the tagged
-              # commit on the remote: if the tag were deleted mid-run, gh
-              # must refuse rather than mint a release at the branch tip.
+              # --verify-tag refuses a tag the remote has lost entirely;
+              # the anchor above already proved it names this commit.
               gh release create "v$v" assets/* --title "RainVector v$v" \
                   --notes "$notes" --verify-tag --target "$COMMIT"
           fi

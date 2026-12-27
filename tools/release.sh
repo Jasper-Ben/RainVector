@@ -580,13 +580,30 @@ else
     stamp=$("${RV[@]}" --version)
     [[ $stamp == "rainvector $VERSION ($COMMIT)" ]] ||
         die 'the release binary does not print its release stamp'
-    # The shipped binaries' claim to the tag is checked where they can run;
-    # the cross-built one carries the same flags and the same source — the
-    # rebuild commands above are what an arch it cannot run on trusts.
+    # The other binary is *run*, not just listed: where qemu user-mode
+    # emulation is installed (the hosted cut installs it), the foreign
+    # architecture's release binary answers for itself. Where it is not,
+    # the tarball is at least proven readable, and the rebuild commands in
+    # PROVENANCE.md remain the trust model for that platform.
     other=$([[ $HOSTARCH == amd64 ]] && echo arm64 || echo amd64)
+    qemu_name=$([[ $other == arm64 ]] && echo qemu-aarch64 || echo qemu-x86_64)
     tar -tzf "$OUT/rainvector_${VERSION}_linux_${other}.tar.gz" >/dev/null ||
         die "the other architecture's tarball is unreadable"
-    say "  the $HOSTARCH binary answers '$stamp'; $other ships from the same stamps"
+    # The emulator is spelled two ways depending on how qemu was
+    # installed; the hosted cut (RELEASE_REQUIRE_QEMU=1) has no excuse for
+    # missing either, and says so instead of quietly shipping unrun bytes.
+    qemu=$(command -v "$qemu_name" || command -v "$qemu_name-static" || true)
+    if [[ -n $qemu ]]; then
+        ostamp=$("$qemu" "$WORK/rainvector-linux-$other" --version) ||
+            die "the $other binary did not run under $qemu"
+        [[ $ostamp == "rainvector $VERSION ($COMMIT)" ]] ||
+            die "the $other binary does not print its release stamp under emulation"
+        say "  the $HOSTARCH binary answers '$stamp'; the $other binary answered '$ostamp' under $(basename "$qemu")"
+    elif [[ ${RELEASE_REQUIRE_QEMU:-} == 1 ]]; then
+        die "RELEASE_REQUIRE_QEMU=1 but neither $qemu_name nor ${qemu_name}-static exists; the $other binary cannot be verified here"
+    else
+        say "  the $HOSTARCH binary answers '$stamp'; $other ships from the same stamps ($qemu_name not installed here)"
+    fi
     PROVIDER=$WORK/rvtestprovider
     "$GO" build -o "$PROVIDER" ./cmd/rvtestprovider
     port=''

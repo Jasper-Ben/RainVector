@@ -168,7 +168,7 @@ attestation made by the workflow run that built it. Verify:
 
 ```sh
 gh attestation verify rainvector_X.Y.Z_linux_amd64.tar.gz --owner Jasper-Ben
-gh attestation verify "ghcr.io/jasper-ben/rainvector-cache@sha256:<image digest>" \
+gh attestation verify "oci://ghcr.io/jasper-ben/rainvector-cache@sha256:<image digest>" \
     --owner Jasper-Ben
 ```
 
