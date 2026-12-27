@@ -47,8 +47,15 @@ code_of() {
         [[ ${#field} -le 1 || ${field:0:1} != 0 ]] ||
             die "'$v': numeric version fields must not carry leading zeros"
     done
-    [[ $minor -lt 1000 ]] || die "'$v': minor must stay below 1000 (the code's band width)"
-    [[ $patch -lt 1000 ]] || die "'$v': patch must stay below 1000 (the code's band width)"
+    # Every field is length-bounded and value-bounded before any
+    # arithmetic runs — a 25-digit field must die on its shape, not on a
+    # modular comparison that a wrapped integer can win.
+    [[ ${#major} -le 2 && 10#$major -le 21 ]] ||
+        die "'$v': major must stay at or below 21 (the 32-bit ceiling)"
+    [[ ${#minor} -le 3 && 10#$minor -lt 1000 ]] ||
+        die "'$v': minor must stay below 1000 (the code's band width)"
+    [[ ${#patch} -le 3 && 10#$patch -lt 1000 ]] ||
+        die "'$v': patch must stay below 1000 (the code's band width)"
     if [[ -n $prename ]]; then
         case $prename in
             alpha) stage=0 ;;
@@ -56,7 +63,7 @@ code_of() {
             rc) stage=50 ;;
             *) die "'$v': prerelease '$prename' is not alpha, beta or rc" ;;
         esac
-        [[ $pren -ge 1 && $pren -le 25 ]] ||
+        [[ ${#pren} -le 2 && ${pren:0:1} != 0 && 10#$pren -ge 1 && 10#$pren -le 25 ]] ||
             die "'$v': candidate number must be 1..25; publish $prename.26 as the next patch version instead"
         stage=$((stage + pren - 1))
     else
@@ -64,6 +71,8 @@ code_of() {
     fi
     local code
     code=$(( ((10#$major * 1000 + 10#$minor) * 1000 + 10#$patch) * 100 + stage ))
+    [[ $code -gt 0 ]] ||
+        die "'$v' maps to versionCode 0, which cannot name an installed release"
     [[ $code -le 2147483647 ]] ||
         die "'$v' maps to $code, above Android's ceiling of 2147483647"
     printf '%s\n' "$code"

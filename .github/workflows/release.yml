@@ -117,9 +117,15 @@ jobs:
           # name; asking for the concrete one cannot stall on a provider
           # choice the runner cannot answer.
           sudo apt-get install -y podman podman-compose qemu-user-binfmt binfmt-support
-          sudo systemctl enable --now proc-sys-fs-binfmt_misc.automount 2>/dev/null ||
-              sudo update-binfmts --import "$(command -v qemu-aarch64 || command -v qemu-aarch64-static)" \
-                  2>/dev/null || true
+          # The package registers its emulators as systemd binfmt entries;
+          # reload the registrar, then PROVE the arm64 handler is live —
+          # an unregistered emulator means an unverifiable foreign half,
+          # which must fail here, not twelve minutes into the cut.
+          sudo systemctl restart systemd-binfmt.service 2>/dev/null ||
+              sudo systemd-binfmt 2>/dev/null || true
+          [[ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]] || {
+              echo 'the aarch64 binfmt handler did not register; refusing to cut one platform blind' >&2
+              exit 1; }
           sudo podman system migrate
       - name: Cut and verify the release
         # tools/release.sh with the flake's pinned tools: same version rule,

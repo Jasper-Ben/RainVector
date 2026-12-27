@@ -92,6 +92,16 @@ expect_code '1.2' refuse
 expect_code '1.2.3.4' refuse
 expect_code 'v1.2.3' refuse
 expect_code 'dev' refuse
+# The exact edges of the documented range, and the zero code that 0.0.0
+# would claim — bounded before arithmetic, so a wrapped integer cannot
+# sneak past the ceiling.
+expect_code '21.474.835' 2147483599
+expect_code '21.474.836' refuse
+expect_code '22.999.999' refuse
+expect_code '0.0.0-alpha.1' refuse
+expect_code '0.3.0-rc.01' refuse
+expect_code '9999999999999999999999.0.0' refuse
+expect_code '0.3.0-rc.0000000000000000000000001' refuse
 
 # versionName: the plain semver, metadata stripped — what the APK badge
 # prints and what `rainvector --version`-style honesty is checked against.
@@ -453,6 +463,7 @@ sandbox4=$pg/repo4
 mkdir -p "$sandbox4/.keystore" "$pg/empty-keyring"
 cp "$sandbox/.keystore/public-key.asc" "$sandbox4/.keystore/"
 : >"$pg/secrets4"
+# shellcheck disable=SC1007  # GH_FAIL_ON= is a deliberate empty assignment
 if out=$(KEYTOOL_LOG=/dev/null GH_LOG=/dev/null GH_SECRETS="$pg/secrets4" GH_FAIL_ON= \
     PATH="$stub:$PATH" GNUPGHOME="$pg/empty-keyring" KEYSTORE_DIR="$sandbox4/.keystore" \
     bash "$provision_tool" provision 2>&1) &&
