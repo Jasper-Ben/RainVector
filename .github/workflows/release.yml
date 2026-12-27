@@ -160,6 +160,8 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+    outputs:
+      apk_sha256: ${{ steps.verify.outputs.apk_sha256 }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -201,7 +203,10 @@ jobs:
       - name: Verify the APK against the release identity
         # Everything Gradle was told is re-read from the APK: signature and
         # its certificate, the package identity, and both version fields. A
-        # valid signature by a different key fails here.
+        # valid signature by a different key fails here. The verified
+        # bytes' hash is handed to the publish job: what ships must be
+        # what this step proved, across the artifact store.
+        id: verify
         env:
           RAINVECTOR_ANDROID_CERT_FINGERPRINT: ${{ secrets.RAINVECTOR_ANDROID_CERT_FINGERPRINT }}
           RAINVECTOR_VERSION: ${{ needs.prove.outputs.version }}
@@ -218,6 +223,8 @@ jobs:
                       --version-name "$RAINVECTOR_VERSION" \
                       --version-code "$RAINVECTOR_VERSION_CODE"
           '
+          echo "apk_sha256=$(sha256sum -b android/app/build/outputs/apk/release/app-release.apk |
+              cut -d' ' -f1)" >>"$GITHUB_OUTPUT"
       - name: Forget the keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/release.keystore"
@@ -285,18 +292,28 @@ jobs:
         run: |
           set -euo pipefail
           v=$VERSION
-          mkdir -p assets
-          tar -xzf "artifacts/bundle/rainvector-$v-bundle.tar.gz" -C artifacts/bundle
-          # The transferred bundle must still be the bundle the cut hashed:
-          # every file verifies against the manifest the cut wrote.
-          (cd "artifacts/bundle/rainvector-$v" && sha256sum -c SHA256SUMS)
-          cp "artifacts/bundle/rainvector-$v/rainvector_${v}_linux_"*.tar.gz \
-             "artifacts/bundle/rainvector-$v/rainvector-cache_${v}_linux_"*-oci.tar \
-             "artifacts/bundle/rainvector-$v/rainvector-$v.tgz" \
-             "artifacts/bundle/rainvector-$v/PROVENANCE.md" \
-             "artifacts/bundle/rainvector-$v/SHA256SUMS" \
+          mkdir -p assets unpacked
+          # Everything ships from inside the bundle: extracted into an
+          # empty directory (never over the loose directory copies, which
+          # could mask a member the tarball itself lost) and verified
+          # against the manifest the cut wrote, the extracted files are
+          # the only source of the assets from here on.
+          tar -xzf "artifacts/bundle/rainvector-$v-bundle.tar.gz" -C unpacked
+          (cd "unpacked/rainvector-$v" && sha256sum -c SHA256SUMS)
+          cp "unpacked/rainvector-$v/rainvector_${v}_linux_"*.tar.gz \
+             "unpacked/rainvector-$v/rainvector-cache_${v}_linux_"*-oci.tar \
+             "unpacked/rainvector-$v/rainvector-$v.tgz" \
+             "unpacked/rainvector-$v/PROVENANCE.md" \
+             "unpacked/rainvector-$v/SHA256SUMS" \
              assets/
           cp "artifacts/bundle/rainvector-$v-bundle.tar.gz" assets/
+          # The APK crossed jobs through the artifact store; it must still
+          # be the bytes the signing job verified, whose hash it carries.
+          apk_want=${{ needs.android.outputs.apk_sha256 }}
+          apk_got=$(sha256sum -b artifacts/apk/app-release.apk | cut -d' ' -f1)
+          [[ $apk_got == "$apk_want" ]] || {
+              echo 'the transferred APK is not the verified APK (sha256 differs)' >&2
+              exit 1; }
           cp artifacts/apk/app-release.apk "assets/rainvector-$v-android.apk"
           # The record names every other asset, never itself, and is built
           # through a temporary so it never hashes its own half-written
@@ -413,26 +430,31 @@ jobs:
         with:
           subject-path: assets/*
       - name: Stage registry credentials for attestation
-        # The attestation action reads Docker-shaped credentials; the job
-        # logged in through podman and helm. Same token, one more shape,
-        # in the runner's ephemeral temp only.
+        # The registry-copy attestation authenticates like Docker: same
+        # token, one more shape, on the ephemeral runner — and deleted by
+        # the step right after it consumes them.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/docker"
+          # The attestation toolchain reads Docker's own default config
+          # path and ignores DOCKER_CONFIG, so the credential lives there
+          # — built without ever putting the secret in a command line, and
+          # deleted by the next step. (The runner is ephemeral either way.)
+          umask 077
+          mkdir -p "$HOME/.docker"
           auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$GITHUB_TOKEN" | base64 -w0)
-          jq -n --arg a "$auth" '{auths:{"ghcr.io":{auth:$a}}}' \
-              >"$RUNNER_TEMP/docker/config.json"
-          chmod 600 "$RUNNER_TEMP/docker/config.json"
+          # printf is a shell builtin: the credential never joins the
+          # argument vector of any process anyone could list.
+          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" >"$HOME/.docker/config.json"
       - name: Attest the published image
         uses: actions/attest-build-provenance@v2
-        env:
-          DOCKER_CONFIG: ${{ runner.temp }}/docker
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
+      - name: Forget the registry credentials
+        run: rm -rf "$HOME/.docker"
       - name: The GitHub Release
         # Creation is what marks the version published, so it is the last
         # step: registries, digests, and attestations are all proven before
@@ -459,7 +481,8 @@ jobs:
           (verify with: gh attestation verify <file> --owner ${GITHUB_REPOSITORY_OWNER})."
           check_tag
           to_upload=()
-          if gh release view "v$v" --json assets >"$RUNNER_TEMP/assets.json" 2>/dev/null; then
+          if gh release view "v$v" --json assets,isDraft >"$RUNNER_TEMP/assets.json" \
+              2>"$RUNNER_TEMP/view.err"; then
               while read -r name digest; do
                   file="assets/$name"
                   [[ -f $file ]] || continue
@@ -480,7 +503,22 @@ jobs:
                   [[ " ${existing[*]-} " == *" $name "* ]] || to_upload+=("$file")
               done
               (( ${#to_upload[@]} == 0 )) || { check_tag; gh release upload "v$v" "${to_upload[@]}"; }
+              # A crashed run can leave an unfinished *draft* — gh stages
+              # assets into a draft while uploading. A rerun that completes
+              # the asset set must also complete the publication, or it
+              # would report success for a release nobody can download.
+              if [[ $(jq -r .isDraft "$RUNNER_TEMP/assets.json") == true ]]; then
+                  check_tag
+                  gh release edit "v$v" --draft=false
+              fi
           else
+              # Absence must be proven, not assumed: only a definitive
+              # "no such release" leads to creation; a failed query is
+              # this job failing.
+              grep -qiE 'not found|no releases found|release.*not.*found' \
+                  "$RUNNER_TEMP/view.err" || {
+                  echo "cannot tell whether release v$v exists; refusing to guess" >&2
+                  cat "$RUNNER_TEMP/view.err" >&2; exit 1; }
               # --verify-tag refuses a tag the remote has lost entirely;
               # check_tag above proved it names this commit.
               check_tag
