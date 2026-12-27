@@ -153,9 +153,14 @@ What lands, under the names users will type:
 | the Helm chart | `oci://ghcr.io/jasper-ben/rainvector` at version `X.Y.Z` (`version` and `appVersion` both) |
 
 The first push creates each GHCR package **private**; set both to public
-(packages → settings, and enable immutable tags there too) before
-publishing the URLs below — the immutable-tag setting is also what makes a
-repush of different bytes fail at the registry rather than silently retag.
+(packages → settings) before publishing the URLs below. Note that the
+container registry offers no tag-immutability setting — a repush of the
+same tag always succeeds at GHCR itself — so "different bytes never
+retag a published version" is enforced by the workflow's digest
+comparison on every rerun, not by registry configuration. GitHub's
+*immutable releases* setting (repository → settings → general → advanced)
+does exist, and is worth enabling: it locks the GitHub Release's assets
+and tag once published.
 Also add a **tag ruleset** for `v*` (repository → settings → rules →
 rulesets → new tag ruleset, targeting tag names matching `v*`, with
 *restrict updates* and *restrict deletions* enforced, no bypass): the
@@ -225,10 +230,17 @@ means, and none of them silently replaces bytes users may already hold:
   a bad artifact genuinely must go: delete that package version in the
   package's settings — confirming its digest against `PROVENANCE.md` and
   the checksums first — then rerun, recording what was replaced in the
-  release discussion. Immutable tags (set in the package settings) are the
-  belt to this suspenders: they make even a mistaken repush impossible.
-- **Nothing half-publishes**: publishing is its own final job, so a build
-  or verification failure leaves every registry and release untouched.
+  release discussion. The container registry has no tag-immutability
+  setting to lean on, so this digest comparison *is* the guard there;
+  GitHub's immutable-releases setting plays that role for the release
+  assets once published.
+- **The GitHub Release is never half-published; registries can be.**
+  Publishing is its own final job and the release is its last step, so a
+  build failure, or a verification failure after a registry push, leaves
+  an image or chart in GHCR that no release references yet. Nothing
+  users install from is inconsistent — the release, whose URLs are the
+  install path, only exists once every check upstream of it passed — and
+  a rerun reconciles the registries through the digest comparison above.
 
 ## Android release signing
 
