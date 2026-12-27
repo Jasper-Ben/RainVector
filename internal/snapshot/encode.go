@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"path/filepath"
 	"regexp"
 	"time"
 
@@ -504,7 +503,7 @@ var payloadName = regexp.MustCompile(`^(?:snapshot-)?([0-9a-f]{64})\.bin\.zz$`)
 // its own name without opening it, which is the whole check a directory can
 // make before trusting a record that points at it (issue #9).
 func PayloadNameDigest(name string) (digest string, named bool) {
-	match := payloadName.FindStringSubmatch(filepath.Base(name))
+	match := payloadName.FindStringSubmatch(name)
 	if match == nil {
 		return "", false
 	}

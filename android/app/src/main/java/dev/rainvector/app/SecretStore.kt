@@ -90,9 +90,16 @@ class SecretVault(private val file: File, private val box: CipherBox) : Credenti
         write(all)
     }
 
+    // Delete removes the credential and, with it, an entry that now states
+    // nothing; a different kind of secret kept under the same address — a
+    // key, say — is not this button's to touch.
     override fun clear(base: String) = synchronized(this) {
         val all = read()
-        if (all.remove(base) != null) write(all)
+        val one = all.optJSONObject(base) ?: return@synchronized
+        one.remove("user")
+        one.remove("password")
+        if (one.length() == 0) all.remove(base)
+        write(all)
     }
 
     override fun apiKey(base: String): String? = synchronized(this) {
@@ -119,10 +126,6 @@ class SecretVault(private val file: File, private val box: CipherBox) : Credenti
 
     private fun entry(all: JSONObject, base: String): JSONObject {
         all.optJSONObject(base)?.let { return it }
-        // An address whose stored value is not an object at all is a file
-        // we cannot read as ours; it gets the vault's one verdict for
-        // nonsense rather than a silent overwrite of whatever it was.
-        if (all.has(base) && all.optJSONObject(base) == null) throw org.json.JSONException("stored value is not an entry")
         val one = JSONObject()
         all.put(base, one)
         return one
@@ -146,7 +149,14 @@ class SecretVault(private val file: File, private val box: CipherBox) : Credenti
             return JSONObject()
         }
         return try {
-            JSONObject(String(plain, Charsets.UTF_8))
+            val all = JSONObject(String(plain, Charsets.UTF_8))
+            // Every value must be an entry-object; one that is not means
+            // the bytes are not a vault we wrote, and a vault we cannot
+            // read whole gets the one verdict: gone, not half-trusted.
+            for (base in all.keys()) {
+                if (all.optJSONObject(base) == null) throw org.json.JSONException("stored value is not an entry")
+            }
+            all
         } catch (e: org.json.JSONException) {
             file.delete()
             JSONObject()

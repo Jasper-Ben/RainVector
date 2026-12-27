@@ -5,6 +5,8 @@ package mobile
 import (
 	"context"
 	"errors"
+	"net/url"
+	"strings"
 
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
 	"github.com/Jasper-Ben/RainVector/internal/direct"
@@ -97,12 +99,18 @@ func RefreshDirect(request string) (string, error) {
 		// refresh never rewrote: the answer's "installed" is the same
 		// machine state the next evaluation will read.
 		if record, _ := direct.ReadRecord(req.Dir); record.Snapshot.File != "" {
-			out["installed"] = directStateObject(record.Snapshot, record.ForecastName())
+			out["installed"] = stateObject(directState(record))
 		}
 		return answer(out), nil
 	}
 	out["status"] = result.Verb
-	out["snapshot"] = directStateObject(result.Snapshot, result.Forecast)
+	out["snapshot"] = stateObject(cacheclient.State{
+		Base:      direct.SourceName,
+		File:      result.Snapshot.File,
+		Digest:    result.Snapshot.SHA256,
+		Reference: result.Snapshot.Reference,
+		Revision:  result.Forecast,
+	})
 	appendNotes(out, result.Notes)
 	return answer(out), nil
 }
@@ -206,26 +214,30 @@ func directFailureKind(err error) string {
 	}
 }
 
-// directStateObject states a direct install the way a cache record is
-// stated: the same fields an evaluation reads its answer from, so a
-// snapshot's payload is named by digest whichever source delivered it.
-// The provider's forecast file rides as "revision", the field the cache
-// path states its source file in.
-func directStateObject(snapshot direct.Snapshot, forecast string) map[string]any {
-	out := map[string]any{"base": direct.SourceName}
-	if snapshot.File != "" {
-		out["file"] = snapshot.File
+// namesKNMIEndpoint reports whether a canonical address is the provider's
+// own host under any spelling — host case, an explicit port, or a mount
+// under that host are spellings, not servers — so no cache password can
+// reach the place a key belongs (DESIGN.md 4.3; issue #18 criterion 3).
+func namesKNMIEndpoint(base *url.URL) bool {
+	return strings.EqualFold(base.Hostname(), opendata.DefaultAPIHost)
+}
+
+// directState is direct access's record in the fields every source's answer
+// reads: the installed file, its digest, the reference time, and the
+// provider's forecast file as "revision", the field the cache path states
+// its source file in. There is one serialization of a snapshot's identity,
+// and it is the cache's (ADR 0005; issue #18 criterion 4).
+func directState(record direct.Record) cacheclient.State {
+	state := cacheclient.State{Base: direct.SourceName}
+	if record.Snapshot.File != "" {
+		state.File = record.Snapshot.File
+		state.Digest = record.Snapshot.SHA256
+		state.Reference = record.Snapshot.Reference
+		if name := record.ForecastName(); name != "" {
+			state.Revision = name
+		}
 	}
-	if snapshot.SHA256 != "" {
-		out["digest"] = snapshot.SHA256
-	}
-	if !snapshot.Reference.IsZero() {
-		out["reference"] = formatInstant(snapshot.Reference)
-	}
-	if forecast != "" {
-		out["revision"] = forecast
-	}
-	return out
+	return state
 }
 
 // sourceRecord is the record one source's answer reads: a cache's own page
@@ -238,16 +250,7 @@ func directStateObject(snapshot direct.Snapshot, forecast string) map[string]any
 func sourceRecord(dir, base string) (cacheclient.State, string) {
 	if base == direct.SourceName {
 		record, note := direct.ReadRecord(dir)
-		state := cacheclient.State{Base: base}
-		if record.Snapshot.File != "" {
-			state.File = record.Snapshot.File
-			state.Digest = record.Snapshot.SHA256
-			state.Reference = record.Snapshot.Reference
-			if name := record.ForecastName(); name != "" {
-				state.Revision = name
-			}
-		}
-		return state, note
+		return directState(record), note
 	}
 	book, note := cacheclient.ReadBook(dir)
 	return book.Record(base), note

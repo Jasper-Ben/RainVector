@@ -328,12 +328,23 @@ fun DirectEditor(
             Text("KNMI directly, with your key", style = MaterialTheme.typography.titleMedium)
             Text(
                 "Direct refreshes ask KNMI's own API with a personal Open Data key " +
-                    "(free at kaartenbank.knmi.nl under KNMI's data terms) and involve no " +
-                    "RainVector service at all — KNMI sees your IP address and the moment of " +
-                    "each request, nothing about your route or position. The key is kept in " +
-                    "this device's Keystore-backed storage and never leaves it: not in backups, " +
-                    "not in exports, not in any request header but KNMI's own."
+                    "(free under KNMI's data terms) and involve no RainVector service at all — " +
+                    "KNMI sees your IP address and the moment of each request, nothing about " +
+                    "your route or position. The key is kept in this device's Keystore-backed " +
+                    "storage and never leaves it: not in backups, not in exports, not in any " +
+                    "request header but KNMI's own."
             )
+            // The link to the provider's own registration and terms (DESIGN.md 4.3):
+            // the browser says who holds the key, not this app, which asks for none.
+            val browser = androidx.compose.ui.platform.LocalContext.current
+            TextButton(onClick = {
+                browser.startActivity(
+                    android.content.Intent(
+                        android.content.Intent.ACTION_VIEW,
+                        android.net.Uri.parse("https://developer.knmi.nl/guide/authentication.html"),
+                    ),
+                )
+            }) { Text("How to get a KNMI Open Data key") }
             TextButton(onClick = onChooseHosted) { Text("Use the RainVector cache instead") }
             TextButton(onClick = onChooseCache) { Text("Use a cache of my own instead") }
             OutlinedTextField(

@@ -249,7 +249,11 @@ func TestRefreshDirectInstallsWhatTheCachePathWouldPublish(t *testing.T) {
 
 	// The byte-for-byte claim: this payload is what the cache publisher's
 	// encoder writes for the same pair, and what a cache refresh of that
-	// publication installs — one digest under three names.
+	// publication installs — one digest under three names. payloadOfPair
+	// is the same knmi.Open → WithDomainMask → snapshot.KNMI → Encode
+	// sequence the server's ingestion runs on the same two files
+	// (internal/server/ingest/ingest.go's publishPair), so the phone's
+	// answer and the server's are the same normalization stated twice.
 	published := payloadOfPair(t, fmName, rtName)
 	want := snapshot.PayloadDigest(published)
 	if snap["digest"] != want {
@@ -632,6 +636,16 @@ func directWorkWithoutANetwork(t *testing.T, dir string) {
 	if out, err := exec.Command("ip", "link", "set", "lo", "up").CombinedOutput(); err != nil {
 		t.Fatalf("this namespace cannot bring its loopback up (%v): %s", err, strings.TrimSpace(string(out)))
 	}
+	// A second loopback server, reached by no code path: the one address
+	// in this namespace the direct module could waste a request on and
+	// still succeed at, so a hit on it would prove a leak even if the
+	// interface census could not see one.
+	var decoyHits int32
+	decoy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&decoyHits, 1)
+		t.Errorf("the direct path asked a server it was never given: %s %s", r.Method, r.URL.Path)
+	}))
+	defer decoy.Close()
 	fake := newDirectFake(t, key)
 	fake.set(knmi.RadarForecastDataset, knmi.RadarForecastVersion, fmName,
 		&directFile{body: fmBytes, created: fm.Created, lastModified: fm.LastModified})
@@ -654,6 +668,9 @@ func directWorkWithoutANetwork(t *testing.T, dir string) {
 	// process with one interface could not have made any other.
 	if hits := fake.apiRequestHits(); hits < 2 {
 		t.Fatalf("the fake was asked %d times; the refreshes spoke to nobody", hits)
+	}
+	if hits := atomic.LoadInt32(&decoyHits); hits != 0 {
+		t.Errorf("a server no path was given was asked %d times", hits)
 	}
 }
 

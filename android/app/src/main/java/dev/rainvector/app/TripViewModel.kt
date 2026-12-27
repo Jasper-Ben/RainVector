@@ -708,16 +708,24 @@ class TripViewModel(
      *  spellings, not servers. The hosted cache is chosen from the list,
      *  never typed into the self-hosted field (issue #1 story 37). */
     private fun namesHostedCache(canonical: String): Boolean {
-        val withoutScheme = canonical.removePrefix("https://")
+        val withoutScheme = canonical.substringAfter("//")
         val authority = withoutScheme.substringBefore('/')
         // The port is compared as a number, because ":0443" is one port
         // under two spellings and a guard on characters would let the
         // second one through.
-        val host = authority.substringBeforeLast(':', authority)
         val port = authority.substringAfterLast(':', "")
         val defaultPort = port.isEmpty() || port.toIntOrNull() == 443
         val path = "/" + withoutScheme.substringAfter('/', "").trimEnd('/')
-        return defaultPort && host.equals(SettingsStore.HOSTED_BASE.removePrefix("https://"), ignoreCase = true) && path == "/"
+        return defaultPort && canonicalHost(canonical) == SettingsStore.HOSTED_BASE.substringAfter("//").lowercase() && path == "/"
+    }
+
+    /** The host of a canonical address, lower-cased: port and path belong
+     *  to whichever service lives at the host, and a guard on the host
+     *  alone — which is what these two guards are — cannot be fooled by
+     *  either (issue #1 story 37; issue #18 criterion 3). */
+    private fun canonicalHost(canonical: String): String {
+        val authority = canonical.substringAfter("//").substringBefore('/')
+        return authority.substringBeforeLast(':', authority).lowercase()
     }
 
     /** Direct mode's key: entered, tested, saved, replaced or deleted, in the
@@ -726,28 +734,28 @@ class TripViewModel(
      *  choosing direct mode moves the source, and testing a key is a question
      *  to KNMI, not a commitment to anything. */
     fun startDirectSetup() {
-    _state.update {
-        it.copy(
-            editingDirect = true,
-            editingSource = false,
-            draftKey = "",
-            keyCheck = ConnectionState.Idle,
-        )
-    }
-    scope.launch(io) {
-        val held = apiKeys.hasKey(SettingsStore.DIRECT_BASE)
-        _state.update { if (it.editingDirect) it.copy(hasSavedKey = held) else it }
-    }
+        _state.update {
+            it.copy(
+                editingDirect = true,
+                editingSource = false,
+                draftKey = "",
+                keyCheck = ConnectionState.Idle,
+            )
+        }
+        scope.launch(io) {
+            val held = apiKeys.hasKey(SettingsStore.DIRECT_BASE)
+            _state.update { if (it.editingDirect) it.copy(hasSavedKey = held) else it }
+        }
     }
 
     /** Leave the editor; the typed key goes with leaving, saved or discarded,
      *  never half — the same rule the password field lives by. */
     fun cancelDirectSetup() {
-    _state.update { it.copy(editingDirect = false, draftKey = "") }
+        _state.update { it.copy(editingDirect = false, draftKey = "") }
     }
 
     fun setDraftKey(value: String) {
-    _state.update { it.copy(draftKey = value, keyCheck = ConnectionState.Idle) }
+        _state.update { it.copy(draftKey = value, keyCheck = ConnectionState.Idle) }
     }
 
     /** Validate a key the only way that means anything: one bounded question
@@ -756,41 +764,37 @@ class TripViewModel(
      *  the saved key if one is saved — "does what this device holds still
      *  work" — and is itself the answer when nothing is. */
     fun testKey() {
-    val draft = _state.value.draftKey
-    _state.update { it.copy(keyCheck = ConnectionState.Running, error = null) }
-    scope.launch(io) {
-        val request = JSONObject().put("base", SettingsStore.DIRECT_BASE)
-        val typed = draft
-        val key = when {
-            typed.isNotEmpty() -> typed
-            apiKeys.hasKey(SettingsStore.DIRECT_BASE) -> apiKeys.apiKey(SettingsStore.DIRECT_BASE)
-            else -> null
-        }
-        if (key == null) {
-            _state.update {
-                it.copy(keyCheck = ConnectionState.Done("failed", "credential", "No key was given, and none is saved.", emptyList()))
+        val draft = _state.value.draftKey
+        _state.update { it.copy(keyCheck = ConnectionState.Running, error = null) }
+        scope.launch(io) {
+            val request = JSONObject().put("base", SettingsStore.DIRECT_BASE)
+            val typed = draft
+            val key = typed.ifEmpty { apiKeys.apiKey(SettingsStore.DIRECT_BASE) }
+            if (key == null) {
+                _state.update {
+                    it.copy(keyCheck = ConnectionState.Done("failed", "credential", "No key was given, and none is saved.", emptyList()))
+                }
+                return@launch
             }
-            return@launch
+            request.put("key", key)
+            val answer = try {
+                JSONObject(backend.testKNMI(request.toString()))
+            } catch (e: Exception) {
+                _state.update { if (it.draftKey != typed) it else it.copy(keyCheck = failConnection(e)) }
+                return@launch
+            }
+            val check = ConnectionState.Done(
+                status = answer.optString("status"),
+                kind = answer.optString("kind").ifEmpty { null },
+                // On an ok answer the message field names the newest forecast
+                // the provider will hand out — the proof a key can reach real
+                // weather; on a failed one, the reason the screen explains.
+                message = if (answer.optString("status") == "ok") answer.optString("latestFile").ifEmpty { null }
+                else answer.optString("message").ifEmpty { null },
+                forecasts = emptyList(),
+            )
+            _state.update { if (it.draftKey != typed) it else it.copy(keyCheck = check) }
         }
-        request.put("key", key)
-        val answer = try {
-            JSONObject(backend.testKNMI(request.toString()))
-        } catch (e: Exception) {
-            _state.update { if (it.draftKey != typed) it else it.copy(keyCheck = failConnection(e)) }
-            return@launch
-        }
-        val check = ConnectionState.Done(
-            status = answer.optString("status"),
-            kind = answer.optString("kind").ifEmpty { null },
-            // On an ok answer the message field names the newest forecast
-            // the provider will hand out — the proof a key can reach real
-            // weather; on a failed one, the reason the screen explains.
-            message = if (answer.optString("status") == "ok") answer.optString("latestFile").ifEmpty { null }
-            else answer.optString("message").ifEmpty { null },
-            forecasts = emptyList(),
-        )
-        _state.update { if (it.draftKey != typed) it else it.copy(keyCheck = check) }
-    }
     }
 
     /** Save the key and switch to direct mode. An empty field means "leave
@@ -798,22 +802,22 @@ class TripViewModel(
      *  nothing to switch to, and that is said, not guessed. Deletion is the
      *  explicit button, never the blank field. */
     fun saveDirectSource() {
-    val typed = _state.value.draftKey
-    scope.launch(io) {
-        if (typed.isNotEmpty()) {
-            apiKeys.saveKey(SettingsStore.DIRECT_BASE, typed)
-        }
-        val held = if (typed.isNotEmpty()) true else apiKeys.hasKey(SettingsStore.DIRECT_BASE)
-        if (!held) {
-            _state.update {
-                it.copy(error = "Direct mode needs your KNMI Open Data key; nothing was switched.")
+        val typed = _state.value.draftKey
+        scope.launch(io) {
+            if (typed.isNotEmpty()) {
+                apiKeys.saveKey(SettingsStore.DIRECT_BASE, typed)
             }
-            return@launch
+            val held = if (typed.isNotEmpty()) true else apiKeys.hasKey(SettingsStore.DIRECT_BASE)
+            if (!held) {
+                _state.update {
+                    it.copy(error = "Direct mode needs your KNMI Open Data key; nothing was switched.")
+                }
+                return@launch
+            }
+            gate.sourceKind = SettingsStore.KIND_DIRECT
+            _state.update { it.copy(draftKey = "", hasSavedKey = true, error = null) }
+            switchTo(WeatherSource.Direct())
         }
-        gate.sourceKind = SettingsStore.KIND_DIRECT
-        _state.update { it.copy(draftKey = "", hasSavedKey = true, error = null) }
-        switchTo(WeatherSource.Direct())
-    }
     }
 
     /** Delete the saved key. The source may still name direct mode; the next
@@ -821,10 +825,10 @@ class TripViewModel(
      *  decides what comes next — no source is silently switched (issue #18
      *  criterion 2's no-switching rule, in the other direction). */
     fun clearDirectKey() {
-    scope.launch(io) {
-        apiKeys.clearKey(SettingsStore.DIRECT_BASE)
-        _state.update { it.copy(hasSavedKey = false) }
-    }
+        scope.launch(io) {
+            apiKeys.clearKey(SettingsStore.DIRECT_BASE)
+            _state.update { it.copy(hasSavedKey = false) }
+        }
     }
 
     /** Whether a canonical address names the KNMI Open Data API under any
@@ -832,12 +836,8 @@ class TripViewModel(
      *  case is a different service. The cache editor must never aim a cache
      *  password at it; direct mode is where that host is spoken to, and it
      *  takes a key (issue #18 criterion 3). */
-    private fun namesKNMIEndpoint(canonical: String): Boolean {
-    val withoutScheme = canonical.removePrefix("https://").removePrefix("http://")
-    val authority = withoutScheme.substringBefore('/')
-    val host = authority.substringBeforeLast(':', authority)
-    return host.equals(SettingsStore.DIRECT_BASE.removePrefix("https://").substringBefore('/'), ignoreCase = true)
-    }
+    private fun namesKNMIEndpoint(canonical: String): Boolean =
+        canonicalHost(canonical) == SettingsStore.DIRECT_BASE.substringAfter("//").substringBefore('/')
 
     /** Delete the saved credential for the address in the editor — replace
      *  is saving a new password over it, delete is this (issue #1 story

@@ -93,19 +93,21 @@ func RefreshFromCache(request string) (string, error) {
 			"message": err.Error(),
 		}), nil
 	}
-	if client.Base.String() == direct.SourceName {
+	if namesKNMIEndpoint(client.Base) {
 		// The KNMI endpoint speaks the provider's Open Data API, not the
 		// RainVector protocol, and a cache password offered there would be
 		// one credential handed to the wrong service (DESIGN.md 4.3; issue
 		// #18 criterion 3). Direct mode is the path that speaks to KNMI,
-		// and it carries a key, not a password.
+		// and it carries a key, not a password. Host case, an explicit
+		// port or a mount under that host change the spelling, not whose
+		// servers the password would reach.
 		return answer(map[string]any{
 			"status":  "failed",
 			"kind":    "address",
 			"message": "that address is the KNMI Open Data API, not a RainVector cache; direct mode refreshes it with a personal key",
 		}), nil
 	}
-	result, err := cacheclient.Refresh(context.Background(), client, req.Dir)
+	result, err := cacheclient.Refresh(context.Background(), client, req.Dir, direct.ProtectPayloads(req.Dir))
 	out := map[string]any{}
 	if err != nil {
 		out["status"] = "failed"
@@ -221,6 +223,15 @@ func openInstalled(dir string, state cacheclient.State) (*snapshot.Snapshot, err
 	raw, err := fsutil.ReadLimited(path, snapshot.MaxPayloadBytes)
 	if err != nil {
 		return nil, err
+	}
+	// The payload's name is its digest (ADR 0005), and reading it is the
+	// moment to prove that: an answer is never built from bytes that do
+	// not hash to the address the record named, whichever path installed
+	// them (the CLI's --snapshot reader checks the same thing).
+	if stated, named := snapshot.PayloadNameDigest(state.File); named {
+		if got := snapshot.PayloadDigest(raw); got != stated {
+			return nil, fmt.Errorf("the installed payload hashes to %s, not the %s its name states", got, stated)
+		}
 	}
 	return snapshot.Open(raw)
 }
