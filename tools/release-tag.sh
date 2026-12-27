@@ -24,20 +24,33 @@ while IFS= read -r tag; do
 done < <(git tag --points-at "$commit" --list 'v[0-9]*')
 ((${#head_tags[@]} <= 1)) || die "$commit has multiple release tags"
 tag=${head_tags[0]:-}
+# Actions checks out a detached commit and may not create a local develop
+# branch. Give GitVersion the branch context without moving any existing ref.
+created_branch=''
+if ! git show-ref --verify --quiet refs/heads/develop; then
+    branch_tip=$(git rev-parse refs/remotes/origin/develop)
+    git update-ref refs/heads/develop "$branch_tip" 0000000000000000000000000000000000000000
+    created_branch=$branch_tip
+fi
+tag_object=''
+restore_refs() {
+    if [[ -n $tag_object ]]; then
+        git update-ref "refs/tags/$tag" "$tag_object"
+    fi
+    if [[ -n $created_branch ]]; then
+        git update-ref -d refs/heads/develop "$created_branch"
+    fi
+}
+trap restore_refs EXIT
 if [[ -n $tag ]]; then
     tag_object=$(git rev-parse "refs/tags/$tag")
-    # This checkout is disposable. Restore the exact annotated tag object even
-    # if version calculation fails; do not let the tag itself bias GitVersion.
-    restore_tag() { git update-ref "refs/tags/$tag" "$tag_object"; }
-    trap restore_tag EXIT
+    # Restore the exact annotated tag object even when GitVersion fails.
     git update-ref -d "refs/tags/$tag" "$tag_object"
 fi
-computed=$("${GITVERSION_BIN:-gitversion}" --show-variable SemVer) ||
+computed=$("${GITVERSION_BIN:-gitversion}" --branch develop --commit "$commit" --show-variable SemVer) ||
     die 'GitVersion failed'
-if [[ -n $tag ]]; then
-    restore_tag
-    trap - EXIT
-fi
+restore_refs
+trap - EXIT
 # HEAD.N is GitVersion's detached-HEAD label, not a release prerelease.
 [[ $computed =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-HEAD\.[0-9]+)?$ ]] ||
     die "GitVersion answered '$computed'; expected a stable version"
