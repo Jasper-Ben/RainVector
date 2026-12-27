@@ -277,12 +277,12 @@ write_backup() {
     cp "$keystore" "$WORK/rainvector-release-keystore.jks"
     (cd "$WORK" && tar -cf "$WORK/payload.tar" rainvector-release-keystore.jks credentials.env) ||
         die 'could not assemble the backup payload'
-    # Encrypt through the keyring imported from the public key file, not
-    # whatever the maintainer's default keyring happens to hold: the public
-    # key is the promise, and the encryption must honour it on a machine
-    # that has never seen those keys.
-    "$gpg" --batch --quiet --no-default-keyring \
-        --keyring "$WORK/pubring/pubring.kbx" --trust-model always \
+    # Encrypt inside the throwaway home that the import created, not the
+    # maintainer's default keyring: the public key file is the promise, and
+    # a workstation running the gpg keyboxd service silently ignores an
+    # explicit --keyring. Encryption must read exactly the home the import
+    # built, wherever gpg's keys normally live.
+    GNUPGHOME="$WORK/pubring" "$gpg" --batch --quiet --trust-model always \
         "${enc[@]}" --encrypt -o "$WORK/backup.gpg" "$WORK/payload.tar" ||
         die 'encryption of the backup failed; nothing was configured'
     # Structure check of the ciphertext: the packet dump must open with a

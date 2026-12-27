@@ -142,7 +142,7 @@ builds and verifies in two jobs and publishes in a third:
 | --- | --- |
 | `release` | `tools/release.sh` with `RELEASE_IMAGE_ARCHES="amd64 arm64"`: the CLI for both platforms, the cache image for both platforms (the foreign half under qemu), the chart, the records — verified by the CLI workflows and the Compose smoke before any artifact leaves the job. |
 | `android` | `tools/android-build.sh release` from the tagged source: the APK signed with the one release key, then verified — signature, certificate fingerprint, package identity and both version fields — before its bytes leave the job. Missing signing secrets fail the job; the release is never downgraded to a debug or unsigned APK. |
-| `publish` | registries first — the image index and the chart to GHCR, each refused if that version already exists — then the GitHub Release itself, created last because creation is what marks the version published; nothing is downloadable until what the chart renders is already in place. SHA-256 records and build attestations close the job. |
+| `publish` | registries first — the image index and the chart to GHCR, each decided by digest: identical bytes already published are skipped, different bytes abort the job — then build attestations for every asset and the image (a missing attestation therefore fails a rerun *before* publication, not after), and only then the GitHub Release, created last because creation is what marks the version published. Nothing is downloadable until what the chart renders is already in place. |
 
 What lands, under the names users will type:
 
@@ -204,14 +204,18 @@ means, and none of them silently replaces bytes users may already hold:
 - **GitHub Release** — an existing release stays; assets that hash exactly
   as this run's bytes are skipped, and any asset whose published bytes
   differ fails the run.
-- **The registry (image and chart)** — if `X.Y.Z` already exists, the
-  workflow stops before pushing. A rerun of the *same commit* should
-  reproduce identical bytes (with immutable tags enabled the repush then
-  succeeds as a no-op); a rerun after *any* content change must bump the
-  version instead. If a bad artifact genuinely must go: delete that package
-  version in the package's settings — confirming its digest against
-  `PROVENANCE.md` and the checksums first — then rerun, recording what was
-  replaced in the release discussion.
+- **The registry (image and chart)** — a pre-existing `X.Y.Z` is compared
+  by digest, not by absence: the rerun's own manifest digest (image) or
+  tarball hash (chart) against what the tag holds. Identical bytes mean the
+  step reports "already published" and moves on — that is what makes a
+  rerun after a *partial* failure resumable instead of stuck. Different
+  bytes stop the run before anything is pushed; a registry that will not
+  answer the question at all is treated as a failure, never as absence. If
+  a bad artifact genuinely must go: delete that package version in the
+  package's settings — confirming its digest against `PROVENANCE.md` and
+  the checksums first — then rerun, recording what was replaced in the
+  release discussion. Immutable tags (set in the package settings) are the
+  belt to this suspenders: they make even a mistaken repush impossible.
 - **Nothing half-publishes**: publishing is its own final job, so a build
   or verification failure leaves every registry and release untouched.
 

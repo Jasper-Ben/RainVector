@@ -148,7 +148,11 @@ if [[ -n ${RELEASE_VERSION:-} ]]; then
     [[ " ${head_tags[*]-} " == *" $TAG "* ]] ||
         die "RELEASE_VERSION=$TAG is not a tag at HEAD; cut from a tag, or leave RELEASE_VERSION unset for the computed one"
 elif [[ ${#head_tags[@]} -gt 0 ]]; then
-    TAG=${head_tags[0]}
+    # One commit can carry several version tags (a republish, a mis-push);
+    # the release is the highest of them, the one GitVersion would name —
+    # taking an arbitrary first would cut one version and publish a name
+    # the artifacts do not carry.
+    TAG=$(printf '%s\n' "${head_tags[@]}" | sort -V | tail -n1)
 else
     SEMVER=$("$GITVERSION" --show-variable SemVer) || die 'the version tool refused to answer'
     [[ $SEMVER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
