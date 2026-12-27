@@ -42,16 +42,10 @@ services:
       - ${RAINVECTOR_PUBLIC_URL:?set RAINVECTOR_PUBLIC_URL, the https address clients reach this cache at}
       - --prefix
       - api/v1
-    # No store volume here either; the store file mounts what its shelf needs.
-    volumes:
-      # An explicit mode: a runtime that copies the mountpoint's own
-      # permissions would hand the workload a /tmp it cannot write in,
-      # and this process is not that mountpoint's owner. The long form is
-      # where mount options live, for every runtime.
-      - type: tmpfs
-        target: /tmp
-        tmpfs:
-          mode: "1777"
+    # The store file mounts what its shelf needs. Keep the tmpfs mode in
+    # octal syntax understood by both Docker Compose and podman-compose.
+    tmpfs:
+      - /tmp:mode=1777
     networks: [edge]
     restart: unless-stopped
     read_only: true
@@ -86,15 +80,9 @@ services:
       # answers strangers never reads it (ADR 0003). A bucket's own credentials
       # are the store file's to mount.
       - knmi_open_data_api_key
-    volumes:
-      # An explicit mode: a runtime that copies the mountpoint's own
-      # permissions would hand the workload a /tmp it cannot write in,
-      # and this process is not that mountpoint's owner. The long form is
-      # where mount options live, for every runtime.
-      - type: tmpfs
-        target: /tmp
-        tmpfs:
-          mode: "1777"
+    # The non-root workload must be able to write its temporary files.
+    tmpfs:
+      - /tmp:mode=1777
     networks: [edge]
     restart: unless-stopped
     read_only: true
@@ -117,8 +105,8 @@ services:
     entrypoint: ["sh", "-ec"]
     command:
       - |
-        # $$ escapes, here and nowhere else: compose interpolates $VAR in
-        # this file, and this one belongs to the shell.
+        # Doubled dollars leave the awk field and resolver variable for the
+        # container shell rather than Compose interpolation.
         r=$(awk '/^nameserver/{print $$2; exit}' /etc/resolv.conf)
         sed "s|@RESOLVER@|$$r|" /config/nginx.conf >/tmp/nginx.conf
         exec nginx -c /tmp/nginx.conf -g 'daemon off;'
@@ -129,28 +117,19 @@ services:
       # Optional: delete this mount and the auth_basic lines in nginx.conf
       # to run the cache open to whoever can route to it.
       - ${RAINVECTOR_SECRETS_DIR:-./secrets}/htpasswd:/run/secrets/htpasswd:ro
-      # Same reason as the workloads: nginx's workers write here without
-      # owning the mountpoints.
-      - type: tmpfs
-        target: /var/cache/nginx
-        tmpfs:
-          mode: "1777"
-      - type: tmpfs
-        target: /var/run
-        tmpfs:
-          mode: "1777"
       # nginx opens the error log it was compiled with before it reads any
       # config; on a read-only root that default cannot be a file in the
       # image, so it is a mountpoint — an official nginx turns it into a
-      # symlink to stderr, a Nix-built one writes to the tmpfs above.
+      # symlink to stderr, a Nix-built one writes to this tmpfs.
       - type: tmpfs
         target: /var/log/nginx
         tmpfs:
           size: 1048576
-      - type: tmpfs
-        target: /tmp
-        tmpfs:
-          mode: "1777"
+    # nginx's workers write these paths without owning their mountpoints.
+    tmpfs:
+      - /var/cache/nginx:mode=1777
+      - /var/run:mode=1777
+      - /tmp:mode=1777
     ports:
       - "${RAINVECTOR_PUBLIC_PORT:-8443}:8443"
     networks: [edge]

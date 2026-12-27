@@ -138,7 +138,7 @@ jobs:
           # all rootful Podman and podman-compose calls in the release cut.
           printf '[network]\nfirewall_driver = "nftables"\n' >"$RUNNER_TEMP/rainvector-containers.conf"
           sudo env PATH="$PATH" RELEASE_IMAGE_ARCHES="amd64 arm64" \
-              RELEASE_REQUIRE_QEMU="$RELEASE_REQUIRE_QEMU" \
+              RELEASE_REQUIRE_QEMU="$RELEASE_REQUIRE_QEMU" COMPOSE_CMD=podman-compose \
               CONTAINERS_CONF_OVERRIDE="$RUNNER_TEMP/rainvector-containers.conf" \
               nix develop .#deploy --command bash tools/release.sh
       - uses: actions/upload-artifact@v4
