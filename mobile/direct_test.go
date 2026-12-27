@@ -3,6 +3,7 @@
 package mobile
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -19,6 +20,9 @@ import (
 
 	"github.com/Jasper-Ben/RainVector/internal/direct"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
+	"github.com/Jasper-Ben/RainVector/internal/provider/knmi/opendata"
+	"github.com/Jasper-Ben/RainVector/internal/server/ingest"
+	"github.com/Jasper-Ben/RainVector/internal/server/storage"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
@@ -40,6 +44,9 @@ type directFile struct {
 	body         []byte
 	created      time.Time
 	lastModified time.Time
+	// serve, when set, answers the signed request instead of the body:
+	// one file's lie about what a download looks like.
+	serve func(http.ResponseWriter, *http.Request)
 }
 
 func newDirectFake(t *testing.T, key string) *directFake {
@@ -84,6 +91,10 @@ func (fake *directFake) serve(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/signed/")
 		for _, files := range fake.files {
 			if file, ok := files[name]; ok {
+				if file.serve != nil {
+					file.serve(w, r)
+					return
+				}
 				w.Write(file.body)
 				return
 			}
@@ -445,6 +456,101 @@ func TestRefreshDirectNeedsAKeyAndANamedSource(t *testing.T) {
 	}
 	if got := mustKind(t, answerJSON(t, out)); got != "address" {
 		t.Errorf("an off-KNMI endpoint answered kind %q", got)
+	}
+}
+
+// TestRedirectsAndContentQuotaAnswerTheirKind is issue #18 criterion 3's
+// remaining transport edge: a provider-side handoff steered at a RainVector
+// service the device knows is refused at the redirect — named, not dialed —
+// and a quota wall stated by the content host is the same quota kind the
+// API's own 429 is.
+func TestRedirectsAndContentQuotaAnswerTheirKind(t *testing.T) {
+	const key = "direct-transport-key"
+	fmName, rtName, _, rtBytes, fm, rt := directFixturePair(t)
+	fake := newDirectFake(t, key)
+	fake.set(knmi.RadarForecastDataset, knmi.RadarForecastVersion, fmName,
+		&directFile{created: fm.Created, lastModified: fm.LastModified, serve: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "https://cache.rainvector.org/elsewhere.h5")
+			w.WriteHeader(http.StatusFound)
+		}})
+	fake.set(knmi.DomainMaskDataset, knmi.DomainMaskVersion, rtName,
+		&directFile{body: rtBytes, created: rt.Created, lastModified: rt.LastModified})
+	out, err := RefreshDirect(requestJSON(t, map[string]any{
+		"base": direct.SourceName, "dir": t.TempDir(), "key": key,
+		"endpoint": fake.server.URL, "blockHosts": []string{"cache.rainvector.org"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := answerJSON(t, out)
+	if answer["status"] != "failed" {
+		t.Fatalf("a handoff to a refused host answered %v: %v", answer["status"], answer)
+	}
+	if message, _ := answer["message"].(string); !strings.Contains(message, "cache.rainvector.org") {
+		t.Errorf("the refusal does not name the host it walked away from: %v", answer["message"])
+	}
+	if _, ok := answer["snapshot"]; ok {
+		t.Error("the refused handoff installed something")
+	}
+
+	fake.set(knmi.RadarForecastDataset, knmi.RadarForecastVersion, fmName,
+		&directFile{created: fm.Created, lastModified: fm.LastModified, serve: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "7200")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}})
+	answer = directRefresh(t, fake, key, t.TempDir())
+	if got := mustKind(t, answer); got != "quota" {
+		t.Errorf("a quota wall at the content host answered kind %q: %v", got, answer)
+	}
+	if message, _ := answer["message"].(string); !strings.Contains(message, "2h0m0s") {
+		t.Errorf("the content host's wait did not reach the answer: %v", answer["message"])
+	}
+}
+
+// TestDirectInstallsWhatServerIngestionPublishes is issue #18 criterion 4
+// read as it sounds: the same two source files run through the two
+// producers — a cache's ingestion loop (internal/server/ingest over the
+// same fake provider) and the phone's binding — and both answers hash to
+// one digest.
+func TestDirectInstallsWhatServerIngestionPublishes(t *testing.T) {
+	const key = "direct-ingest-parity-key"
+	fmName, rtName, fmBytes, rtBytes, fm, rt := directFixturePair(t)
+	fake := newDirectFake(t, key)
+	fake.set(knmi.RadarForecastDataset, knmi.RadarForecastVersion, fmName,
+		&directFile{body: fmBytes, created: fm.Created, lastModified: fm.LastModified})
+	fake.set(knmi.DomainMaskDataset, knmi.DomainMaskVersion, rtName,
+		&directFile{body: rtBytes, created: rt.Created, lastModified: rt.LastModified})
+
+	store, err := storage.Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &opendata.Client{BaseURL: fake.server.URL, APIKey: key}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = ingest.Run(ctx, &ingest.Options{Store: store, Provider: provider, PollInterval: 10 * time.Millisecond})
+	}()
+	serverDigest := ""
+	deadline := time.Now().Add(30 * time.Second)
+	for serverDigest == "" {
+		if manifest, _, err := store.Manifest(context.Background(), "knmi", "nl"); err == nil {
+			serverDigest = manifest.Snapshot.SHA256
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the ingestion loop published nothing from the fake provider")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	answer := directRefresh(t, fake, key, t.TempDir())
+	snap, _ := answer["snapshot"].(map[string]any)
+	if snap == nil {
+		t.Fatalf("the direct refresh installed nothing: %v", answer)
+	}
+	if snap["digest"] != serverDigest {
+		t.Errorf("for the same source file the phone installed %v where server ingestion published %s",
+			snap["digest"], serverDigest)
 	}
 }
 

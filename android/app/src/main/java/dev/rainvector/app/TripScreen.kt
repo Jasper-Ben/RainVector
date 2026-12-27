@@ -341,10 +341,10 @@ fun DirectEditor(
                 browser.startActivity(
                     android.content.Intent(
                         android.content.Intent.ACTION_VIEW,
-                        android.net.Uri.parse("https://developer.knmi.nl/guide/authentication.html"),
+                        android.net.Uri.parse("https://developer.dataplatform.knmi.nl/register"),
                     ),
                 )
-            }) { Text("How to get a KNMI Open Data key") }
+            }) { Text("Register with the KNMI developer portal (opens the browser)") }
             TextButton(onClick = onChooseHosted) { Text("Use the RainVector cache instead") }
             TextButton(onClick = onChooseCache) { Text("Use a cache of my own instead") }
             OutlinedTextField(

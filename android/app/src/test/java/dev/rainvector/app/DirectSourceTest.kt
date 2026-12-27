@@ -56,6 +56,9 @@ class DirectSourceTest {
             assertEquals(SettingsStore.DIRECT_BASE, request.getString("base"))
             assertEquals("knmi-key-1", request.getString("key"))
             assertFalse("a provider refresh carries no cache credential", request.has("password"))
+            val blocked = request.getJSONArray("blockHosts")
+            assertTrue("the refresh names the device's own RainVector service as unreachable",
+                (0 until blocked.length()).any { blocked.getString(it) == "cache.rainvector.org" })
             assertTrue("the vault was asked for the key at the moment of the call",
                 secrets.calls.contains("apiKey(${SettingsStore.DIRECT_BASE})"))
         }
@@ -187,8 +190,42 @@ class DirectSourceTest {
             assertEquals("no failure, of any kind, moves the source", direct, model.state.value.source)
             assertTrue("the status after the failure asks the same source",
                 fake.calls.filter { it.startsWith("status(") }.all { it.contains(SettingsStore.DIRECT_BASE) })
-            assertTrue("no RainVector service was named anywhere",
-                fake.calls.none { it.contains("cache.rainvector.org") })
+            assertTrue("the hosted service appears only as a host to refuse, never as an address dialed",
+                fake.calls.none { Regex("\"base\":\"[^\"]*cache\\.rainvector\\.org").containsMatchIn(it) })
+        }
+    }
+
+    @Test
+    fun `deleting the key retires the saved key verdict`() {
+        val (gate, secrets) = directGate("knmi-key-1")
+        val fake = TripViewModelTest.Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startDirectSetup()
+            model.testKey()
+            runCurrent()
+            assertTrue(model.state.value.keyCheck is ConnectionState.Done)
+            model.clearDirectKey()
+            runCurrent()
+            assertEquals("a verdict about a deleted key states nothing",
+                ConnectionState.Idle, model.state.value.keyCheck)
+            assertFalse(model.state.value.hasSavedKey)
+        }
+    }
+
+    @Test
+    fun `a deletion while a key test is in flight retires its answer`() {
+        val (gate, secrets) = directGate("knmi-key-1")
+        val fake = TripViewModelTest.Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startDirectSetup()
+            // The vault empties while the provider is still answering the
+            // blank-field question about it.
+            fake.onKNMITest = { model.clearDirectKey() }
+            model.testKey()
+            runCurrent()
+            assertEquals(ConnectionState.Idle, model.state.value.keyCheck)
+            assertFalse(model.state.value.hasSavedKey)
+            assertTrue(fake.calls.any { it.startsWith("testKNMI(") })
         }
     }
 

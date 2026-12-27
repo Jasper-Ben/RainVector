@@ -793,9 +793,16 @@ class TripViewModel(
                 else answer.optString("message").ifEmpty { null },
                 forecasts = emptyList(),
             )
-            _state.update { if (it.draftKey != typed) it else it.copy(keyCheck = check) }
+        _state.update {
+            // An answer about a key the vault no longer holds — deleted
+            // while the question was on its way — states nothing (issue
+            // #18 criterion 1: deleting is the last word).
+            if (it.draftKey != typed) it
+            else if (typed.isEmpty() && !it.hasSavedKey) it
+            else it.copy(keyCheck = check)
         }
     }
+}
 
     /** Save the key and switch to direct mode. An empty field means "leave
      *  the saved key alone" — but with no key saved and none typed there is
@@ -827,7 +834,15 @@ class TripViewModel(
     fun clearDirectKey() {
         scope.launch(io) {
             apiKeys.clearKey(SettingsStore.DIRECT_BASE)
-            _state.update { it.copy(hasSavedKey = false) }
+            _state.update {
+                it.copy(
+                    hasSavedKey = false,
+                    // A verdict about the saved key says nothing once the
+                    // saved key is gone; a verdict about a typed draft
+                    // still stands as an answer about that draft.
+                    keyCheck = if (it.draftKey.isEmpty()) ConnectionState.Idle else it.keyCheck,
+                )
+            }
         }
     }
 
@@ -886,10 +901,19 @@ class TripViewModel(
                 // Direct mode's key travels only here and only to the
                 // provider, read at the moment of the call; with no key
                 // saved the answer is credential and no request is made
-                // (issue #18 criteria 1 and 3).
+                // (issue #18 criteria 1 and 3). The device names its own
+                // RainVector services so the provider — or a lie told in
+                // its name by a redirect — cannot make a request to them
+                // on direct mode's behalf (criterion 3).
                 val answer = JSONObject(
                     if (source is WeatherSource.Direct) {
                         apiKeys.apiKey(source.base)?.let { request.put("key", it) }
+                        request.put(
+                            "blockHosts",
+                            listOf(SettingsStore.HOSTED_BASE, gate.cacheBase)
+                                .filter { it.isNotBlank() }
+                                .map { it.substringAfter("//").substringBefore("/") },
+                        )
                         backend.refreshDirect(request.toString())
                     } else {
                         backend.refreshFromCache(request.toString())

@@ -24,6 +24,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -152,6 +153,16 @@ type Client struct {
 	// default, far beyond any KNMI radar product; it is a defence bound,
 	// lowered by tests that feed oversized responses.
 	MaxDownloadBytes int64
+	// RefusedHosts names hosts no request of this client may ever reach,
+	// redirect included, host case aside. Direct mode passes the RainVector
+	// services the device knows here: a personal-key refresh that a
+	// provider-side handoff steered onto one of them would be a RainVector
+	// request made on direct mode's behalf, and criterion 3 of issue #18
+	// says there are zero of those, on success and on failure alike. API
+	// calls cannot reach any other host anyway (stayOnAPIHost); these are
+	// the signed-download handoffs, the one hop whose next address the
+	// provider chooses.
+	RefusedHosts []string
 }
 
 // ListNewest lists the newest files of one dataset version whose names start
@@ -249,7 +260,7 @@ func (c *Client) Download(ctx context.Context, dataset, version, name string) ([
 				return nil, err
 			}
 		}
-		data, advice, retryable, err := fetch(ctx, c.client(), link, name, c.downloadLimit())
+		data, advice, retryable, err := fetch(ctx, c.client(), link, name, c.downloadLimit(), c.RefusedHosts)
 		if err == nil {
 			return data, nil
 		}
@@ -284,9 +295,9 @@ func (c *Client) resolve(ctx context.Context, endpoint, name string) (string, er
 // fetch asks a signed URL for its bytes. The second result is a Retry-After
 // worth sleeping for before another attempt, the third says whether the
 // failure could plausibly answer differently at all.
-func fetch(ctx context.Context, base *http.Client, link, name string, limit int64) ([]byte, time.Duration, bool, error) {
+func fetch(ctx context.Context, base *http.Client, link, name string, limit int64, refused []string) ([]byte, time.Duration, bool, error) {
 	downloads := *base
-	downloads.CheckRedirect = stayOnHTTPS
+	downloads.CheckRedirect = downloadRedirect(refused)
 	response, err := downloads.Do(newRequest(ctx, link, ""))
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -297,11 +308,21 @@ func fetch(ctx context.Context, base *http.Client, link, name string, limit int6
 	defer response.Body.Close()
 	switch {
 	case response.StatusCode == http.StatusOK:
+	case response.StatusCode == http.StatusTooManyRequests:
+		// The content host says the key's quota is spent: the same kind
+		// the API's own 429 is, whichever host the wait was named by, so
+		// the app can wait by it (issue #18 criterion 2).
+		after := retryAdvice(response)
+		if after > retryGrace {
+			return nil, 0, false, fmt.Errorf("download %s: %w; the provider asks to wait %v before retrying", name, &QuotaError{RetryAfter: after}, after)
+		} else if after > 0 {
+			return nil, after, true, fmt.Errorf("download %s: %w: retrying in %v", name, &QuotaError{RetryAfter: after}, after)
+		}
+		return nil, 0, true, fmt.Errorf("download %s: HTTP %d: %w", name, response.StatusCode, &QuotaError{})
 	case response.StatusCode == http.StatusForbidden ||
-		response.StatusCode == http.StatusTooManyRequests ||
 		response.StatusCode >= http.StatusInternalServerError:
-		// An expired signature, a transient CDN fault or a wait the
-		// provider named: all can answer differently next time.
+		// An expired signature or a transient CDN fault: both can answer
+		// differently next time.
 		if after := retryAdvice(response); after > retryGrace {
 			return nil, 0, false, fmt.Errorf("download %s: HTTP %d; the provider asks to wait %v before retrying", name, response.StatusCode, after)
 		} else if after > 0 {
@@ -605,11 +626,29 @@ func stayOnAPIHost(host string, insecureLocal bool) func(*http.Request, []*http.
 	}
 }
 
-// stayOnHTTPS lets a signed download link hand off to another host, but never
-// over plaintext, where its temporary credential would be visible. Loopback
-// HTTP is tolerated for the fake provider's benefit. Go sets Referer to the
-// URL redirected *from* — the signed URL, credential query included — before
+// downloadRedirect guards the fetch of a signed link: the provider may hand
+// the download to another host over HTTPS, but never over plaintext, where
+// its temporary credential would be visible, and never onto a host the
+// caller refused — which is where direct mode keeps its RainVector services
+// out of reach of any handoff (issue #18 criterion 3). Loopback HTTP is
+// tolerated for the fake provider's benefit. Go sets Referer to the URL
+// redirected *from* — the signed URL, credential query included — before
 // this callback runs, so the header is emptied on the way out.
+func downloadRedirect(refused []string) func(*http.Request, []*http.Request) error {
+	return func(request *http.Request, via []*http.Request) error {
+		if err := stayOnHTTPS(request, via); err != nil {
+			return err
+		}
+		for _, host := range refused {
+			if strings.EqualFold(request.URL.Hostname(), host) {
+				return fmt.Errorf("a download redirect reaches %s, which direct mode never contacts", host)
+			}
+		}
+		return nil
+	}
+}
+
+// stayOnHTTPS is the host and plaintext half of that rule.
 func stayOnHTTPS(request *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("too many redirects")

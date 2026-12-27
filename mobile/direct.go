@@ -45,6 +45,10 @@ func RefreshDirect(request string) (string, error) {
 		Dir      string `json:"dir"`
 		Key      string `json:"key"`
 		Endpoint string `json:"endpoint"`
+		// BlockHosts names the RainVector services this device knows
+		// (DESIGN.md 4.3): no request of this refresh, and no redirect of
+		// one, may reach them (issue #18 criterion 3).
+		BlockHosts []string `json:"blockHosts"`
 	}
 	if err := decodeRequest(request, &req); err != nil {
 		return "", err
@@ -88,7 +92,7 @@ func RefreshDirect(request string) (string, error) {
 			"message": "no KNMI Open Data key is saved for direct mode: enter one and save it before refreshing",
 		}), nil
 	}
-	client := &opendata.Client{BaseURL: endpoint, APIKey: req.Key}
+	client := &opendata.Client{BaseURL: endpoint, APIKey: req.Key, RefusedHosts: req.BlockHosts}
 	result, err := direct.Refresh(context.Background(), client, req.Dir)
 	out := map[string]any{}
 	if err != nil {

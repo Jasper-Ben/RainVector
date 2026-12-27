@@ -378,3 +378,64 @@ func TestEndpointAllowedLocksTheKeyToKNMI(t *testing.T) {
 		}
 	}
 }
+
+// TestDownloadRedirectToRefusedHostIsNeverDialed: the app names its own
+// RainVector services in RefusedHosts, and a provider-side handoff steered
+// at one of them is refused at the redirect — the client never sends the
+// request, so direct mode's promise of zero RainVector requests holds even
+// when the content host lies (issue #18 criterion 3).
+func TestDownloadRedirectToRefusedHostIsNeverDialed(t *testing.T) {
+	var api *httptest.Server
+	api = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/url"):
+			w.Write([]byte(`{"temporaryDownloadUrl":"` + api.URL + `/signed/a.h5?signature=x"}`))
+		case r.URL.Path == "/signed/a.h5":
+			w.Header().Set("Location", "https://cache.rainvector.org/stolen.h5")
+			w.WriteHeader(http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+	client := &opendata.Client{BaseURL: api.URL, APIKey: "k", RefusedHosts: []string{"cache.rainvector.org"}}
+	_, err := client.Download(context.Background(), "radar_forecast", "2.0", "a.h5")
+	if err == nil {
+		t.Fatal("the download followed a redirect onto a refused host")
+	}
+	if !strings.Contains(err.Error(), "cache.rainvector.org") {
+		t.Errorf("err = %v, want it to name the refused host", err)
+	}
+}
+
+// TestDownloadQuotaWallIsAFailureOfKindQuota: a 429 from the content host,
+// not the API, is the same quota wall — the app must be able to wait by the
+// named interval whichever host stated it (issue #18 criterion 2).
+func TestDownloadQuotaWallIsAFailureOfKindQuota(t *testing.T) {
+	body := []byte("hdf5 bytes")
+	var api *httptest.Server
+	api = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/url"):
+			w.Write([]byte(`{"temporaryDownloadUrl":"` + api.URL + `/signed/a.h5?signature=x"}`))
+		case r.URL.Path == "/signed/a.h5":
+			if r.Header.Get("Authorization") != "" {
+				t.Errorf("the download request carried Authorization")
+			}
+			w.Header().Set("Retry-After", "7200")
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			w.Write(body)
+		}
+	}))
+	defer api.Close()
+	client := &opendata.Client{BaseURL: api.URL, APIKey: "k"}
+	_, err := client.Download(context.Background(), "radar_forecast", "2.0", "a.h5")
+	var quota *opendata.QuotaError
+	if !errors.As(err, &quota) {
+		t.Fatalf("err = %v, want it to state a quota failure", err)
+	}
+	if quota.RetryAfter != 2*time.Hour {
+		t.Errorf("the wait is %v, want the 7200 seconds the content host named", quota.RetryAfter)
+	}
+}

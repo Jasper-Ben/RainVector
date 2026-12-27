@@ -130,6 +130,21 @@ class SecretVaultTest {
     }
 
     @Test
+    fun `deleting one kind of secret leaves the other stored beside it`() {
+        val vault = device().vault()
+        vault.saveKey("https://a.example/", "knmi-key")
+        vault.save("https://a.example/", Credential("cyclist", "rain-gates"))
+        assertEquals("knmi-key", vault.apiKey("https://a.example/"))
+        assertEquals("rain-gates", vault.credential("https://a.example/")?.password)
+        vault.clear("https://a.example/")
+        assertNull(vault.credential("https://a.example/"))
+        assertEquals("the key is not the credential button's to touch", "knmi-key", vault.apiKey("https://a.example/"))
+        vault.clearKey("https://a.example/")
+        assertFalse(vault.hasKey("https://a.example/"))
+        assertFalse(vault.has("https://a.example/"))
+    }
+
+    @Test
     fun `replace overwrites a key and delete empties its entry alone`() {
         val vault = device().vault()
         vault.saveKey("https://api.dataplatform.knmi.nl/", "old-key")

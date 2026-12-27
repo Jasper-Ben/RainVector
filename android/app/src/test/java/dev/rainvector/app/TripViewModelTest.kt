@@ -96,7 +96,12 @@ class TripViewModelTest {
         override fun refreshFromCache(request: String): String { calls += "refresh($request)"; return refresh }
         override fun refreshDirect(request: String): String { calls += "refreshDirect($request)"; return refreshDirect }
         override fun testCache(request: String): String { calls += "test($request)"; return test }
-        override fun testKNMI(request: String): String { calls += "testKNMI($request)"; return knmiTest }
+        // Fires while a key test is on its way, the way the store hook
+        // races a listing: the race a deletion can win over a verdict.
+        var onKNMITest: (() -> Unit)? = null
+        override fun testKNMI(request: String): String {
+            calls += "testKNMI($request)"; onKNMITest?.invoke(); return knmiTest
+        }
         override fun validateCacheAddress(request: String): String {
             calls += "validate($request)"; return validate
         }
