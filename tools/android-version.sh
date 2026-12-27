@@ -50,11 +50,11 @@ code_of() {
     # Every field is length-bounded and value-bounded before any
     # arithmetic runs — a 25-digit field must die on its shape, not on a
     # modular comparison that a wrapped integer can win.
-    [[ ${#major} -le 2 && 10#$major -le 21 ]] ||
+    [[ ${#major} -le 2 && $((10#$major)) -le 21 ]] ||
         die "'$v': major must stay at or below 21 (the 32-bit ceiling)"
-    [[ ${#minor} -le 3 && 10#$minor -lt 1000 ]] ||
+    [[ ${#minor} -le 3 && $((10#$minor)) -lt 1000 ]] ||
         die "'$v': minor must stay below 1000 (the code's band width)"
-    [[ ${#patch} -le 3 && 10#$patch -lt 1000 ]] ||
+    [[ ${#patch} -le 3 && $((10#$patch)) -lt 1000 ]] ||
         die "'$v': patch must stay below 1000 (the code's band width)"
     if [[ -n $prename ]]; then
         case $prename in
@@ -63,7 +63,8 @@ code_of() {
             rc) stage=50 ;;
             *) die "'$v': prerelease '$prename' is not alpha, beta or rc" ;;
         esac
-        [[ ${#pren} -le 2 && ${pren:0:1} != 0 && 10#$pren -ge 1 && 10#$pren -le 25 ]] ||
+        [[ ${#pren} -le 2 && ${pren:0:1} != 0 && $((10#$pren)) -ge 1 &&
+            $((10#$pren)) -le 25 ]] ||
             die "'$v': candidate number must be 1..25; publish $prename.26 as the next patch version instead"
         stage=$((stage + pren - 1))
     else
