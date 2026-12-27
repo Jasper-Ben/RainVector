@@ -75,8 +75,9 @@ func (cmd *refreshCmd) Run(host runContext) error {
 		if err != nil {
 			return err
 		}
-		// Only the CLI has a direct record, but it can name the same
-		// bytes as a cache. Check it while cacheclient holds the lock.
+		// The phone and the CLI keep direct records, and a cache refresh
+		// must not prune payload bytes one of them still names. Check it
+		// while cacheclient holds the lock.
 		result, err := cacheclient.Refresh(ctx, client, dir, direct.ProtectPayloads(dir))
 		if result.Verb != "" {
 			printCacheAnswer(result.Verb, host.stdout, dir, result.State)

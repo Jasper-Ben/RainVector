@@ -666,7 +666,9 @@ func sameHost(urlHost, refused string) bool {
 	if host, _, err := net.SplitHostPort(refused); err == nil {
 		refused = host
 	}
-	return strings.EqualFold(urlHost, refused)
+	// A root-dot name is the same host spelled formally; EqualFold alone
+	// would let that spelling walk past a refusal.
+	return strings.EqualFold(strings.TrimSuffix(urlHost, "."), strings.TrimSuffix(refused, "."))
 }
 
 // stayOnHTTPS is the host and plaintext half of that rule.

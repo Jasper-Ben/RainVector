@@ -5,6 +5,7 @@ package mobile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 
@@ -60,31 +61,9 @@ func RefreshDirect(request string) (string, error) {
 	if req.Base == "" || req.Dir == "" {
 		return "", errors.New("a direct refresh names the source it asks and the directory to install into")
 	}
-	base, err := canonicalBase(req.Base)
-	if err != nil {
-		return answer(map[string]any{
-			"status":  "failed",
-			"kind":    "address",
-			"message": err.Error(),
-		}), nil
-	}
-	if base != direct.SourceName {
-		return answer(map[string]any{
-			"status":  "failed",
-			"kind":    "address",
-			"message": "that source is not direct access: only the KNMI Open Data API is refreshed with a personal key, and this is how a cache stays out of the direct path (issue #18 criterion 3)",
-		}), nil
-	}
-	endpoint := req.Endpoint
-	if endpoint == "" {
-		endpoint = opendata.DefaultAPIURL
-	}
-	if err := opendata.EndpointAllowed(endpoint); err != nil {
-		return answer(map[string]any{
-			"status":  "failed",
-			"kind":    "address",
-			"message": err.Error(),
-		}), nil
+	_, endpoint, fail := directAddress(req.Base, req.Endpoint)
+	if fail != nil {
+		return answer(fail), nil
 	}
 	if req.Key == "" {
 		// Not a traveler's typo but the vault's honest no: the key was
@@ -150,31 +129,9 @@ func TestKNMI(request string) (string, error) {
 			"message": "no source address was given",
 		}), nil
 	}
-	base, err := canonicalBase(req.Base)
-	if err != nil {
-		return answer(map[string]any{
-			"status":  "failed",
-			"kind":    "address",
-			"message": err.Error(),
-		}), nil
-	}
-	if base != direct.SourceName {
-		return answer(map[string]any{
-			"status":  "failed",
-			"kind":    "address",
-			"message": "that source is not direct access: only the KNMI Open Data API answers a key, and this is how a cache stays out of the direct path (issue #18 criterion 3)",
-		}), nil
-	}
-	endpoint := req.Endpoint
-	if endpoint == "" {
-		endpoint = opendata.DefaultAPIURL
-	}
-	if err := opendata.EndpointAllowed(endpoint); err != nil {
-		return answer(map[string]any{
-			"status":  "failed",
-			"kind":    "address",
-			"message": err.Error(),
-		}), nil
+	base, endpoint, fail := directAddress(req.Base, req.Endpoint)
+	if fail != nil {
+		return answer(fail), nil
 	}
 	if req.Key == "" {
 		return answer(map[string]any{
@@ -200,6 +157,38 @@ func TestKNMI(request string) (string, error) {
 		out["latestFile"] = files[0].Name
 	}
 	return answer(out), nil
+}
+
+// directAddress states the two addresses a direct-mode call answers for: the
+// source must be direct access itself — the KNMI Open Data API and no cache,
+// which is how a password stays out of the direct path and a key out of the
+// cache's — and the endpoint to dial must be that API or a fake that speaks
+// exactly as it. The refusal map is the caller's answer when either fails.
+func directAddress(base, endpoint string) (canonical, dial string, fail map[string]any) {
+	failure := func(err error) (string, string, map[string]any) {
+		return "", "", map[string]any{"status": "failed", "kind": "address", "message": err.Error()}
+	}
+	canonical, err := canonicalBase(base)
+	if err != nil {
+		return failure(err)
+	}
+	if canonical != direct.SourceName {
+		return failure(errNotDirectSource{base})
+	}
+	if endpoint == "" {
+		endpoint = opendata.DefaultAPIURL
+	}
+	if err := opendata.EndpointAllowed(endpoint); err != nil {
+		return failure(err)
+	}
+	return canonical, endpoint, nil
+}
+
+// errNotDirectSource names the refusal both direct calls give a cache.
+type errNotDirectSource struct{ base string }
+
+func (e errNotDirectSource) Error() string {
+	return fmt.Sprintf("that source is not direct access: only the KNMI Open Data API speaks for the personal key, and this is how a cache stays out of the direct path (issue #18 criterion 3): %s", e.base)
 }
 
 // directFailureKind names a failed direct refresh by the kind of thing that

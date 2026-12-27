@@ -385,26 +385,41 @@ func TestEndpointAllowedLocksTheKeyToKNMI(t *testing.T) {
 // request, so direct mode's promise of zero RainVector requests holds even
 // when the content host lies (issue #18 criterion 3).
 func TestDownloadRedirectToRefusedHostIsNeverDialed(t *testing.T) {
+	// The refused service is a decoy that really answers, and counts: a
+	// test that passed only because the open internet refused instead
+	// would prove nothing.
+	var hits int32
+	decoy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+	}))
+	defer decoy.Close()
 	var api *httptest.Server
 	api = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/url"):
 			w.Write([]byte(`{"temporaryDownloadUrl":"` + api.URL + `/signed/a.h5?signature=x"}`))
 		case r.URL.Path == "/signed/a.h5":
-			w.Header().Set("Location", "https://cache.rainvector.org/stolen.h5")
+			w.Header().Set("Location", "https://localhost"+decoy.URL[strings.LastIndex(decoy.URL, ":"):]+"/stolen.h5")
 			w.WriteHeader(http.StatusFound)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer api.Close()
-	client := &opendata.Client{BaseURL: api.URL, APIKey: "k", RefusedHosts: []string{"cache.rainvector.org"}}
+	// The API answers at 127.0.0.1; the decoy is handed out under its
+	// other loopback name, so the signed link itself clears the refusal
+	// and it is the redirect the guard must stop.
+	decoyHost := "localhost:" + strings.TrimPrefix(decoy.URL[strings.LastIndex(decoy.URL, ":")+1:], "")
+	client := &opendata.Client{BaseURL: api.URL, APIKey: "k", RefusedHosts: []string{decoyHost}}
 	_, err := client.Download(context.Background(), "radar_forecast", "2.0", "a.h5")
 	if err == nil {
 		t.Fatal("the download followed a redirect onto a refused host")
 	}
-	if !strings.Contains(err.Error(), "cache.rainvector.org") {
-		t.Errorf("err = %v, want it to name the refused host", err)
+	if !strings.Contains(err.Error(), decoyHost) {
+		t.Errorf("err = %v, want it to name the refused host %s", err, decoyHost)
+	}
+	if n := atomic.LoadInt32(&hits); n != 0 {
+		t.Errorf("the refused host was dialed %d times", n)
 	}
 }
 

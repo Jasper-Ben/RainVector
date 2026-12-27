@@ -508,7 +508,7 @@ fun SnapshotCard(
                 }
                 when (val refresh = state.refresh) {
                     RefreshState.Running -> CircularProgressIndicator(Modifier.size(20.dp))
-                    is RefreshState.Done -> Text(refreshLine(refresh))
+                    is RefreshState.Done -> Text(refreshLine(refresh, state.source is WeatherSource.Direct))
                     else -> {}
                 }
             }
@@ -857,9 +857,10 @@ fun stretchLine(stretch: Stretch): String {
 }
 
 
-fun refreshLine(done: RefreshState.Done): String = when (done.status) {
+fun refreshLine(done: RefreshState.Done, direct: Boolean = false): String = when (done.status) {
     "refreshed" -> "Refreshed with a newer forecast."
-    "current" -> "Already current — nothing newer at the cache."
+    "current" -> if (direct) "Already current — nothing newer at KNMI."
+    else "Already current — nothing newer at the cache."
     // Neutral about whose file is kept: the binding suppresses a snapshot
     // belonging to another cache and says so in a note, so this line must
     // not promise one the chosen cache has (issue #17 criterion 3).

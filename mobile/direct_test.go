@@ -468,16 +468,28 @@ func TestRedirectsAndContentQuotaAnswerTheirKind(t *testing.T) {
 	const key = "direct-transport-key"
 	fmName, rtName, _, rtBytes, fm, rt := directFixturePair(t)
 	fake := newDirectFake(t, key)
+	// The refused service is a decoy that really answers, and counts: a
+	// test that passed only because the open internet refused instead
+	// would prove nothing.
+	var hits int32
+	decoy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+	}))
+	defer decoy.Close()
 	fake.set(knmi.RadarForecastDataset, knmi.RadarForecastVersion, fmName,
 		&directFile{created: fm.Created, lastModified: fm.LastModified, serve: func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Location", "https://cache.rainvector.org/elsewhere.h5")
+			w.Header().Set("Location", "https://localhost"+decoy.URL[strings.LastIndex(decoy.URL, ":"):]+"/elsewhere.h5")
 			w.WriteHeader(http.StatusFound)
 		}})
 	fake.set(knmi.DomainMaskDataset, knmi.DomainMaskVersion, rtName,
 		&directFile{body: rtBytes, created: rt.Created, lastModified: rt.LastModified})
+	// The fake answers at 127.0.0.1; the decoy is handed out under its
+	// other loopback name, so the signed link itself clears the refusal
+	// and it is the redirect the guard must stop.
+	decoyHost := "localhost:" + decoy.URL[strings.LastIndex(decoy.URL, ":")+1:]
 	out, err := RefreshDirect(requestJSON(t, map[string]any{
 		"base": direct.SourceName, "dir": t.TempDir(), "key": key,
-		"endpoint": fake.server.URL, "blockHosts": []string{"cache.rainvector.org"},
+		"endpoint": fake.server.URL, "blockHosts": []string{decoyHost},
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -486,8 +498,11 @@ func TestRedirectsAndContentQuotaAnswerTheirKind(t *testing.T) {
 	if answer["status"] != "failed" {
 		t.Fatalf("a handoff to a refused host answered %v: %v", answer["status"], answer)
 	}
-	if message, _ := answer["message"].(string); !strings.Contains(message, "cache.rainvector.org") {
+	if message, _ := answer["message"].(string); !strings.Contains(message, decoyHost) {
 		t.Errorf("the refusal does not name the host it walked away from: %v", answer["message"])
+	}
+	if n := atomic.LoadInt32(&hits); n != 0 {
+		t.Errorf("the refused host was dialed %d times", n)
 	}
 	if _, ok := answer["snapshot"]; ok {
 		t.Error("the refused handoff installed something")

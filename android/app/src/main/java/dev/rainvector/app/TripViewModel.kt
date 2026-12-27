@@ -796,8 +796,11 @@ class TripViewModel(
                 JSONObject(backend.testKNMI(request.toString()))
             } catch (e: Exception) {
                 _state.update {
-                    if (it.keyTicket != ticket) it
-                    else it.copy(keyCheck = failConnection(e))
+                    when {
+                        it.keyTicket != ticket -> it
+                        it.draftKey != typed -> it.copy(keyCheck = ConnectionState.Idle)
+                        else -> it.copy(keyCheck = failConnection(e))
+                    }
                 }
                 return@launch
             }

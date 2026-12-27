@@ -7,10 +7,11 @@
 // client — so an answer on a phone is computed by exactly the code that is
 // tested on a desktop, and nothing in a route-and-evaluate path — including a
 // comparison of a whole departure window — opens a socket: weather arrives
-// only through RefreshFromCache and a connectivity question is asked only
-// through TestCache, each an action the traveler takes deliberately
-// (DESIGN.md 4.3; issue #1 stories 29 to 31, issue #15 criterion 4,
-// issue #17 criterion 1).
+// only through RefreshFromCache or, in direct mode, RefreshDirect, and the
+// two questions a traveler may ask the services themselves are asked only
+// through TestCache and TestKNMI, each an action the traveler takes
+// deliberately (DESIGN.md 4.3; issue #1 stories 29 to 31, issue #15
+// criterion 4, issue #17 criterion 1, issue #18).
 //
 // Values that are richer than a primitive travel as JSON strings, which the
 // app round-trips through the boundary unexamined. Times are RFC 3339 with
@@ -18,10 +19,11 @@
 // number that crosses this boundary never comes back differently from what it
 // was.
 //
-// The ten calls whose inputs are themselves JSON — EvaluateTrip,
+// The twelve calls whose inputs are themselves JSON — EvaluateTrip,
 // CompareDepartures, SnapshotStatus, RefreshFromCache, ValidateCacheAddress,
-// TestCache, and the four saved-route calls SaveRoute, ListSavedRoutes,
-// OpenSavedRoute and DeleteSavedRoute — take one JSON request and return
+// TestCache, RefreshDirect, TestKNMI, and the four saved-route calls SaveRoute,
+// ListSavedRoutes, OpenSavedRoute and DeleteSavedRoute — take one JSON request
+// and return
 // one whole JSON answer;
 // a request name the function does not know is an
 // immediate error, so a UI and a binding that drift apart fail at the call
