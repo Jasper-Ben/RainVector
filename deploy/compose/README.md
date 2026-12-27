@@ -134,6 +134,16 @@ docker compose -f compose.yaml -f store-filesystem.yaml up -d --build
 docker compose -f compose.yaml -f store-filesystem.yaml restart cache ingest
 ```
 
+To run a *released* cache instead of a local build — the image the Helm chart
+and the release notes name, built for `linux/amd64` and `linux/arm64` from
+the tag — name it and decline the build (an air-gapped host can
+`podman load`/`docker load` the release's `…-oci.tar` instead of pulling):
+
+```sh
+RAINVECTOR_CACHE_IMAGE=ghcr.io/jasper-ben/rainvector-cache:X.Y.Z \
+    docker compose -f compose.yaml -f store-filesystem.yaml up -d --no-build
+```
+
 Both files, every time: `compose.yaml` is the topology (the two workloads, the
 proxy, the network, the security settings) and `store-filesystem.yaml` is the
 shelf. Compose takes a list of files and lets later ones replace a command

@@ -186,18 +186,23 @@ newer toolchain, without reimplementing the checks:
 bash tools/check.sh
 ```
 
-There is deliberately no CI workflow in the repository: both commands above are
-the whole contract.
+There is deliberately no CI workflow for the checks above: both commands are
+the whole contract, and no hosted runner decides whether this repository's
+tests passed.
 
-Releases are cut the same way, from a tag and with the toolchains the flake
-pins: `nix develop .#deploy --command bash tools/release.sh` computes the
-next version with GitVersion from the `+semver:` directives the commit
-messages already carry, stamps that one number into the CLI binaries, the
-cache image and the packaged chart, surrounds them with checksums,
-provenance and licence records, and verifies the artifacts against the CLI
-and cache workflows before calling the bundle ready.
-[How releases work](docs/releasing.md) states the versioning rule, the
-artifact list, the verification, and the runtime assumptions.
+Releases are the one thing a runner does run, because publishing is exactly
+the work a clean, auditable machine is for: pushing a `vX.Y.Z` tag runs
+[the release workflow](.github/workflows/release.yml), which refuses tags
+GitVersion disagrees with, runs the same cut the maintainer can run locally
+(`nix develop .#deploy --command bash tools/release.sh` — it computes the
+next version from the `+semver:` directives the commit messages already
+carry, stamps that one number into the CLI binaries for both platforms, the
+multi-platform cache image, the packaged chart and the signed Android APK,
+surrounds them with checksums, provenance, licence records and build
+attestations, and verifies the artifacts against the CLI and cache workflows
+before anything is published). Everything a user installs from a release —
+image, chart, binaries, APK — and how to verify each, is in
+[How releases work](docs/releasing.md).
 
 ### Three shells, three toolchains
 

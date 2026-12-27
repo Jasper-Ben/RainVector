@@ -31,6 +31,7 @@ every artifact:
 | `rainvector` CLI binary | link-time stamp; printed by `rainvector --version` |
 | cache OCI image | same stamp in the embedded binary; `docker run <image> --version` |
 | Helm chart | `version` and `appVersion` of the packaged `Chart.yaml` |
+| Android APK | `versionName`, and `versionCode` — that version mapped by `tools/android-version.sh` |
 | release bundle | names, `VERSION` files, `SHA256SUMS`, `PROVENANCE.md` |
 
 An unstamped build — any development build, any smoke image — prints
@@ -40,7 +41,23 @@ below, because the stamp and the tag are compared, not assumed.
 
 ## Cutting the release
 
-From a clean checkout of the commit you intend to release:
+The normal cut is hosted: pushing the tag `vX.Y.Z` runs
+[`.github/workflows/release.yml`](../.github/workflows/release.yml), which
+proves the tag, runs the cut below from that exact commit, verifies what it
+built, and publishes it (see *Publishing*). Tag pushes are the maintainer's
+act of will; nothing publishes without one.
+
+```sh
+git tag -a v0.4.0 -m 'RainVector v0.4.0'   # at the commit GitVersion agrees on
+git push origin v0.4.0                     # this push *is* the release
+```
+
+The workflow refuses a tag that does not point at the triggering commit, is
+not on `main`, or disagrees with what GitVersion computes from that
+history — inconsistent tags are rejected, not published around.
+
+The same cut can be run locally — as a rehearsal, or to cut from a machine
+without the hosted pipeline:
 
 ```sh
 nix develop .#deploy --command bash tools/release.sh
@@ -55,7 +72,7 @@ pushing it is the maintainer's decision. The output lands in
 | Artifact | What it is |
 | --- | --- |
 | `rainvector_X.Y.Z_linux_amd64.tar.gz`, `…_linux_arm64.tar.gz` | the commuter's CLI: a static binary, `LICENSE`, the licence records, a `VERSION` file |
-| `rainvector-cache_X.Y.Z_linux_<arch>-oci.tar` | the cache image as an OCI archive (`podman load`/`docker load`), tagged `<RELEASE_IMAGE>:X.Y.Z` |
+| `rainvector-cache_X.Y.Z_linux_amd64-oci.tar`, `…_linux_arm64-oci.tar` | the cache image per platform as an OCI archive (`podman load`/`docker load`), tagged `<RELEASE_IMAGE>:X.Y.Z-<arch>`; the hosted cut builds both, a local one builds its machine's |
 | `rainvector-X.Y.Z.tgz` | the packaged Helm chart, `version` and `appVersion` both X.Y.Z |
 | `LICENSES/` | the MIT licence, the licence texts of every Go module that reaches a binary (`LICENSES/go`), and the weather-data record (`LICENSES/weather-data.md`) |
 | `SHA256SUMS`, `PROVENANCE.md` | every file's hash; the commit, the toolchain, and the commands that rebuild each artifact |
@@ -63,6 +80,13 @@ pushing it is the maintainer's decision. The output lands in
 The bundle ships as `dist/rainvector-X.Y.Z-bundle.tar.gz`, holding exactly
 the files `SHA256SUMS` names — publish one file, and `sha256sum -c` stays
 true for whoever downloads the release.
+
+The hosted cut sets `RELEASE_IMAGE_ARCHES="amd64 arm64"`, which builds the
+cache image for both platforms (the foreign half under qemu binfmt inside
+the runner — `qemu-user-static` on a local machine) and joins the two into
+one image index at `<RELEASE_IMAGE>:X.Y.Z`. A local cut names the archives
+of `RELEASE_IMAGE_ARCHES` it can actually run and verify; it never ships an
+image it could not start.
 
 The bundle carries no credentials of any kind: images and binaries embed
 no keys, the chart takes provider and storage credentials as operator
@@ -97,39 +121,197 @@ release image in hand it runs the workflows those artifacts support:
    directory, is what gets installed. The cut runs this automatically
    when `kind` is reachable; `RELEASE_VERIFY_K8S=0` declines it and the
    final sheet says so.
+4. **The APK** (hosted cuts) — the built APK is re-read, not trusted:
+   `tools/android-verify-apk.sh` confirms it carries a valid signature,
+   that the signing certificate's SHA-256 is the fingerprint configured
+   independently of the keystore, that the package identity is
+   `dev.rainvector.app`, and that both version fields match the release
+   (the `versionCode` being the one `tools/android-version.sh` maps the
+   release version to). A valid signature from a different key fails.
 
 To assemble without any verification (a rehearsal, not a distribution cut):
 `RELEASE_SKIP_VERIFY=1`.
 
 ## Publishing
 
-```sh
-git push origin vX.Y.Z
-gh release create vX.Y.Z --title "RainVector vX.Y.Z" \
-    --notes '<release notes quoting PROVENANCE.md>' \
-    dist/rainvector-X.Y.Z-bundle.tar.gz
-podman push ghcr.io/jasper-ben/rainvector-cache:X.Y.Z
-```
+Publishing is the workflow's job, not the maintainer's: the tag push runs
+[`.github/workflows/release.yml`](../.github/workflows/release.yml), which
+builds and verifies in two jobs and publishes in a third:
 
-The GitHub Release, the pushed image, and the chart package must carry the
-same X.Y.Z the tag names; the release notes quote the provenance record
-rather than restating it. The bundle is one file whose extracted
-`SHA256SUMS` verifies every artifact inside it — publish that file, or the
-directory's files one by one, and `sha256sum -c` stays true.
+| Step | What it does, and refuses |
+| --- | --- |
+| `release` | `tools/release.sh` with `RELEASE_IMAGE_ARCHES="amd64 arm64"`: the CLI for both platforms, the cache image for both platforms (the foreign half under qemu), the chart, the records — verified by the CLI workflows and the Compose smoke before any artifact leaves the job. |
+| `android` | `tools/android-build.sh release` from the tagged source: the APK signed with the one release key, then verified — signature, certificate fingerprint, package identity and both version fields — before its bytes leave the job. Missing signing secrets fail the job; the release is never downgraded to a debug or unsigned APK. |
+| `publish` | the GitHub Release with every asset, the image index and the chart to GHCR, SHA-256 records, and build attestations. A destination that already holds this version aborts the publish rather than replacing bytes (see *Re-running a failed release*). |
+
+What lands, under the names users will type:
+
+| Artifact | Where it lives |
+| --- | --- |
+| CLI tarballs, the OCI archives, the chart `.tgz`, the bundle, `PROVENANCE.md`, `SHA256SUMS`, `rainvector-X.Y.Z-ASSETS-SHA256SUMS`, `rainvector-X.Y.Z-android.apk` | the GitHub Release for `vX.Y.Z` |
+| the cache image, a `linux/amd64` + `linux/arm64` index | `ghcr.io/jasper-ben/rainvector-cache:X.Y.Z` |
+| the Helm chart | `oci://ghcr.io/jasper-ben/rainvector` at version `X.Y.Z` (`version` and `appVersion` both) |
+
+The first push creates each GHCR package **private**; set both to public
+(packages → settings, and enable immutable tags there too) before
+publishing the URLs below — the immutable-tag setting is also what makes a
+repush of different bytes fail at the registry rather than silently retag.
+
+The two checksum records do different jobs: `SHA256SUMS` inside the bundle
+verifies every file the bundle holds (`sha256sum -c` after extraction, as
+always), while `…-ASSETS-SHA256SUMS` covers every top-level asset of the
+GitHub Release — including the bundle tarball and the APK — so a downloader
+who took one file can ask what the whole release hashed to.
+
+Each file asset, and the image at its digest, also carries a signed build
+attestation made by the workflow run that built it. Verify:
+
+```sh
+gh attestation verify rainvector_X.Y.Z_linux_amd64.tar.gz --owner Jasper-Ben
+gh attestation verify --owner Jasper-Ben \
+    --digest sha256:<image digest> ghcr.io/jasper-ben/rainvector-cache
+```
 
 Installing a release follows the two deployment guides with the artifact
 named instead of built:
 
 ```sh
 # Single host, one runtime (see deploy/compose/README.md):
-podman load -i rainvector-cache_X.Y.Z_linux_amd64-oci.tar
 RAINVECTOR_CACHE_IMAGE=ghcr.io/jasper-ben/rainvector-cache:X.Y.Z \
     podman compose -f compose.yaml -f store-filesystem.yaml up -d --no-build
-# (With a Docker runtime: docker load, then the same docker compose line.)
-# Kubernetes (deploy/helm/README.md; the released chart already names this
-# image, its appVersion supplying the tag):
-helm install rainvector ./rainvector-X.Y.Z.tgz -f values-production.yaml
+# (With a Docker runtime: docker compose, the same line.)
+# Air-gapped: load the archive instead of pulling —
+podman load -i rainvector-cache_X.Y.Z_linux_<arch>-oci.tar
+# Kubernetes (deploy/helm/README.md; the released chart already names the
+# published image, its appVersion supplying the tag):
+helm install rainvector oci://ghcr.io/jasper-ben/rainvector \
+    --version X.Y.Z -f values-production.yaml
+# The commuter's app: download rainvector-X.Y.Z-android.apk from the
+# GitHub Release, and verify it before installing (see *Android release
+# signing* for the fingerprint to expect).
 ```
+
+## Re-running a failed release
+
+A failed run is retried from the Actions UI — *Run again* re-runs the failed
+jobs, and re-running just `publish` reuses the artifacts the successful
+jobs uploaded. Each destination decides what a pre-existing publication
+means, and none of them silently replaces bytes users may already hold:
+
+- **GitHub Release** — an existing release stays; assets that hash exactly
+  as this run's bytes are skipped, and any asset whose published bytes
+  differ fails the run.
+- **The registry (image and chart)** — if `X.Y.Z` already exists, the
+  workflow stops before pushing. A rerun of the *same commit* should
+  reproduce identical bytes (with immutable tags enabled the repush then
+  succeeds as a no-op); a rerun after *any* content change must bump the
+  version instead. If a bad artifact genuinely must go: delete that package
+  version in the package's settings — confirming its digest against
+  `PROVENANCE.md` and the checksums first — then rerun, recording what was
+  replaced in the release discussion.
+- **Nothing half-publishes**: publishing is its own final job, so a build
+  or verification failure leaves every registry and release untouched.
+
+## Android release signing
+
+One key signs every release, and that identity is public knowledge before
+it is ever used: its SHA-256 certificate fingerprint is published, and
+every release workflow compares the APK's actual signer against that
+fingerprint before publishing. Android refuses to upgrade an installed app
+whose signature differs, so the key is the upgrade path — losing it strands
+users on old versions, and leaking it lets anyone impersonate the app.
+
+**Creating the identity** happens once, by a maintainer, on a machine they
+trust, via `tools/android-signing-provision.sh provision` — which runs
+`keytool -genkeypair` itself (RSA 4096, 10000 days, alias
+`rainvector-release`), generates the passwords, encrypts the keystore and
+its passwords together into `.keystore/rainvector-release-signing-backup.tar.gz.gpg`
+under the PGP public key in `.keystore/public-key.asc`, and configures the
+GitHub secrets below. The manual shape of the same key generation, should a
+maintainer ever need it:
+
+```sh
+keytool -genkeypair -keystore rainvector-release.jks -alias rainvector-release \
+    -keyalg RSA -keysize 4096 -validity 10000 \
+    -dname 'CN=RainVector Release, O=RainVector, C=NL'
+```
+
+**The GitHub secrets** (all on the `release` *environment*, which should
+carry branch protection and, if the team wants a human gate before any
+publish, a required reviewer):
+
+| Secret name | Contents | Encoding |
+| --- | --- | --- |
+| `RAINVECTOR_ANDROID_KEYSTORE` | the keystore file, as the build receives it | base64 of the file bytes |
+| `RAINVECTOR_ANDROID_KEYSTORE_PASSWORD` | keystore password | plain string |
+| `RAINVECTOR_ANDROID_KEY_ALIAS` | `rainvector-release` | plain string |
+| `RAINVECTOR_ANDROID_KEY_PASSWORD` | key password | plain string |
+| `RAINVECTOR_ANDROID_CERT_FINGERPRINT` | the expected signing-certificate SHA-256 | lowercase hex, 64 digits |
+
+The fingerprint is what the pipeline trusts; it is configured *separately*
+from the keystore so that publishing validates the key against the record
+rather than trusting the key to describe itself. Nothing credential-shaped
+is ever an argument: passwords reach the build tools through environment
+variables and stdin, the keystore exists as a file only inside the ephemeral
+runner, and a missing secret fails the release — never a fallback to a debug
+key.
+
+The fingerprint itself, and its verification:
+
+```sh
+keytool -exportcert -keystore rainvector-release.jks -alias rainvector-release \
+    | sha256sum                                       # the identity to publish
+apksigner verify --print-certs rainvector-X.Y.Z-android.apk   # expect the same digest
+```
+
+**Versions, and the upgrade rule.** `versionName` is the release version
+(`X.Y.Z`), so the app states the same number as every other artifact.
+`versionCode` — the integer Android uses to allow or refuse an upgrade —
+is *derived*, never typed: `tools/android-version.sh` maps
+`((major·1000+minor)·1000+patch)·100 + stage`, with `stage` 0..24 for
+`alpha.N`, 25..49 for `beta.N`, 50..74 for `rc.N` (candidate numbers
+1..25) and 99 for a stable release. The mapping is injective and strictly
+increasing across published versions — a prerelease sits below its target
+release and above everything before it — while staying inside Android's
+32-bit ceiling (versions up to `21.474.835` fit). Every build runs
+`android-version.sh check`, which refuses anything that cannot satisfy
+that invariant against the published tags. The limits: minor and patch
+must stay below 1000, and a 26th candidate of one stage means the series
+must move to the next patch version.
+
+**Backup, recovery and rotation.** `provision` refuses to overwrite an
+existing backup, keystore, or set of secrets; GitHub secrets are write-only,
+so nothing infers that what is there matches a new key.
+
+```sh
+bash tools/android-signing-provision.sh provision
+bash tools/android-signing-provision.sh verify-backup \
+    --fingerprint <published fingerprint>          # before the first release: proves the
+                                                   # backup recovers the identity on record
+bash tools/android-signing-provision.sh restore-secrets \
+    --fingerprint <published fingerprint> --confirm-recover   # secrets lost: re-set from the backup
+bash tools/android-signing-provision.sh rotate --confirm-rotation  # key compromised: new identity
+```
+
+`verify-backup` needs the PGP private key matching
+`.keystore/public-key.asc`; it recovers the credentials, recomputes the
+certificate fingerprint from the recovered keystore, and reports only the
+fingerprint — never a secret. `rotate` is break-glass: it archives the old
+backup rather than discarding it, and every installed user must reinstall
+through other means, because Android will not upgrade across keys. If
+Google Play distribution is ever added, it introduces its own
+*vocabulary*: Play's app-signing key is what users see as the identity, and
+a separate upload key merely proves the upload came from the developer —
+neither is this keystore, and the mapping between them belongs in the Play
+section of these docs when that day comes.
+
+`.keystore/` is gitignored: it is **not** restored by cloning. Keep a copy
+of the encrypted backup — and the keystore itself if you value the local
+convenience — in durable storage outside the workstation (the same file,
+it is already encrypted; a second recipient can be added to the
+provisioned keyring if more than one holder must recover it). The first
+release should only be published after `verify-backup` has proven the
+recovery path end to end.
 
 ## Rebuilding from source
 
@@ -145,14 +327,20 @@ is:
   verify` honest about `go.sum` — then packed with
   `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0` and
   `gzip -n` alongside the licence records.
-- Image: `podman build --timestamp <commit-time> --build-arg
-  GO_BASE=<recorded base digest> --build-arg VERSION=X.Y.Z --build-arg
-  REVISION=<commit> -f deploy/compose/Dockerfile .` on the same source
-  tag, then `podman save --format=oci-archive`. The timestamp keeps the
-  image config (and digest) stable across rebuilds of unchanged bytes,
-  and `GO_BASE` is why the Dockerfile takes its builder as an argument:
-  the tag `golang:1.27-alpine` drifts, and `PROVENANCE.md` names the
-  digest this cut actually built from.
+- Image: `podman build --platform linux/<arch> --timestamp <commit-time>
+  --build-arg GO_BASE=<recorded base digest for that arch> --build-arg
+  VERSION=X.Y.Z --build-arg REVISION=<commit> -f
+  deploy/compose/Dockerfile .` on the same source tag, then `podman save
+  --format=oci-archive`; the release reference without an architecture
+  suffix is `podman manifest create`/`manifest add` over the two. The
+  timestamp keeps the image config (and digest) stable across rebuilds of
+  unchanged bytes, and `GO_BASE` is why the Dockerfile takes its builder
+  as an argument: the tag `golang:1.27-alpine` drifts, and `PROVENANCE.md`
+  names the digest this cut actually built from, per architecture.
+- Android: `tools/android-build.sh release` (under `nix develop
+  .#android`) from the same source tag with the signing environment set;
+  the rebuilt bytes should match except for the signature, which is what
+  the published fingerprint attests.
 - Chart: `helm package deploy/helm/rainvector --version X.Y.Z
   --app-version X.Y.Z`. Helm records the chart's own file times, so a
   rebuilt chart package can differ in tar metadata while its contents
@@ -166,10 +354,11 @@ What a release is built and checked against, and therefore what it claims:
 | --- | --- |
 | CLI binaries | Linux on x86_64 or arm64; fully static (`CGO_ENABLED=0`), so no libc, no glibc version, no auxiliary files |
 | Building from source | Go 1.27 or newer; the module is pure Go |
-| Cache image | any OCI runtime; built for the cutting machine's architecture (`linux/amd64` or `linux/arm64`, named in the archive's filename), run as uid 10001 with a writable store directory (the image declares the layout); no shell inside, so readiness is `/readyz` |
+| Cache image | any OCI runtime, `linux/amd64` and `linux/arm64` (the release reference is an image index; each archive is one platform, named in its filename), run as uid 10001 with a writable store directory (the image declares the layout); no shell inside, so readiness is `/readyz` |
 | Compose deployment | a Compose-compatible runtime (Docker Compose or podman-compose are what the smokes drive); the nginx front image pinned to `1.29-alpine` |
 | Helm chart | Helm 3.13 or newer (4.x is what the flake shell carries and tests); charts install without cluster-admin: no chart asks for cluster-scoped rights |
 | Kubernetes | validated against the v1.37 API schemas (`tools/helm-check.sh`); the cluster smoke runs `kindest/node:v1.37.0`; nothing newer is assumed and nothing older is promised |
+| Android app | `minSdk` 30; the Go bindings are cross-compiled from this source by the pinned toolchain (NDK r27), and the APK is signed by the one release key — installed from the GitHub Release, upgradable only under that key (see *Android release signing*) |
 | Weather | one fixed region (the Netherlands) from the KNMI Data Platform; direct access wants a personal key, cache mode needs only the cache's HTTPS address |
 
 Android artifacts are cut by [`tools/android-build.sh`](../tools/android-build.sh)
@@ -192,8 +381,11 @@ of an APK are the same Go and the same module.
   ([`testdata/knmi/PROVENANCE.md`](../testdata/knmi/PROVENANCE.md) records
   the evidence for that fact).
 - Build provenance: `PROVENANCE.md`, naming the tag, the commit, the
-  toolchain versions that ran, and the rebuild commands above. The release
-  pipeline adds signatures and registry attestation when hosted publishing
-  exists; until then the checksums and the rebuildable tag are the
-  verifiable statement, and nothing asks a user to trust a build farm
-  they cannot inspect.
+  toolchain versions that ran, and the rebuild commands above. Hosted
+  publishing now exists, and with it the attestations it promises: every
+  release asset and the published image carry a build attestation signed
+  by the workflow run that built them (*Publishing* shows the `gh
+  attestation verify` commands), and the APK's non-repudiable statement is
+  its release-key signature checked against the published fingerprint. The
+  checksums and the rebuildable tag remain the statement that needs no
+  trust in any build farm at all.

@@ -69,6 +69,11 @@ set -euo pipefail
 # from the operator's shell or Go env must not change what a release build
 # contains while the release output still names this commit.
 export LC_ALL=C GOTOOLCHAIN=local GOENV=off GOWORK=off GOFLAGS=
+# The cut's one timestamp for image bytes is the commit's own time, passed as
+# `--timestamp`; an inherited SOURCE_DATE_EPOCH — which `nix develop` exports
+# for its own reproducibility — would compete with it, and a runtime that
+# sees two claims to the fixpoint refuses the build. One timestamp, named.
+unset SOURCE_DATE_EPOCH
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'release: %s\n' "$*" >&2; exit 1; }
