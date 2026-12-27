@@ -68,21 +68,23 @@ jobs:
               echo "'$TAG' is not on main; releases ship from the main line" >&2; exit 1; }
           # GitVersion asked with the triggering tag in place would just
           # echo the tag back — so the tag is removed from this clone and
-          # GitVersion recomputes the version from what remains: the
-          # previous tags and the `+semver:` directives since. Equality is
-          # what proves the tag is the number the history intends. (The
-          # first tag ever, with no predecessors to compute from, is the
-          # documented exception.)
+          # GitVersion recomputes from what remains: previous tags plus
+          # the `+semver:` directives since. Equality is what proves the
+          # tag is the number the history intends; and because
+          # base-version/next-version in GitVersion.yml anchor the answer
+          # even with no tags at all, there is no history this check has
+          # to excuse itself from.
           git tag -d "$TAG" >/dev/null
-          if [[ -n $(git tag --list 'v[0-9]*' | head -1) ]]; then
-              computed=$(nix develop .#deploy --command gitversion --show-variable SemVer)
-              [[ "v$computed" == "$TAG" ]] || {
-                  echo "GitVersion computes $computed from this history without '$TAG'; the tag says ${TAG#v}" >&2
-                  echo "inconsistent tag: artifacts would disagree about the version" >&2
-                  exit 1; }
-          else
-              echo "no earlier tags to recompute from: this is the first tagged release"
-          fi
+          computed=$(nix develop .#deploy --command gitversion --show-variable SemVer)
+          # With no tags left at all the tool labels the head
+          # (X.Y.Z-HEAD.N); the number itself is the anchor either way.
+          [[ $computed =~ ^([0-9]+\.[0-9]+\.[0-9]+)($|-) ]] || {
+              echo "GitVersion answered '$computed'; cannot reconcile a tag with that" >&2
+              exit 1; }
+          [[ "v${BASH_REMATCH[1]}" == "$TAG" ]] || {
+              echo "GitVersion computes ${BASH_REMATCH[1]} from this history without '$TAG'; the tag says ${TAG#v}" >&2
+              echo "inconsistent tag: artifacts would disagree about the version" >&2
+              exit 1; }
           echo "version=${TAG#v}" >>"$GITHUB_OUTPUT"
           echo "commit=$GITHUB_SHA" >>"$GITHUB_OUTPUT"
         id: tag
@@ -127,6 +129,7 @@ jobs:
           set -euo pipefail
           sudo git config --global --add "safe.directory=$GITHUB_WORKSPACE"
           sudo env PATH="$PATH" RELEASE_IMAGE_ARCHES="amd64 arm64" \
+              RELEASE_REQUIRE_QEMU="$RELEASE_REQUIRE_QEMU" \
               nix develop .#deploy --command bash tools/release.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -239,6 +242,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
+      - name: Anchor on the remote tag
+        # Before anything is pushed: the release, existing or new, may
+        # only describe the commit this run was triggered from — the tag
+        # as the remote holds it NOW, fetched fresh and never trusting
+        # what the checkout happened to remember. A failed fetch is a
+        # failed release, not a licence to compare against stale state.
+        run: |
+          set -euo pipefail
+          v=$VERSION
+          git fetch -q origin "refs/tags/v$v"
+          [[ $(git rev-parse -q --verify 'FETCH_HEAD^{commit}') == "$COMMIT" ]] || {
+              echo "tag v$v names $(git rev-parse 'FETCH_HEAD^{commit}') on the remote, not commit $COMMIT" >&2
+              echo "nothing publishes under a tag that moved out from under this run" >&2
+              exit 1; }
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -416,13 +433,6 @@ jobs:
         run: |
           set -euo pipefail
           v=$VERSION
-          # Anchor first: the release, existing or new, may only describe
-          # the commit this run was triggered from — the tag as the remote
-          # holds it now, not as the clone remembered it at checkout time.
-          git fetch -q origin "+refs/tags/v$v:refs/tags/v$v" 2>/dev/null || true
-          [[ $(git rev-parse -q --verify "refs/tags/v$v^{commit}") == "$COMMIT" ]] || {
-              echo "tag v$v does not name commit $COMMIT on the remote; nothing publishes under it" >&2
-              exit 1; }
           notes="Release v$v, cut by this repository's release workflow from $COMMIT.
           Every artifact traces to this tag and commit; PROVENANCE.md names the toolchain and the
           rebuild commands, SHA256SUMS verifies the bundle, and the assets carry build attestations
