@@ -116,13 +116,16 @@ case ${1:-} in
             fi
         done
         if ((worst_code >= new)); then
-            printf 'android-version: %s would get versionCode %s, but published %s already holds %s\n' \
+            # Tags count as claims even before their artifacts publish: a
+            # tag is the intent to release, and shipping an older code
+            # after that intent exists is the downgrade this guard refuses.
+            printf 'android-version: %s would get versionCode %s, but tag %s already claims %s\n' \
                 "$wanted" "$new" "$worst_tag" "$worst_code" >&2
             printf 'android-version: Android cannot downgrade an installed app; publish a higher version\n' >&2
             exit 1
         fi
-        printf 'versionCode %s exceeds every published code%s\n' "$new" \
-            "${worst_tag:+ (highest published: $worst_code at $worst_tag)}"
+        printf 'versionCode %s exceeds every claimed code%s\n' "$new" \
+            "${worst_tag:+ (highest claimed: $worst_code at tag $worst_tag)}"
         ;;
     *)
         die 'usage: android-version.sh {code <semver>|name <semver>|check <semver> [tag…]}'

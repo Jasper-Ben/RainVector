@@ -454,6 +454,7 @@ jobs:
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
       - name: Forget the registry credentials
+        if: always()
         run: rm -rf "$HOME/.docker"
       - name: The GitHub Release
         # Creation is what marks the version published, so it is the last
@@ -481,44 +482,63 @@ jobs:
           (verify with: gh attestation verify <file> --owner ${GITHUB_REPOSITORY_OWNER})."
           check_tag
           to_upload=()
-          if gh release view "v$v" --json assets,isDraft >"$RUNNER_TEMP/assets.json" \
-              2>"$RUNNER_TEMP/view.err"; then
-              while read -r name digest; do
-                  file="assets/$name"
-                  [[ -f $file ]] || continue
-                  want="sha256:$(sha256sum -b "$file" | cut -d' ' -f1)"
-                  if [[ -n $digest ]]; then
-                      [[ $want == "$digest" ]] || {
-                          echo "asset $name already published differs from this run's bytes" >&2
-                          echo "refusing to replace it; docs/releasing.md, \"Re-running a failed release\"" >&2
-                          exit 1; }
-                  else
-                      echo "published asset $name carries no digest to compare; refusing to touch it" >&2
-                      exit 1
-                  fi
-              done < <(jq -r '.assets[] | "\(.name) \(.digest // "")"' "$RUNNER_TEMP/assets.json")
-              mapfile -t existing < <(jq -r '.assets[].name' "$RUNNER_TEMP/assets.json")
-              for file in assets/*; do
-                  name=${file#assets/}
-                  [[ " ${existing[*]-} " == *" $name "* ]] || to_upload+=("$file")
-              done
-              (( ${#to_upload[@]} == 0 )) || { check_tag; gh release upload "v$v" "${to_upload[@]}"; }
-              # A crashed run can leave an unfinished *draft* — gh stages
-              # assets into a draft while uploading. A rerun that completes
-              # the asset set must also complete the publication, or it
-              # would report success for a release nobody can download.
-              if [[ $(jq -r .isDraft "$RUNNER_TEMP/assets.json") == true ]]; then
+          # shellcheck disable=SC2016  # the GraphQL query is literal on purpose
+          # One successful, authenticated query answers existence — and
+          # unlike the release-view shortcut, it answers it including
+          # drafts, which a half-finished run leaves behind. A failed
+          # query is this step failing; only a proven null answer creates.
+          if ! gh api graphql \
+              -f owner="${GITHUB_REPOSITORY%%/*}" -f repo="${GITHUB_REPOSITORY##*/}" \
+              -f tag="v$v" \
+              -f query='query($owner:String!,$repo:String!,$tag:String!){
+                  repository(owner:$owner,name:$repo){
+                      release(tagName:$tag){ isDraft
+                          releaseAssets(first:100){ nodes{ name } } } } }' \
+              | jq -c '.data.repository.release' >"$RUNNER_TEMP/release.json" 2>&1; then
+              echo "cannot tell whether release v$v exists; refusing to guess" >&2
+              cat "$RUNNER_TEMP/release.json" >&2; exit 1; fi
+          if [[ $(cat "$RUNNER_TEMP/release.json") != null ]]; then
+              mapfile -t existing < <(jq -r '.releaseAssets.nodes[].name // empty' \
+                  "$RUNNER_TEMP/release.json")
+              if [[ $(jq -r .isDraft "$RUNNER_TEMP/release.json") == true ]]; then
+                  # A crashed run leaves an unfinished draft — possibly with
+                  # empty placeholders from an interrupted upload. Nothing
+                  # public is at stake inside a draft, so the rerun resets
+                  # it wholesale, then publishes what this run built.
+                  check_tag
+                  for name in ${existing[@]+"${existing[@]}"}; do
+                      gh release delete-asset "v$v" "$name" --yes
+                  done
+                  gh release upload "v$v" assets/*
                   check_tag
                   gh release edit "v$v" --draft=false
+              else
+                  # What is already published is compared as bytes, not
+                  # metadata: release-asset digest fields are not reliably
+                  # filled (verified against the live API), so a rerun
+                  # downloads what users would get and hashes it.
+                  if ((${#existing[@]})); then
+                      mkdir -p "$RUNNER_TEMP/published"
+                      if ! gh release download "v$v" -D "$RUNNER_TEMP/published" \
+                          >"$RUNNER_TEMP/download.log" 2>&1; then
+                          echo 'could not fetch the already-published assets to compare' >&2
+                          cat "$RUNNER_TEMP/download.log" >&2; exit 1; fi
+                      for name in "${existing[@]}"; do
+                          file="assets/$name"
+                          [[ -f $file ]] || continue
+                          cmp -s "$RUNNER_TEMP/published/$name" "$file" || {
+                              echo "asset $name already published differs from this run's bytes" >&2
+                              echo "refusing to replace it; docs/releasing.md, \"Re-running a failed release\"" >&2
+                              exit 1; }
+                      done
+                  fi
+                  for file in assets/*; do
+                      name=${file#assets/}
+                      [[ " ${existing[*]-} " == *" $name "* ]] || to_upload+=("$file")
+                  done
+                  (( ${#to_upload[@]} == 0 )) || { check_tag; gh release upload "v$v" "${to_upload[@]}"; }
               fi
           else
-              # Absence must be proven, not assumed: only a definitive
-              # "no such release" leads to creation; a failed query is
-              # this job failing.
-              grep -qiE 'not found|no releases found|release.*not.*found' \
-                  "$RUNNER_TEMP/view.err" || {
-                  echo "cannot tell whether release v$v exists; refusing to guess" >&2
-                  cat "$RUNNER_TEMP/view.err" >&2; exit 1; }
               # --verify-tag refuses a tag the remote has lost entirely;
               # check_tag above proved it names this commit.
               check_tag
