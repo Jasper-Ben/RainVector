@@ -37,25 +37,24 @@ func loadChecksWorkflow(t *testing.T) *yaml.Node {
 	return doc.Content[0]
 }
 
-// walk visits every node reachable from n, alias-safe.
-func walk(n *yaml.Node, seen map[*yaml.Node]bool, visit func(*yaml.Node)) {
-	if n == nil || seen[n] {
+// walk visits every node of n's document tree. Aliases need no special
+// case: the node an alias points at sits in the tree where its anchor was
+// defined, so a plain descent sees every value there is.
+func walk(n *yaml.Node, visit func(*yaml.Node)) {
+	if n == nil {
 		return
 	}
-	seen[n] = true
 	visit(n)
 	switch n.Kind {
 	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, child := range n.Content {
-			walk(child, seen, visit)
+			walk(child, visit)
 		}
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			walk(n.Content[i], seen, visit)
-			walk(n.Content[i+1], seen, visit)
+			walk(n.Content[i], visit)
+			walk(n.Content[i+1], visit)
 		}
-	case yaml.AliasNode:
-		walk(n.Alias, seen, visit)
 	}
 }
 
@@ -159,8 +158,7 @@ func TestChecksWorkflowPermissionsAreReadOnly(t *testing.T) {
 			t.Errorf("job %q sets no timeout; an advisory run must not linger for hours", name)
 		}
 	})
-	seen := map[*yaml.Node]bool{}
-	walk(root, seen, func(n *yaml.Node) {
+	walk(root, func(n *yaml.Node) {
 		if n.Kind != yaml.ScalarNode {
 			return
 		}
@@ -192,17 +190,22 @@ func readOnlyPermissions(t *testing.T, where string, perms *yaml.Node) {
 }
 
 // TestChecksWorkflowRunsTheFlakeChecks pins the first acceptance criterion:
-// the same pinned flake entry points a contributor runs, and no second test
-// implementation for GitHub. Every flake build in the workflow names a
-// checks.* derivation, no step invokes the Go toolchain itself, the Nix
-// installer is the pinned action the release workflow already uses, and the
-// checkout hands no credential to the working tree.
+// the workflow runs the contributor's own command — `nix flake check`, the
+// pinned lockfile and all — and no second test implementation for GitHub.
+// A named list of checks would be a second contract that can quietly
+// shrink, and a substring match would let one weakening flag (--no-build
+// evaluates everything and runs nothing) masquerade as the real thing, so
+// the step must be the command verbatim; any stray `nix build` may still
+// name only checks.* derivations. No step invokes the Go toolchain itself,
+// the Nix installer is the pinned action the release workflow already
+// uses, and the checkout hands no credential to the working tree.
 func TestChecksWorkflowRunsTheFlakeChecks(t *testing.T) {
+	const driverCommand = "nix flake check --no-update-lock-file --print-build-logs"
 	root := loadChecksWorkflow(t)
 	nixBuild := regexp.MustCompile(`nix\s+build\b`)
 	nixFlakeCheck := regexp.MustCompile(`nix\s+flake\s+check\b`)
 	directGo := regexp.MustCompile(`(^|[\s;&|(])go\s+(build|vet|test|fmt)\b`)
-	invokedFlakeEntry := false
+	ranDriver := false
 	installedPinnedNix := false
 	eachJob(t, root, func(name string, job *yaml.Node) {
 		steps := mapChild(job, "steps")
@@ -233,14 +236,17 @@ func TestChecksWorkflowRunsTheFlakeChecks(t *testing.T) {
 				if (nixBuild.MatchString(body) || nixFlakeCheck.MatchString(body)) && !strings.Contains(body, "--no-update-lock-file") {
 					t.Errorf("a step of job %q resolves the flake without --no-update-lock-file; an uncommitted lock resolution must never be what CI tested", name)
 				}
-				if nixBuild.MatchString(body) || nixFlakeCheck.MatchString(body) {
-					invokedFlakeEntry = true
+				if nixFlakeCheck.MatchString(body) {
+					if strings.TrimSpace(body) != driverCommand {
+						t.Errorf("a step of job %q runs something other than the contributor's command; the step must be exactly %q, so no flag can weaken what the advisory run proves", name, driverCommand)
+					}
+					ranDriver = true
 				}
 			}
 		}
 	})
-	if !invokedFlakeEntry {
-		t.Error("the workflow invokes no flake check entry point (nix flake check or nix build .#checks.*); it would prove nothing a local run does not")
+	if !ranDriver {
+		t.Error(`the workflow runs no verbatim "nix flake check"; a hand-picked list of named checks is a second contract that can quietly shrink away from the local driver's`)
 	}
 	if !installedPinnedNix {
 		t.Error(`the workflow must install Nix with the pinned cachix/install-nix-action@vN the release workflow already uses`)

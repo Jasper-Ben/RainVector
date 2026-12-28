@@ -94,6 +94,14 @@
           ];
         };
 
+      # The proxy of the Compose deployment, named once: the reference the
+      # image below is built under is the reference `podman load` installs
+      # in the test virtual machine, and every run that asks for it inside
+      # that machine reads these two lines.
+      proxyImageName = "docker.io/library/nginx";
+      proxyImageTag = "1.29-alpine";
+      proxyImageRef = "${proxyImageName}:${proxyImageTag}";
+
       # The images of the compose deployment, rebuilt from this module and
       # from nixpkgs nginx. They stand in for the Dockerfile builds (which
       # would need a registry the sandbox does not have) without replacing
@@ -129,8 +137,8 @@
             config = { Entrypoint = [ "/bin/rvtestprovider" ]; };
           };
           proxy = pkgs.dockerTools.buildImage {
-            name = "docker.io/library/nginx";
-            tag = "1.29-alpine";
+            name = proxyImageName;
+            tag = proxyImageTag;
             copyToRoot = [
               (linkToBin "proxy-root" [ pkgs.nginx pkgs.curl ])
               # nginx.conf drops the workers to nobody; a root filesystem
@@ -512,7 +520,7 @@
                 pkgs.lib.concatStringsSep " " (
                   [
                     "RAINVECTOR_BIN=${(binary pkgs "rainvector")}/bin/rainvector"
-                    "SMOKE_PROXY_IMAGE=docker.io/library/nginx:1.29-alpine"
+                    "SMOKE_PROXY_IMAGE=${proxyImageRef}"
                   ]
                   ++ env
                   ++ [
@@ -539,7 +547,7 @@
               machine.succeed("podman volume create rainvector-cache-smoke_store")
               machine.succeed(
                 "podman run --rm --entrypoint sh -v rainvector-cache-smoke_store:/v "
-                + "docker.io/library/nginx:1.29-alpine -c 'mkdir -p /v && chown 10001:10001 /v'"
+                + "${proxyImageRef} -c 'mkdir -p /v && chown 10001:10001 /v'"
               )
               status, out = machine.execute("${runSmoke [ ]}")
               print(out)
