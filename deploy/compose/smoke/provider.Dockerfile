@@ -5,7 +5,7 @@
 # control and status endpoints through the port the overlay publishes; the
 # fixtures are not baked in either — the overlay mounts testdata/knmi at
 # /fixtures, so this image holds no weather of its own.
-FROM golang:1.27-alpine AS build
+FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download

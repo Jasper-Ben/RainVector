@@ -97,7 +97,7 @@ services:
     # Fully qualified and series-pinned: a runtime that refuses short names
     # pulls the same nginx, and "1" alone would float across a major line
     # whose changes nobody this host watches chose (DESIGN.md §11).
-    image: ${RAINVECTOR_PROXY_IMAGE:-docker.io/library/nginx:1.29-alpine}
+    image: ${RAINVECTOR_PROXY_IMAGE:-docker.io/library/nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de}
     # nginx reads its resolver from nowhere else, and the right one is the
     # nameserver this container itself was given: substitute it, then
     # start. The wrapper is the whole entrypoint; the flag keeps it in the

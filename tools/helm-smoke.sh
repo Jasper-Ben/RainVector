@@ -46,7 +46,7 @@
 #   RUNTIME_CMD                        the container CLI kind drives (podman)
 #   SUDO                               prefix for it, when it needs privilege
 #   CLUSTER                            kind cluster name (rainvector-helm-smoke)
-#   KIND_NODE_IMAGE                    node image (kindest/node:v1.37.0)
+#   KIND_NODE_IMAGE                    node image (kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5)
 #   SHELF_IMAGE / FRONT_IMAGE          the S3 endpoint and the TLS front door
 #   SMOKE_CACHE_IMAGE / SMOKE_PROVIDER_IMAGE / SMOKE_CLIENT_IMAGE
 #                                      image tags to use as already present,
@@ -78,9 +78,9 @@ KIND=${KIND_BIN:-kind}
 KUBECTL=${KUBECTL_BIN:-kubectl}
 HELM=${HELM_BIN:-helm}
 CLUSTER=${CLUSTER:-rainvector-helm-smoke}
-KIND_NODE_IMAGE=${KIND_NODE_IMAGE:-docker.io/kindest/node:v1.37.0}
-SHELF_IMAGE=${SHELF_IMAGE:-docker.io/rustfs/rustfs:latest}
-FRONT_IMAGE=${FRONT_IMAGE:-docker.io/library/nginx:1.29-alpine}
+KIND_NODE_IMAGE=${KIND_NODE_IMAGE:-docker.io/kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5}
+SHELF_IMAGE=${SHELF_IMAGE:-docker.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620}
+FRONT_IMAGE=${FRONT_IMAGE:-docker.io/library/nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de}
 # The fixture job uses curl's SigV4 support for both S3 and the RustFS IAM API.
 TOOL_IMAGE=${TOOL_IMAGE:-$FRONT_IMAGE}
 FRONT_PORT=${FRONT_PORT:-18443}
@@ -331,7 +331,7 @@ build_client_image() {
     # resolves. Scratch is what a cache is shipped in (deploy/compose/Dockerfile)
     # and what a release would use here; the shell is only this check's need.
     cat >"$WORK/client.Dockerfile" <<-'DOCKERFILE'
-		FROM golang:1.27-alpine AS build
+		FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 		WORKDIR /src
 		COPY go.mod go.sum ./
 		RUN go mod download
@@ -339,7 +339,7 @@ build_client_image() {
 		COPY internal ./internal
 		RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/rainvector ./cmd/rainvector
 
-		FROM alpine:3.22
+		FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 		COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 		COPY --from=build /out/rainvector /usr/local/bin/rainvector
 	ENTRYPOINT ["/usr/local/bin/rainvector"]

@@ -108,7 +108,7 @@ env_file() {
 # environment before compose reads it.
 SMOKE_CACHE_IMAGE=${SMOKE_CACHE_IMAGE:-localhost/rainvector-cache-smoke:local}
 SMOKE_PROVIDER_IMAGE=${SMOKE_PROVIDER_IMAGE:-localhost/rainvector-testprovider-smoke:local}
-SMOKE_PROXY_IMAGE=${SMOKE_PROXY_IMAGE:-docker.io/library/nginx:1.29-alpine}
+SMOKE_PROXY_IMAGE=${SMOKE_PROXY_IMAGE:-docker.io/library/nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de}
 
 compose() {
     env_file

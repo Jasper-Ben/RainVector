@@ -317,17 +317,16 @@ for arch in ${IMAGE_ARCHES[@]+"${IMAGE_ARCHES[@]}"}; do
     ref=$IMAGE_REF
     ((${#IMAGE_ARCHES[@]} > 1)) && ref=$IMAGE:$VERSION-$arch
     [[ $arch == "$HOSTARCH" ]] && host_ref=$ref
-    # Pull first, build second: the pull fixes the builder bytes at cut time
-    # for that architecture, and the digest it names becomes the reference
-    # the build — and every rebuild instruction — actually consumes. The tag
-    # alone drifts; a rebuild months later must not start from other bytes.
+    # The tag-plus-index digest pins the builder across platforms. Pulling it
+    # for each architecture yields the platform-specific digest below, which
+    # the build and provenance consume; tag movement cannot change the bytes.
     run_as "${RUNTIME[@]}" pull --platform "linux/$arch" \
-        docker.io/library/golang:1.27-alpine >/dev/null ||
+        docker.io/library/golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa >/dev/null ||
         die "could not pull the builder base for linux/$arch (foreign builds need qemu binfmt: apt install qemu-user-static)"
     base_digest=$(run_as "${RUNTIME[@]}" inspect --format '{{index .RepoDigests 0}}' \
-        docker.io/library/golang:1.27-alpine 2>/dev/null || true)
+        docker.io/library/golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa 2>/dev/null || true)
     [[ -n $base_digest ]] ||
-        die 'the runtime reported no digest for the builder base; a release may not build from a tag that can still drift'
+        die 'the runtime reported no digest for the pinned builder base; refusing a release without its platform digest'
     run_as "${RUNTIME[@]}" build --platform "linux/$arch" --timestamp "$build_epoch" \
         --build-arg "GO_BASE=$base_digest" \
         --build-arg "VERSION=$VERSION" --build-arg "REVISION=$COMMIT" \

@@ -529,7 +529,7 @@
               machine.succeed("podman volume create rainvector-cache-smoke_store")
               machine.succeed(
                 "podman run --rm --entrypoint sh -v rainvector-cache-smoke_store:/v "
-                + "docker.io/library/nginx:1.29-alpine -c 'mkdir -p /v && chown 10001:10001 /v'"
+                + "docker.io/library/nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de -c 'mkdir -p /v && chown 10001:10001 /v'"
               )
               status, out = machine.execute("${runSmoke [ ]}")
               print(out)

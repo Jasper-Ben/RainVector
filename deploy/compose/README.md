@@ -239,7 +239,7 @@ hand a file to a uid that is not one's own. Where `sudo` would otherwise reset
 `PATH`, `sudo env PATH="$PATH"` is what carries the shell's tools across, since
 `env` sets the variable after `sudo` has applied its own. Building the images
 also reaches the registry names in `compose.yaml`
-(`golang:1.27-alpine`, `nginx:1.29-alpine`), which is why the offline driver in
+(`golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa`, `nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de`), which is why the offline driver in
 the flake check passes `--no-build` and its own images instead.
 
 Where this page says `docker compose` it means the Compose front end of
@@ -326,10 +326,10 @@ object and each workload can be shown a different one.
   earlier is lost — the objects outlive the pointer that names them
   (DESIGN.md 4.4, ADR 0005).
 - What the images are made of: the workload image is built here from
-  `Dockerfile` on a `golang:1.27-alpine` builder and runs `FROM scratch`
+  `Dockerfile` on a `golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa` builder and runs `FROM scratch`
   with nothing but the binary and the CA bundle; the proxy is nginx
   (BSD-2-Clause), pinned to a series rather than floating over the whole
-  1.x line. For the one image this host does not build — the proxy — the
+  1.x line, pinned with its tag and digest. For the one image this host does not build — the proxy — the
   pin can be total: set `RAINVECTOR_PROXY_IMAGE` to an `@sha256:`-pinned
   name and compose runs exactly those bytes. The workload image is pinned
   by its source instead, since a digest cannot name what you build. The

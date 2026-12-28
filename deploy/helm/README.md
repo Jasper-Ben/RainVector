@@ -224,7 +224,7 @@ specifically, because that is the one it can hand a `sudo` prefix to; a rootless
 Podman that cannot create user namespaces is the `SUDO=sudo` case above, and
 where `sudo` resets `PATH`, the run wants `env PATH="$PATH"` in front of it.
 What no shell can install is the images. Kind fetches its node image
-(`docker.io/kindest/node:v1.37.0`), the run loads the RustFS and nginx images,
+(`docker.io/kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5`), the run loads the pinned RustFS and nginx images,
 and it builds the three workload images from this checkout. Where no registry is
 reachable, every one of them has to be there already and under the name the run
 will ask for: `KIND_NODE_IMAGE`, `SHELF_IMAGE` and `FRONT_IMAGE` (with

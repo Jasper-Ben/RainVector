@@ -377,7 +377,7 @@ is:
   suffix is `podman manifest create`/`manifest add` over the two. The
   timestamp keeps the image config (and digest) stable across rebuilds of
   unchanged bytes, and `GO_BASE` is why the Dockerfile takes its builder
-  as an argument: the tag `golang:1.27-alpine` drifts, and `PROVENANCE.md`
+  as an argument: `golang:1.27-alpine` is pinned by digest, and `PROVENANCE.md`
   names the digest this cut actually built from, per architecture.
 - Android: `tools/android-build.sh release` (under `nix develop
   .#android`) from the same source tag with the signing environment set;
@@ -397,9 +397,9 @@ What a release is built and checked against, and therefore what it claims:
 | CLI binaries | Linux on x86_64 or arm64; fully static (`CGO_ENABLED=0`), so no libc, no glibc version, no auxiliary files |
 | Building from source | Go 1.27 or newer; the module is pure Go |
 | Cache image | any OCI runtime, `linux/amd64` and `linux/arm64` (the release reference is an image index; each archive is one platform, named in its filename), run as uid 10001 with a writable store directory (the image declares the layout); no shell inside, so readiness is `/readyz` |
-| Compose deployment | a Compose-compatible runtime (Docker Compose or podman-compose are what the smokes drive); the nginx front image pinned to `1.29-alpine` |
+| Compose deployment | a Compose-compatible runtime (Docker Compose or podman-compose are what the smokes drive); the nginx front image pinned to `1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de` |
 | Helm chart | Helm 3.13 or newer (4.x is what the flake shell carries and tests); charts install without cluster-admin: no chart asks for cluster-scoped rights |
-| Kubernetes | validated against the v1.37 API schemas (`tools/helm-check.sh`); the cluster smoke runs `kindest/node:v1.37.0`; nothing newer is assumed and nothing older is promised |
+| Kubernetes | validated against the v1.37 API schemas (`tools/helm-check.sh`); the cluster smoke runs `kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5`; nothing newer is assumed and nothing older is promised |
 | Android app | `minSdk` 30; the Go bindings are cross-compiled from this source by the pinned toolchain (NDK r27), and the APK is signed by the one release key — installed from the GitHub Release, upgradable only under that key (see *Android release signing*) |
 | Weather | one fixed region (the Netherlands) from the KNMI Data Platform; direct access wants a personal key, cache mode needs only the cache's HTTPS address |
 
