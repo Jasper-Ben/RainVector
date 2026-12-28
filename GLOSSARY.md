@@ -33,8 +33,16 @@ The time range in which the traveler is willing to leave, including its earliest
 **Candidate departure**:
 A start time within the departure window selected for evaluation against the same timed route as the other candidates.
 
+**Answer time**:
+The instant an answer is given at, which every relative time in a request is measured from. It may be named explicitly to replay an answer, and it does not decide when the traveler leaves.
+_Avoid_: Wall clock, current time
+
 **Forecast snapshot**:
 A fixed version of a set of weather predictions. A provider correction creates a new snapshot; it does not change the snapshot used for an existing departure comparison.
+
+**Installed snapshot**:
+The forecast snapshot that an explicit weather refresh last put in place on a machine, which an evaluation naming no snapshot answers from. Being installed says nothing about how recent it is.
+_Avoid_: Latest snapshot, cached forecast
 
 **Forecast reference time**:
 The time from which the provider measures forecast lead times. It does not change when a snapshot is published or downloaded.
