@@ -71,6 +71,9 @@ The portion of travel time for which the available forecasts give a precipitatio
 **Domain mask**:
 The grid cells a forecast can actually speak for at a given time. A cell outside it is unknown for that time no matter what value the source stores there, which is not the same as the source marking a cell missing.
 
+**Longer-range forecast**:
+A numerical model forecast carrying the travel time beyond the nowcast horizon, at its own coarser interval and resolution. An answer states that interval rather than implying the nowcast's precision, and its own spatial bounds — not the nowcast's — decide whether it covers a position. Being older in reference time than the nowcast says nothing about whether it is current.
+
 **Rain depth**:
 The precipitation accumulated along the covered portion of a trip. It is not the amount of water that lands on the traveler.
 

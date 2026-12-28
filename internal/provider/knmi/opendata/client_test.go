@@ -29,7 +29,9 @@ func TestClientListsLooksUpAndDownloads(t *testing.T) {
 	apiRequests := 0
 	downloadAuthorizations := []string(nil)
 	var apiQueries []string
+	userAgents := map[string]int{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userAgents[r.Header.Get("User-Agent")]++
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/url"):
 			if got := r.Header.Get("Authorization"); got != key {
@@ -105,6 +107,17 @@ func TestClientListsLooksUpAndDownloads(t *testing.T) {
 	for i, authorization := range downloadAuthorizations {
 		if authorization != "" {
 			t.Errorf("download request %d carried Authorization %q; the key must stay on the API host", i, authorization)
+		}
+	}
+	// Every request names the client: KNMI's fair-use policy asks for a
+	// descriptive User-Agent on everything, the signed download included
+	// (https://developer.dataplatform.knmi.nl/fair-use).
+	if len(userAgents) != 1 {
+		t.Errorf("the client sent %d distinct User-Agent headers, want one: %v", len(userAgents), userAgents)
+	}
+	for agent := range userAgents {
+		if !strings.HasPrefix(agent, "RainVector/") || !strings.Contains(agent, "github.com/Jasper-Ben/RainVector") {
+			t.Errorf("User-Agent %q does not name this application and where it lives", agent)
 		}
 	}
 }

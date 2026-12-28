@@ -8,3 +8,6 @@ __pycache__/
 *.pyc
 
 .keystore
+
+# The probe binary `go build ./cmd/rvfeas` leaves in the tree root is an output.
+/rvfeas

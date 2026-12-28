@@ -1,11 +1,14 @@
-// Command rvfeas answers the feasibility questions of issue Jasper-Ben/RainVector#2:
-// can a pure-Go decoder read a real KNMI radar product correctly on a desktop
-// machine, and what does each forecast step actually cover?
+// Command rvfeas answers the feasibility questions of issues
+// Jasper-Ben/RainVector#2 and #47: can a pure-Go decoder read a real KNMI radar
+// product correctly on a desktop machine, what does each forecast step actually
+// cover, and can the same reader read the longer-range HARMONIE parameter files
+// without a C toolchain?
 //
 // The verification never trusts the decoder's own output: `compare` checks it
-// against a contract produced by h5py and PROJ, and `intervals` checks the
-// claimed period of every step against the separate accumulation product that
-// states its own span.
+// against a contract produced by h5py and PROJ, `intervals` checks the claimed
+// period of every radar step against the separate accumulation product that
+// states its own span, and `harmonie` checks a NetCDF-4 parameter file against
+// the contract tools/knmi_harmonie/harmonie.py writes from h5py and PROJ.
 package main
 
 import (
@@ -23,6 +26,7 @@ import (
 	"github.com/alecthomas/kong"
 
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
+	"github.com/Jasper-Ben/RainVector/internal/provider/knmi/opendata"
 	"github.com/Jasper-Ben/RainVector/internal/verify"
 )
 
@@ -35,6 +39,7 @@ var cli struct {
 	MeasureRasters  measureRastersCmd  `cmd:"" help:"Measure decoding every precipitation raster on Linux or Android."`
 	MeasureSnapshot measureSnapshotCmd `cmd:"" help:"Measure opening and sampling a published snapshot payload on Linux or Android."`
 	MeasureEncoding measureEncodingCmd `cmd:"" help:"Measure what a normalized forecast snapshot costs on a real KNMI pair."`
+	Harmonie        harmonieCmd        `cmd:"" help:"Read a KNMI HARMONIE Dutch-domain parameter file with the pure-Go reader."`
 }
 
 func main() {
@@ -51,7 +56,7 @@ func main() {
 
 type fetchCmd struct {
 	File    string `help:"File name in the dataset, e.g. RAD_NL25_RAC_FM_202612200040.h5." required:""`
-	Dataset string `help:"KNMI Open Data dataset." default:"radar_forecast" enum:"radar_forecast,nl_rdr_data_rtcor_5m"`
+	Dataset string `help:"KNMI Open Data dataset." default:"radar_forecast" enum:"radar_forecast,nl_rdr_data_rtcor_5m,uwcw-ha-det-nl-s1"`
 	Version string `help:"Dataset version." default:"2.0"`
 	Out     string `help:"Directory to write the file into." default:"testdata/knmi" type:"path"`
 	APIKey  string `help:"KNMI Open Data API key." env:"KNMI_OPEN_DATA_API_KEY"`
@@ -71,6 +76,9 @@ func (cmd *fetchCmd) Run() error {
 		return err
 	}
 	request.Header.Set("Authorization", cmd.APIKey)
+	// The platform asks every client to say who it is, the feasibility spike's
+	// own downloads included (https://developer.dataplatform.knmi.nl/fair-use).
+	request.Header.Set("User-Agent", opendata.UserAgent())
 	response, err := client.Do(request)
 	if err != nil {
 		return apiFailure(cmd.File, err)
@@ -95,8 +103,16 @@ func (cmd *fetchCmd) Run() error {
 		return fmt.Errorf("the download URL for %s: %w", cmd.File, err)
 	}
 	// A signed link may legitimately hand off to a content delivery host, but
-	// never over plaintext, where its temporary credential would be visible.
-	download, err := (&http.Client{Timeout: 2 * time.Minute, CheckRedirect: stayOnHTTPS}).Get(link.TemporaryDownloadURL)
+	// never over plaintext, where its temporary credential would be visible. The
+	// platform asks every request to identify the application that makes it, the
+	// signed transfer included (https://developer.dataplatform.knmi.nl/fair-use);
+	// the API key stays off this request, because the link itself is the credential.
+	downloadRequest, err := http.NewRequest(http.MethodGet, link.TemporaryDownloadURL, nil)
+	if err != nil {
+		return fmt.Errorf("download %s: %w", cmd.File, err)
+	}
+	downloadRequest.Header.Set("User-Agent", opendata.UserAgent())
+	download, err := (&http.Client{Timeout: 2 * time.Minute, CheckRedirect: stayOnHTTPS}).Do(downloadRequest)
 	if err != nil {
 		return fmt.Errorf("download %s: %s", cmd.File, transportReason(err))
 	}
@@ -129,11 +145,21 @@ func (cmd *fetchCmd) Run() error {
 	}
 	fmt.Printf("downloaded %s (%d bytes)\n", target, written)
 
-	product, err := knmi.Open(target)
-	if err != nil {
-		return fmt.Errorf("the downloaded file does not decode: %w", err)
+	if cmd.Dataset == harmonieDataset {
+		// A HARMONIE parameter file is a different product with a different
+		// reader: what "decoded" means for it is what `rvfeas harmonie` states.
+		built, err := buildHarmonie(target, "", harmonieProvider, cmd.Dataset, cmd.Version, false)
+		if err != nil {
+			return fmt.Errorf("the downloaded file does not decode: %w", err)
+		}
+		reportHarmonie(built)
+	} else {
+		product, err := knmi.Open(target)
+		if err != nil {
+			return fmt.Errorf("the downloaded file does not decode: %w", err)
+		}
+		report(product, os.Stdout)
 	}
-	report(product, os.Stdout)
 	// The files carry no licence or attribution text of their own; usage terms
 	// come from the catalogue record the download came from.
 	fmt.Printf("usage terms: %s (KNMI Open Data catalogue record)\n", catalogueRecordURL(cmd.Dataset, cmd.Version))

@@ -27,6 +27,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Jasper-Ben/RainVector/internal/version"
 )
 
 // DefaultAPIURL is the only KNMI endpoint a client built without one talks to.
@@ -517,12 +519,28 @@ func sleepContext(ctx context.Context, wait time.Duration) error {
 	}
 }
 
+// UserAgent identifies this client to the platform. KNMI's fair-use policy asks
+// every client to send a descriptive User-Agent naming the application and a way
+// to reach whoever wrote it
+// (https://developer.dataplatform.knmi.nl/fair-use); the project repository is
+// that way, and stays true longer than any one person's address would. The
+// version stamp lets a support conversation name the build that knocked, and an
+// unstamped development build says so honestly.
+func UserAgent() string {
+	stamp := version.Version
+	if stamp == "" {
+		stamp = "dev"
+	}
+	return "RainVector/" + stamp + " (+https://github.com/Jasper-Ben/RainVector)"
+}
+
 func newRequest(ctx context.Context, endpoint, key string) *http.Request {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		// Every endpoint here is built by this package from URL pieces.
 		panic("opendata: refused to build a request for " + endpoint + ": " + err.Error())
 	}
+	request.Header.Set("User-Agent", UserAgent())
 	if key != "" {
 		request.Header.Set("Authorization", key)
 	}

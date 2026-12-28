@@ -1,0 +1,166 @@
+{
+ "schema": "rainvector-harmonie-semantics/v2",
+ "run": "2026-12-28T09:00:00Z",
+ "grid": {
+  "rows": 390,
+  "columns": 390,
+  "spatialExtent": {
+   "accumulation": [
+    390,
+    390
+   ],
+   "rate": [
+    390,
+    390
+   ],
+   "rainfall": [
+    390,
+    390
+   ],
+   "solid": [
+    390,
+    390
+   ]
+  },
+  "latitudeBand": {
+   "what": "every longitude of the rows whose latitude lies between these two",
+   "latitudeFrom": 50.7,
+   "latitudeTo": 53.7,
+   "firstRow": 95,
+   "lastRow": 261,
+   "rows": 167,
+   "columns": 390
+  }
+ },
+ "aligned": {
+  "sameReferenceTime": true,
+  "sameGrid": true,
+  "sameValidTimes": true,
+  "steps": 60,
+  "variables": {
+   "accumulation": "total-precipitation-accumulation-01h-gl",
+   "rate": "total-precipitation-rate-gl",
+   "rainfall": "rainfall-accumulation-01h-gl",
+   "solid": "solid-precipitation-accumulation-01h-gl"
+  }
+ },
+ "interval": {
+  "accumulation": {
+   "longName": "Total precipitation (accumulation past 01 hr) at ground level",
+   "units": "mm",
+   "timeWindow": "01h"
+  },
+  "rate": {
+   "longName": "Total precipitation rate at ground level",
+   "units": "mm.h-1",
+   "timeWindow": "instant"
+  },
+  "laggedCorrelation": {
+   "-2": {
+    "cells": 732571,
+    "pearson": 0.39154321110674833
+   },
+   "-1": {
+    "cells": 883192,
+    "pearson": 0.6799297215854195
+   },
+   "0": {
+    "cells": 904904,
+    "pearson": 0.6949862315512396
+   },
+   "1": {
+    "cells": 754140,
+    "pearson": 0.39390868822235253
+   },
+   "2": {
+    "cells": 691346,
+    "pearson": 0.25921269694126675
+   }
+  },
+  "rmsOnIdenticalStepsAndCells": {
+   "hour ends at the label": {
+    "firstStep": 1,
+    "lastStep": 58,
+    "steps": 58,
+    "cells": 563181,
+    "rmseMm": 0.4699621190304057
+   },
+   "hour starts at the label": {
+    "firstStep": 1,
+    "lastStep": 58,
+    "steps": 58,
+    "cells": 563181,
+    "rmseMm": 0.7615051312635626
+   }
+  },
+  "validTimes": {
+   "first": "2026-12-28T10:00:00Z",
+   "last": "2026-12-30T21:00:00Z",
+   "reference": "2026-12-28T09:00:00Z"
+  }
+ },
+ "wetFractions": {
+  "0.0mm": {
+   "rule": "greater than",
+   "cellHourShare": 0.7033791391575823,
+   "meanHourShare": 0.7033791391575822,
+   "lowestHourShare": 0.49849531705819133,
+   "highestHourShare": 0.9873483801627514
+  },
+  "0.05mm": {
+   "rule": "at least",
+   "cellHourShare": 0.3211233942371667,
+   "meanHourShare": 0.3211233942371667,
+   "lowestHourShare": 0.06700445263319516,
+   "highestHourShare": 0.7406110855212652
+  },
+  "0.1mm": {
+   "rule": "at least",
+   "cellHourShare": 0.2671047648293157,
+   "meanHourShare": 0.2671047648293158,
+   "lowestHourShare": 0.03146015660985721,
+   "highestHourShare": 0.7069553201289728
+  },
+  "0.5mm": {
+   "rule": "at least",
+   "cellHourShare": 0.1253255028404729,
+   "meanHourShare": 0.1253255028404729,
+   "lowestHourShare": 0.0004452633195148165,
+   "highestHourShare": 0.4704130201136189
+  }
+ },
+ "fillValues": {
+  "accumulation": {
+   "variable": "total-precipitation-accumulation-01h-gl",
+   "cells": 9126000,
+   "holdingNaN": 0,
+   "declaredFill": "NaN"
+  },
+  "rate": {
+   "variable": "total-precipitation-rate-gl",
+   "cells": 9126000,
+   "holdingNaN": 0,
+   "declaredFill": "NaN"
+  },
+  "rainfall": {
+   "variable": "rainfall-accumulation-01h-gl",
+   "cells": 9126000,
+   "holdingNaN": 0,
+   "declaredFill": "NaN"
+  },
+  "solid": {
+   "variable": "solid-precipitation-accumulation-01h-gl",
+   "cells": 9126000,
+   "holdingNaN": 0,
+   "declaredFill": "NaN"
+  }
+ },
+ "identity": {
+  "totalMinusLiquidPlusFrozen": {
+   "cells": 3907800,
+   "largestDifferenceMm": 0.0029296875,
+   "cellsDifferingByMoreThan1e-6": 1241
+  },
+  "note": "the liquid and frozen variables of the same run and hour added together and compared with the total, over the rows of the latitude band; the largest difference is a few thousandths of a millimetre on a scale of millimetres, and the product states no rounding rule, so the cause is measured rather than attributed"
+ }
+}
