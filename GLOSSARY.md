@@ -66,7 +66,7 @@ The one immutable file that holds a forecast snapshot: its samples, grid, domain
 What a cache keeps for one forecast region naming which payload is current. A client asks it whether anything changed, and asks the payload whether it is what it claimed to be, in that order.
 
 **Coverage**:
-The portion of travel time for which the forecast gives a precipitation rate at the traveler's predicted position and time. A known zero rate is covered; missing data and cells the domain mask excludes are not. A nowcast's first step reports rain measured in the minutes before its reference time rather than predicted, and it counts as coverage: measured rain is evidence about that trip. An answer states both spans, the one the snapshot predicts and the one it measured, so coverage and forecast validity stay different claims about different minutes.
+The portion of travel time for which the available forecasts give a precipitation rate at the traveler's predicted position and time. A known zero rate is covered; missing data and cells the domain mask excludes are not. A nowcast's first step reports rain measured in the minutes before its reference time rather than predicted, and it counts as coverage: measured rain is evidence about that trip. An answer states both spans, the one the snapshot predicts and the one it measured, so coverage and forecast validity stay different claims about different minutes.
 
 **Domain mask**:
 The grid cells a forecast can actually speak for at a given time. A cell outside it is unknown for that time no matter what value the source stores there, which is not the same as the source marking a cell missing.
@@ -81,7 +81,7 @@ Travel time spent at or above the wet threshold on the covered portion of a trip
 The highest predicted precipitation rate encountered on the covered portion of a trip.
 
 **Departure recommendation**:
-A candidate departure selected from a comparison for which the forecast covers the entire trip. It is not a promise of a dry trip.
+A candidate departure selected from a comparison for which the available forecasts together cover the entire trip. It is not a promise of a dry trip.
 
 **Trip timeline**:
 The trip split into the longest runs of travel time one evaluation can answer for, each run in one state — dry, wet, below the wet threshold, or unanswered — naming the rain depth, peak rate and distance range of those minutes. The time it answers for is the trip's coverage, so a timeline and a summary of the same trip cannot disagree; an unanswered run states an absence of evidence, not dry weather.
