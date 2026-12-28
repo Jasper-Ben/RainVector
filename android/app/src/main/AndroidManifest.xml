@@ -15,6 +15,8 @@ criterion 2), and no other user action ever touches the network (ADR 0001).
          refreshing, not by shipping weather through Google (DESIGN.md 7.1). -->
     <application
         android:label="RainVector"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:usesCleartextTraffic="false"
