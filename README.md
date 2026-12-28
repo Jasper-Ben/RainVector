@@ -186,9 +186,20 @@ newer toolchain, without reimplementing the checks:
 bash tools/check.sh
 ```
 
-There is deliberately no CI workflow for the checks above: both commands are
-the whole contract, and no hosted runner decides whether this repository's
-tests passed.
+The same checks also run on a hosted runner as an advisory workflow:
+[checks](.github/workflows/checks.yml) invokes the flake's check entry points
+by name — `checks.<system>.go`, `checks.<system>.chart`, and, on a runner
+that has the hypervisor the flake asks for, `checks.<system>.compose-smoke`
+— under read-only repository permissions and with only the committed
+fixtures, so it needs no credential a maintainer must provision, keeps no
+second test implementation for GitHub, and reports the outcomes the local
+driver gives (a runner without that hypervisor says it refuses that check,
+rather than quietly skipping it). Advisory by construction: it belongs in no
+branch protection, and no merge, deployment or release decision waits for
+it. The contract stays the commands above, run where the work is done;
+[`internal/cipolicy/`](internal/cipolicy/) pins the workflow's own policy —
+advisory triggers, read-only permissions, and no checks but the flake's — so
+it cannot drift into a gate or a second suite.
 
 Releases are the one thing a runner does run, because publishing is exactly
 the work a clean, auditable machine is for: a maintainer starts

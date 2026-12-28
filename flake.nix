@@ -11,15 +11,17 @@
 
       # The Go module as a clean source tree: the module files, the package
       # sources, the committed fixtures the tests read, the script that
-      # runs the checks, and the deployment a check of this repository must
-      # be able to start. Nothing else reaches the build, so a green run
-      # cannot depend on a file that a fresh clone would not have. New
-      # top-level Go source directories have to be added here.
+      # runs the checks, the deployment a check of this repository must
+      # be able to start, and the advisory workflow whose policy a Go test
+      # pins. Nothing else reaches the build, so a green run cannot depend
+      # on a file that a fresh clone would not have. New top-level Go source
+      # directories have to be added here.
       moduleSource =
         pkgs:
         pkgs.lib.fileset.toSource {
           root = ./.;
           fileset = pkgs.lib.fileset.unions [
+            ./.github/workflows/checks.yml
             ./go.mod
             ./go.sum
             ./cmd
@@ -45,7 +47,7 @@
         # Module dependencies fetched from the public Go module proxy, named
         # by go.mod and go.sum. Replace with the hash nix reports after a
         # dependency change.
-        vendorHash = "sha256-aKIh4tT7UyrXERpJKp31qDhi4XSIiHuvC1QxJsbf7DM=";
+        vendorHash = "sha256-9KM0ALdhNPNVbxhJ4h6w93ifhC3BjhIJFvXB+ZuKMiY=";
         # The calculation core and the HDF5 reader are pure Go, so no C
         # toolchain takes part in the result.
         env.CGO_ENABLED = 0;

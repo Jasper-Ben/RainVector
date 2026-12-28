@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: MIT
+#
+# Advisory hosted checks (issue #23). This workflow invokes the same pinned
+# flake check entry points a local contributor runs — the checks of
+# `nix flake check`, built here by name — and nothing else: no second test
+# implementation for GitHub, no credentials, no provider access, only the
+# committed fixtures. It mirrors the local driver's outcomes; it is not a
+# gate. Never add it to branch protection, and never put a deployment or
+# release decision on it. The contract remains `nix flake check` at the
+# contributor's own keyboard (README, "Development").
+
+name: Checks (advisory)
+
+"on":
+  pull_request:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+# An advisory run only ever speaks for the newest state of a branch or pull
+# request; a superseded run's verdict is noise, so it stops.
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# Nothing in this workflow gets a token of any kind.
+permissions: {}
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # The same pinned installer the release workflow already uses; the
+      # pinned flake input, not this runner's software, decides the toolchain.
+      - uses: cachix/install-nix-action@v31
+      - name: Name the machine and the pinned input
+        run: |
+          set -euo pipefail
+          system=$(nix eval --raw --impure --expr 'builtins.currentSystem')
+          echo "RV_SYSTEM=$system" >>"$GITHUB_ENV"
+          {
+              echo '## Flake checks (advisory)'
+              echo
+              echo "- nix: $(nix --version)"
+              echo "- system: $system"
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Go module check (build, vet, gofmt, tests)
+        run: |
+          set -euo pipefail
+          nix build --no-link --no-write-lock-file --print-build-logs \
+              ".#checks.$RV_SYSTEM.go"
+          echo "- checks.$RV_SYSTEM.go: passed" >>"$GITHUB_STEP_SUMMARY"
+      - name: Helm chart check (lint, render, schema)
+        run: |
+          set -euo pipefail
+          nix build --no-link --no-write-lock-file --print-build-logs \
+              ".#checks.$RV_SYSTEM.chart"
+          echo "- checks.$RV_SYSTEM.chart: passed" >>"$GITHUB_STEP_SUMMARY"
+      # The compose deployment smoke runs in a NixOS virtual machine, which
+      # the flake gates behind the kvm and nixos-test builder features —
+      # `nix flake check` refuses it on a machine that lacks them, and this
+      # step refuses it under the same condition rather than pretending to a
+      # result a hypervisor-less machine cannot give.
+      - name: Compose deployment smoke
+        run: |
+          set -euo pipefail
+          features=$(nix show-config | sed -n 's/^system-features = //p')
+          if [[ " $features " == *" kvm "* && " $features " == *" nixos-test "* && -r /dev/kvm && -w /dev/kvm ]]; then
+              nix build --no-link --no-write-lock-file --print-build-logs \
+                  ".#checks.$RV_SYSTEM.compose-smoke"
+              echo "- checks.$RV_SYSTEM.compose-smoke: passed" >>"$GITHUB_STEP_SUMMARY"
+          else
+              echo "- checks.$RV_SYSTEM.compose-smoke: not run here — no kvm hypervisor; the local driver refuses this check for the same reason" >>"$GITHUB_STEP_SUMMARY"
+              echo "::notice::compose-smoke did not run: the builder lacks the kvm feature the flake requires"
+          fi
