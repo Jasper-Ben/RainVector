@@ -96,15 +96,22 @@ fails the cut).
 
 ## What is verified before distribution
 
-The cut does not ship on a build alone. With the release binary and the
-release image in hand it runs the workflows those artifacts support:
+The cut does not ship on a build alone. Before anything is built from the
+source, the source itself is proved: `bash tools/check.sh` — the entry
+point `nix flake check` and the advisory workflow run — builds, vets,
+format-checks and tests every package, and a failing test fails the cut
+wherever it was started from; the advisory verdict on a commit is advice,
+never a premise of the release. Then, with the release binary and the
+release image in hand, the cut runs the workflows those artifacts support:
 
-1. **CLI workflows** — the release binary answers `--version` with the tag
+1. **The module** — build, vet, gofmt and `go test` for every package,
+   recorded on the sheet as `tools/check.sh`.
+2. **CLI workflows** — the release binary answers `--version` with the tag
    and commit, refreshes a forecast from the controlled provider (the
    committed fixtures, a fictional key), and then evaluates a trip and
    compares a departure window from what that refresh installed. Offline
    evaluation needs no network, so this half also proves it stays that way.
-2. **The Compose cache workflow** — `tools/compose-smoke.sh` drives the
+3. **The Compose cache workflow** — `tools/compose-smoke.sh` drives the
    deployment of `deploy/compose/` with `RAINVECTOR_CACHE_IMAGE` pointed at
    the release image, on the same runtime that built it: retrieval through
    the TLS front door, publication through the controlled provider, an
@@ -114,14 +121,14 @@ release image in hand it runs the workflows those artifacts support:
    no registry, so the cache image is a Nix-built substitute standing in
    for the Dockerfile build — the same compose file, proxy configuration,
    store volumes and binaries, not the same image bytes.
-3. **The chart** — `tools/helm-check.sh` lints it, renders the deployment
+4. **The chart** — `tools/helm-check.sh` lints it, renders the deployment
    shapes, and asserts the refusals. Where a `kind` cluster can be
    driven, the full Kubernetes smoke (`tools/helm-smoke.sh`) runs against
    the release image and the packaged `.tgz` — the package, not the chart
    directory, is what gets installed. The cut runs this automatically
    when `kind` is reachable; `RELEASE_VERIFY_K8S=0` declines it and the
    final sheet says so.
-4. **The APK** (hosted cuts) — the built APK is re-read, not trusted:
+5. **The APK** (hosted cuts) — the built APK is re-read, not trusted:
    `tools/android-verify-apk.sh` confirms it carries a valid signature,
    that the signing certificate's SHA-256 is the fingerprint configured
    independently of the keystore, that the package identity is
@@ -141,7 +148,7 @@ the tag, builds and verifies in two jobs, and publishes in a third:
 | Step | What it does, and refuses |
 | --- | --- |
 | `prove` | Calculates the version, creates an annotated tag without overwriting an existing tag, and proves it names the selected commit on `develop`. |
-| `release` | `tools/release.sh` with `RELEASE_IMAGE_ARCHES="amd64 arm64"`: the CLI for both platforms, the cache image for both platforms (the foreign half under qemu), the chart, the records — verified by the CLI workflows and the Compose smoke before any artifact leaves the job. |
+| `release` | `tools/release.sh` with `RELEASE_IMAGE_ARCHES="amd64 arm64"`: the module's own checks first, then the CLI for both platforms, the cache image for both platforms (the foreign half under qemu), the chart, the records — verified by the CLI workflows and the Compose smoke before any artifact leaves the job. |
 | `android` | `tools/android-build.sh release` from the tagged source: the APK signed with the one release key, then verified — signature, certificate fingerprint, package identity and both version fields — before its bytes leave the job. Missing signing secrets fail the job; the release is never downgraded to a debug or unsigned APK. |
 | `publish` | registries first — the image index and the chart to GHCR, each decided by digest: identical bytes already published are skipped, different bytes abort the job — then build attestations for every asset and the image (a missing attestation therefore fails a rerun *before* publication, not after), and only then the GitHub Release, created last because creation is what marks the version published. Nothing is downloadable until what the chart renders is already in place. |
 

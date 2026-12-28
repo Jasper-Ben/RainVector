@@ -167,6 +167,15 @@ fi
 VERSION=${TAG#v}
 say "Releasing $TAG from commit $COMMIT"
 
+say 'Checking the module'
+# The source earns its stamp here, before anything is built from it: the
+# same entry point `nix flake check` and the advisory workflow run, called
+# as the script it is, not re-implemented here. The advisory verdict on
+# develop is advice — a release must never lean on it, and equally must
+# never cut a commit whose own tests it has not watched pass.
+bash tools/check.sh
+verified+=('build, vet, formatting and tests of every package in the module (tools/check.sh)')
+
 # --- the artifacts ------------------------------------------------------------
 
 OUT=$DIST/rainvector-$VERSION

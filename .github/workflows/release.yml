@@ -122,9 +122,10 @@ jobs:
           sudo podman system migrate
       - name: Cut and verify the release
         # tools/release.sh with the flake's pinned tools: same version rule,
-        # same artifacts, same smokes (Compose and the chart's own check; the
-        # Kubernetes smoke declines here for want of a cluster driver and
-        # says so on the sheet). It runs rootful — the documented posture for
+        # same checks (the module's own, through tools/check.sh), same
+        # artifacts, same smokes — Compose, the chart's check, and the
+        # Kubernetes smoke, whose cluster driver the runner's kind supplies.
+        # It runs rootful — the documented posture for
         # a runtime that wants privilege (docs/releasing.md keeps the local
         # rootless-Podman route alive the same way). The cut refuses a dirty
         # tree, stamps every artifact with this tag and commit, and scans the

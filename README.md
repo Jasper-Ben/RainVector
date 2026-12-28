@@ -205,7 +205,8 @@ Releases are the one thing a runner does run, because publishing is exactly
 the work a clean, auditable machine is for: a maintainer starts
 [the release workflow](.github/workflows/release.yml), which calculates and
 creates the GitVersion tag, then runs the same cut the maintainer can run locally
-(`nix develop .#deploy --command bash tools/release.sh` — it computes the
+(`nix develop .#deploy --command bash tools/release.sh` — it runs the
+module's own checks over the source first, computes the
 next version from the `+semver:` directives the commit messages already
 carry, stamps that one number into the CLI binaries for both platforms, the
 multi-platform cache image, the packaged chart and the signed Android APK,
