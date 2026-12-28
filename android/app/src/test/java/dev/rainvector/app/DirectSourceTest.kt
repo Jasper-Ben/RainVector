@@ -58,7 +58,7 @@ class DirectSourceTest {
             assertFalse("a provider refresh carries no cache credential", request.has("password"))
             val blocked = request.getJSONArray("blockHosts")
             assertTrue("the refresh names the device's own RainVector service as unreachable",
-                (0 until blocked.length()).any { blocked.getString(it) == "cache.rainvector.org" })
+                (0 until blocked.length()).any { blocked.getString(it) == "cache.rainvector.fancydomain.eu" })
             assertTrue("the vault was asked for the key at the moment of the call",
                 secrets.calls.contains("apiKey(${SettingsStore.DIRECT_BASE})"))
         }

@@ -309,7 +309,7 @@ class TripViewModelTest {
             val done = model.state.value.refresh as RefreshState.Done
             assertEquals("failed", done.status)
             assertTrue(refreshLine(done).contains("nothing answered"))
-            assertTrue(fake.calls.any { it.startsWith("refresh") && it.contains("https://cache.rainvector.org") })
+            assertTrue(fake.calls.any { it.startsWith("refresh") && it.contains("https://cache.rainvector.fancydomain.eu") })
         }
     }
 
@@ -900,7 +900,7 @@ class TripViewModelTest {
             assertTrue("the vault credential is offered with it",
                 asked[0].contains("\"user\":\"cyclist\"") && asked[0].contains("\"password\":\"rain-gates\""))
             assertFalse("the hosted address appears in no call of a self-hosted session",
-                fake.calls.any { it.contains("cache.rainvector.org") })
+                fake.calls.any { it.contains("cache.rainvector.fancydomain.eu") })
         }
     }
 
@@ -919,7 +919,7 @@ class TripViewModelTest {
                 model.state.value.source == WeatherSource.SelfHosted(privateCanonical))
             assertTrue("the status after the failure asks the same source",
                 fake.calls.filter { it.startsWith("status(") }.all { it.contains(privateCanonical) })
-            assertFalse(fake.calls.any { it.contains("cache.rainvector.org") })
+            assertFalse(fake.calls.any { it.contains("cache.rainvector.fancydomain.eu") })
         }
     }
 
@@ -1058,9 +1058,9 @@ class TripViewModelTest {
         viewModel(fake, gate, Secrets()) { model, _ ->
             model.startCacheSetup()
             for (spelling in listOf(
-                "https://cache.rainvector.org/",
-                "https://cache.rainvector.org:443/",
-                "https://cache.rainvector.org:0443/",
+                "https://cache.rainvector.fancydomain.eu/",
+                "https://cache.rainvector.fancydomain.eu:443/",
+                "https://cache.rainvector.fancydomain.eu:0443/",
             )) {
                 fake.validate = """{"ok":true,"canonical":"$spelling"}"""
                 model.savePrivateSource()
@@ -1078,10 +1078,10 @@ class TripViewModelTest {
     @Test
     fun `testing the hosted address from the editor asks nothing of it`() {
         val fake = Fake()
-        fake.validate = """{"ok":true,"canonical":"https://cache.rainvector.org:0443/"}"""
+        fake.validate = """{"ok":true,"canonical":"https://cache.rainvector.fancydomain.eu:0443/"}"""
         viewModel(fake, Gate(hostedConfirmed = true), Secrets()) { model, _ ->
             model.startCacheSetup()
-            model.setDraftBase("https://cache.rainvector.org")
+            model.setDraftBase("https://cache.rainvector.fancydomain.eu")
             runCurrent()
             model.testConnection()
             runCurrent()

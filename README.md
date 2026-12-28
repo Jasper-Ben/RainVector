@@ -124,7 +124,7 @@ RainVector evaluates existing routes. It does not choose roads, reroute trips, o
 
 Route import, storage, and evaluation stay on the device. Refreshing weather is a separate, explicit action: clients download a fixed regional forecast, not weather queries based on the route or departure window. Cached forecasts can be evaluated offline. No RainVector account or Google Play Services is required by the design.
 
-- **Hosted cache:** Use RainVector's public forecast distribution endpoint. No such service exists yet; the client half of the protocol is what `--cache` speaks.
+- **Hosted cache:** RainVector's planned public forecast distribution endpoint is `https://cache.rainvector.fancydomain.eu`. The service is not running yet; the client half of the protocol is what `--cache` speaks.
 - **Self-hosted cache:** Use your own HTTPS endpoint. [`deploy/compose/`](deploy/compose/) runs the whole thing — the cache, its ingestion loop and a TLS-terminating proxy with optional Basic Auth — as three containers on one host; [`deploy/helm/`](deploy/helm/) runs the same two workloads as pods behind an Ingress. Either shape keeps its forecasts in either store: a directory on a volume, or a bucket on an S3-compatible endpoint (ADR 0003 keeps the two questions apart, and the single writer is a lease inside the store rather than anything the platform offers). See either README for what to fill in before the first start.
 - **Direct access:** Use a personal KNMI API key without contacting RainVector infrastructure. Public availability depends on KNMI confirming this use and viable on-device decoding. This is the path `refresh` takes when `--cache` is absent, and it is the only one that has run against a live provider.
 

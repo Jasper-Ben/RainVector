@@ -2,6 +2,7 @@
 package dev.rainvector.app
 
 import android.content.Context
+import android.content.SharedPreferences
 
 /**
  * The decisions that say which weather source this device may speak to.
@@ -16,12 +17,23 @@ import android.content.Context
  * store in SecretStore.kt, and what this file can say about them is only
  * which address they belong to (issue #1 story 42).
  */
-class SettingsStore(context: Context) : ConfirmationGate {
-    private val prefs = context.getSharedPreferences("rainvector", Context.MODE_PRIVATE)
+class SettingsStore internal constructor(private val prefs: SharedPreferences) : ConfirmationGate {
+    constructor(context: Context) : this(context.getSharedPreferences("rainvector", Context.MODE_PRIVATE))
+
+    init {
+        // The old boolean did not record which address was confirmed. It
+        // cannot authorize this address, or any future replacement.
+        if (prefs.contains("hosted_confirmed")) prefs.edit().remove("hosted_confirmed").apply()
+    }
 
     override var hostedConfirmed: Boolean
-        get() = prefs.getBoolean("hosted_confirmed", false)
-        set(value) = prefs.edit().putBoolean("hosted_confirmed", value).apply()
+        get() = prefs.getString("hosted_confirmed_base", null) == HOSTED_BASE
+        set(value) {
+            val edit = prefs.edit()
+            if (value) edit.putString("hosted_confirmed_base", HOSTED_BASE)
+            else edit.remove("hosted_confirmed_base")
+            edit.apply()
+        }
 
     override var sourceKind: String
         get() = prefs.getString("source_kind", KIND_HOSTED) ?: KIND_HOSTED
@@ -49,7 +61,7 @@ class SettingsStore(context: Context) : ConfirmationGate {
         // confirmed; a self-hosted cache is configured, not built in (#17) —
         // the confirmation screen shows exactly this string, so what the
         // app may contact is what the traveler was shown.
-        const val HOSTED_BASE = "https://cache.rainvector.org"
+        const val HOSTED_BASE = "https://cache.rainvector.fancydomain.eu"
     }
 }
 
