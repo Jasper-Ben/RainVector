@@ -187,19 +187,19 @@ bash tools/check.sh
 ```
 
 The same checks also run on a hosted runner as an advisory workflow:
-[checks](.github/workflows/checks.yml) invokes the flake's check entry points
-by name — `checks.<system>.go`, `checks.<system>.chart`, and, on a runner
-that has the hypervisor the flake asks for, `checks.<system>.compose-smoke`
-— under read-only repository permissions and with only the committed
-fixtures, so it needs no credential a maintainer must provision, keeps no
-second test implementation for GitHub, and reports the outcomes the local
-driver gives (a runner without that hypervisor says it refuses that check,
-rather than quietly skipping it). Advisory by construction: it belongs in no
-branch protection, and no merge, deployment or release decision waits for
-it. The contract stays the commands above, run where the work is done;
-[`internal/cipolicy/`](internal/cipolicy/) pins the workflow's own policy —
-advisory triggers, read-only permissions, and no checks but the flake's — so
-it cannot drift into a gate or a second suite.
+[checks](.github/workflows/checks.yml) runs `nix flake check` itself, against
+the flake's pinned input, under read-only repository permissions and with
+only the committed fixtures. It needs no credential a maintainer must
+provision and keeps no second test implementation for GitHub; its verdicts
+are the local driver's, down to stating the same refusal for a check the
+machine cannot run (the Compose deployment smoke asks for a kvm builder,
+which hosted x86_64 runners offer through the installer's KVM support).
+Advisory by construction: it belongs in no branch protection, and no merge,
+deployment or release decision waits for it. The contract stays the commands
+above, run where the work is done; [`internal/cipolicy/`](internal/cipolicy/)
+pins the workflow's own policy — advisory triggers, read-only permissions,
+the pinned lockfile, and no checks but the flake's — so it cannot drift into
+a gate or a second suite.
 
 Releases are the one thing a runner does run, because publishing is exactly
 the work a clean, auditable machine is for: a maintainer starts

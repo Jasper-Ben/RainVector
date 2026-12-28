@@ -230,6 +230,9 @@ func TestChecksWorkflowRunsTheFlakeChecks(t *testing.T) {
 				if nixBuild.MatchString(body) && !strings.Contains(body, "#checks.") {
 					t.Errorf("a step of job %q runs a nix build that names no checks.* derivation; run a flake check entry point, not an ad-hoc build", name)
 				}
+				if (nixBuild.MatchString(body) || nixFlakeCheck.MatchString(body)) && !strings.Contains(body, "--no-update-lock-file") {
+					t.Errorf("a step of job %q resolves the flake without --no-update-lock-file; an uncommitted lock resolution must never be what CI tested", name)
+				}
 				if nixBuild.MatchString(body) || nixFlakeCheck.MatchString(body) {
 					invokedFlakeEntry = true
 				}

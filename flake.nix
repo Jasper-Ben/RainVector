@@ -502,10 +502,18 @@
               # the runs is the store file and the few variables that store reads,
               # so the pair is a list of assignments over a shared command rather
               # than two commands kept alike by hand.
+              # The proxy override names the image `podman load` installed
+              # above, tag only: the digest default belongs to a machine with
+              # a registry to ask, and this virtual machine has no network to
+              # reach one. What runs here is pinned because Nix built it, not
+              # because a digest could be fetched to confirm it.
               runSmoke =
                 env:
                 pkgs.lib.concatStringsSep " " (
-                  [ "RAINVECTOR_BIN=${(binary pkgs "rainvector")}/bin/rainvector" ]
+                  [
+                    "RAINVECTOR_BIN=${(binary pkgs "rainvector")}/bin/rainvector"
+                    "SMOKE_PROXY_IMAGE=docker.io/library/nginx:1.29-alpine"
+                  ]
                   ++ env
                   ++ [
                     "RUNTIME_CMD=podman"
@@ -531,7 +539,7 @@
               machine.succeed("podman volume create rainvector-cache-smoke_store")
               machine.succeed(
                 "podman run --rm --entrypoint sh -v rainvector-cache-smoke_store:/v "
-                + "docker.io/library/nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de -c 'mkdir -p /v && chown 10001:10001 /v'"
+                + "docker.io/library/nginx:1.29-alpine -c 'mkdir -p /v && chown 10001:10001 /v'"
               )
               status, out = machine.execute("${runSmoke [ ]}")
               print(out)
