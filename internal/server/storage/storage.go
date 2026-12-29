@@ -400,11 +400,19 @@ func (s *Store) Catalog() (protocol.Catalog, string, error) {
 // a payload that measures a few hundred kilobytes, which is not the reason a
 // download takes as long as it does.
 func (s *Store) Object(digest string) (io.ReadCloser, int64, error) {
+	return s.ObjectContext(context.Background(), digest)
+}
+
+// ObjectContext is Object with a say: a reader that is giving up — a
+// shutdown, a lost lease — stops the read instead of waiting for the
+// storage to answer (the ingest loop reads payloads through this while it
+// holds the lock that releases it) (#51).
+func (s *Store) ObjectContext(ctx context.Context, digest string) (io.ReadCloser, int64, error) {
 	if !protocol.IsDigest(digest) {
 		return nil, 0, fmt.Errorf("storage: %q is not an object address, which is 64 lower-case hex digits", digest)
 	}
 	key := objectKey(digest)
-	size, held, err := s.b.size(context.Background(), key)
+	size, held, err := s.b.size(ctx, key)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -415,7 +423,7 @@ func (s *Store) Object(digest string) (io.ReadCloser, int64, error) {
 		return nil, 0, fmt.Errorf("storage: %s holds %s bytes, past the %s a payload may be: %w",
 			key, sizeText(size), sizeText(snapshot.MaxPayloadBytes), ErrCorrupt)
 	}
-	raw, err := s.b.get(context.Background(), key)
+	raw, err := s.b.get(ctx, key)
 	if err != nil {
 		return nil, 0, err
 	}

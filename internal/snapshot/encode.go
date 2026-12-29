@@ -78,11 +78,20 @@ func KNMI(product *knmi.File, masked *knmi.MaskedForecast) (*Forecast, error) {
 			return masked.Covers(row, column)
 		},
 		Provenance: Provenance{
-			Provider:             knmi.Provider,
-			Organization:         knmi.Organization,
-			Platform:             knmi.Platform,
-			PlatformURL:          knmi.PlatformURL,
-			Attribution:          knmi.Attribution,
+			Provider:     knmi.Provider,
+			Organization: knmi.Organization,
+			Platform:     knmi.Platform,
+			PlatformURL:  knmi.PlatformURL,
+			// The credit line names the two dataset records
+			// themselves: what a v1 payload may add to an
+			// attribution is more text in it, never a field beside
+			// it — strict v1 decoders refuse the unknown — and
+			// redistributed bytes owe their readers the address of
+			// the records, not only the names to derive it from
+			// (#51).
+			Attribution: knmi.Attribution + ", " +
+				knmi.DatasetRecordURL(knmi.RadarForecastDataset, knmi.RadarForecastVersion) + ", " +
+				knmi.DatasetRecordURL(knmi.DomainMaskDataset, knmi.DomainMaskVersion),
 			License:              knmi.License,
 			LicenseURL:           knmi.LicenseURL,
 			NormalizationVersion: NormalizationVersion,

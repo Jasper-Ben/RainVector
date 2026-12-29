@@ -780,7 +780,7 @@ func TestFallbackPollingIsBoundedWhenNothingArrives(t *testing.T) {
 		done <- ingest.Run(ctx, &ingest.Options{
 			Store: store, Provider: fake, Subscriber: source,
 			PollInterval: time.Minute, MaxPollInterval: 8 * time.Minute,
-			After: clock.After,
+			After: clock.After, TestPace: true,
 		})
 	}()
 	waitFor(t, "", func() string { return currentDigest(t, store) })
@@ -788,6 +788,9 @@ func TestFallbackPollingIsBoundedWhenNothingArrives(t *testing.T) {
 	wanted := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 8 * time.Minute}
 	for i, want := range wanted {
 		got := clock.nextRequest(5 * time.Second)
+		for got < 2*time.Millisecond {
+			got = clock.nextRequest(5 * time.Second) // the settle window's ask, not a poll's
+		}
 		if got < time.Duration(float64(want)*0.8) || got > time.Duration(float64(want)*1.2) {
 			t.Errorf("poll %d asked to wait %s, want about %s", i+1, got, want)
 		}
@@ -798,14 +801,22 @@ func TestFallbackPollingIsBoundedWhenNothingArrives(t *testing.T) {
 	// News resets the curve: a poll that finds a file earns the short
 	// interval back, because the provider has demonstrably woken up. The
 	// wait already armed before the news joins the long ones — it is the
-	// round that will discover the file.
-	clock.nextRequest(5 * time.Second)
+	// round that will discover the file. (TestPace lifts the five-minute
+	// fair-use floor here; against the live feed none of these curves
+	// would start under it, which is TestScheduledPollingNeverOutrunsTheFeedInterval's
+	// claim.)
+	for got := clock.nextRequest(5 * time.Second); got < 2*time.Millisecond; {
+		got = clock.nextRequest(5 * time.Second) // the settle window's ask, if any is still queued
+	}
 	fresher := fixturePair(t, mustTime(t, "2026-10-15T12:00:00Z"))
 	fake.set("radar_forecast", "2.0", fresher.forecastName, fresher.forecastFile)
 	fake.set("nl_rdr_data_rtcor_5m", "1.0", fresher.maskName, fresher.maskFile)
 	published := currentDigest(t, store)
 	clock.fire() // the pending long poll, which now finds the newer file
 	got := clock.nextRequest(5 * time.Second)
+	for got < 2*time.Millisecond {
+		got = clock.nextRequest(5 * time.Second)
+	}
 	if got > time.Duration(float64(time.Minute)*1.2) {
 		t.Errorf("after finding news the loop waits %s, want back to about a minute", got)
 	}
@@ -1109,12 +1120,16 @@ func TestADroppedStreamDoesNotHammerTheProvider(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- ingest.Run(ctx, &ingest.Options{
+			// TestPace shortens the reconnect curve so the resubscribes
+			// land inside the sleeps below; the listing promise being
+			// tested is the same at any pace (#51).
 			Store: store, Provider: fake, Subscriber: source, PollInterval: time.Hour,
+			TestPace: true,
 		})
 	}()
 	first := waitFor(t, "", func() string { return currentDigest(t, store) })
 
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		source.dropCurrent()
 		time.Sleep(100 * time.Millisecond) // let the loop resubscribe (and, if it errs, reconcile)
 	}

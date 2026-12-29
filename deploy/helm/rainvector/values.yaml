@@ -169,16 +169,27 @@ ingest:
   enabled: true
   # Both of KNMI's ears: knmi subscribes to the Notification Service and
   # polls as a backstop, off polls alone. A cluster whose egress cannot hold
-  # a websocket connection runs off and pays sixty seconds.
+  # a websocket connection runs off and pays the poll interval instead.
   notifications: knmi
-  # Never below a minute: it is the interval KNMI's own guidance asks for,
-  # and a chart value is the wrong place to renegotiate it (ADR 0006).
-  pollInterval: 60s
+  # Never below five minutes against the live feed: the radar nowcast
+  # publishes on that cadence, and KNMI's fair use asks a cache to enquire
+  # of a feed no oftener than the feed answers (issue #51). The program
+  # raises anything lower; this default just states the truth early.
+  pollInterval: 5m
   apiURL: https://api.dataplatform.knmi.nl
   keyFile: ""
   # A stable client id, because the Notification Service replays missed
-  # events to a session it recognises. Empty means the pod's host name,
-  # which a rollout changes.
+  # events to a session it recognises and keeps one session per name. Empty
+  # means a name built from this release's identity — rollout-stable, and
+  # unique among every install of any release, including two that share a
+  # release name in different namespaces. The protocol gives a session at
+  # most twenty-three characters, so an explicit id must stay within that
+  # and remain unique across every deployment that uses the broker. The
+  # default tells apart releases, namespaces and public addresses; two
+  # installs that share all three — same release, same namespace, same
+  # baseUrl — cannot be told apart from inside a chart and must set it.
+  # Set it whenever one session must be named independently of the Helm
+  # release.
   clientID: ""
   # The two keys the writing half needs, by name only. Both Secrets are
   # created by you, never by this chart.

@@ -128,9 +128,25 @@ func (e *QuotaError) Error() string {
 	return "the KNMI Open Data API rate limits this key; try again after a short wait"
 }
 
-// Transient failures are retried a bounded number of times with exponential
-// backoff; a Retry-After no longer than retryGrace is honoured instead of the
-// backoff, and a longer one becomes advice rather than a parked process.
+// BusyError says a server — the API's or the content host's — answered with
+// server errors the retries were spent on. RetryAfter is a wait the server
+// itself asked for, when it asked for one: a refusal that names a wait too
+// long to park for arrives as this error rather than as a parked process, so
+// the loop can defer its whole next attempt instead of asking again now (#51).
+type BusyError struct{ RetryAfter time.Duration }
+
+func (e *BusyError) Error() string {
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("the KNMI Open Data service is busy and asked to retry after %v", e.RetryAfter)
+	}
+	return "the KNMI Open Data service is answering with server errors; waiting is safer than retrying now"
+}
+
+// Transient failures are retried a bounded number of times with increasing
+// delays. A Retry-After no longer than retryGrace raises the next attempt's
+// wait to at least its own length — the provider's advice is a floor on the
+// exponential curve, never a replacement for it — and a longer one becomes
+// advice carried in the error rather than a parked process (#51).
 const (
 	maxAttempts  = 4
 	firstBackoff = 100 * time.Millisecond
@@ -272,7 +288,9 @@ func (c *Client) Download(ctx context.Context, dataset, version, name string) ([
 		}
 		lastErr = err
 		wait = backoffDelay(attempt)
-		if advice > 0 {
+		if advice > wait {
+			// The content host's advice lifts the wait; it never shortens
+			// the curve (#51).
 			wait = advice
 		}
 	}
@@ -332,14 +350,31 @@ func fetch(ctx context.Context, base *http.Client, link, name string, limit int6
 			return nil, after, true, fmt.Errorf("download %s: %w: retrying in %v", name, &QuotaError{RetryAfter: after}, after)
 		}
 		return nil, 0, true, fmt.Errorf("download %s: HTTP %d: %w", name, response.StatusCode, &QuotaError{})
-	case response.StatusCode == http.StatusForbidden ||
-		response.StatusCode >= http.StatusInternalServerError:
-		// An expired signature or a transient CDN fault: both can answer
-		// differently next time.
+	case response.StatusCode >= http.StatusInternalServerError:
+		// A transient CDN fault: it can answer differently next time. A
+		// long named wait, though, is the host's answer for the whole
+		// round, and it travels as advice rather than as a retry this
+		// process sleeps through — and a fault outlasting the retries
+		// names itself as one too, so the round behind it holds back as
+		// well (#51).
 		if after := retryAdvice(response); after > retryGrace {
-			return nil, 0, false, fmt.Errorf("download %s: HTTP %d; the provider asks to wait %v before retrying", name, response.StatusCode, after)
+			return nil, 0, false, fmt.Errorf("download %s: HTTP %d: %w", name, response.StatusCode, &BusyError{RetryAfter: after})
 		} else if after > 0 {
-			return nil, after, true, fmt.Errorf("download %s: HTTP %d; retrying in %v", name, response.StatusCode, after)
+			return nil, after, true, fmt.Errorf("download %s: HTTP %d: %w; retrying in %v", name, response.StatusCode, &BusyError{RetryAfter: after}, after)
+		}
+		return nil, 0, true, fmt.Errorf("download %s: HTTP %d: %w", name, response.StatusCode, &BusyError{})
+	case response.StatusCode == http.StatusForbidden:
+		// An expired signature: the next resolve answers differently, so
+		// an unadvised refusal is retried untyped. A named wait is
+		// different company: honoured between attempts, and by the
+		// fourth refusal that asks in a row the service is rationing
+		// access however it dresses it — the wait travels out with the
+		// error, so the round behind it does not spend the next
+		// candidate inside it (#51).
+		if after := retryAdvice(response); after > retryGrace {
+			return nil, 0, false, fmt.Errorf("download %s: HTTP %d: %w", name, response.StatusCode, &BusyError{RetryAfter: after})
+		} else if after > 0 {
+			return nil, after, true, fmt.Errorf("download %s: HTTP %d: %w; retrying in %v", name, response.StatusCode, &QuotaError{RetryAfter: after}, after)
 		}
 		return nil, 0, true, fmt.Errorf("download %s: HTTP %d", name, response.StatusCode)
 	default:
@@ -458,24 +493,29 @@ func (c *Client) apiRequest(ctx context.Context, endpoint string, handle func(*h
 				return &QuotaError{RetryAfter: after}
 			}
 			lastErr = &QuotaError{RetryAfter: after}
-			if after > 0 {
+			wait = backoffDelay(attempt)
+			if after > wait {
+				// Advice raises the floor of the next attempt; the curve
+				// itself is never skipped (#51).
 				wait = after
-			} else {
-				wait = backoffDelay(attempt)
 			}
 			continue
 		case response.StatusCode >= http.StatusInternalServerError:
 			response.Body.Close()
-			lastErr = fmt.Errorf("the KNMI Open Data API failed: HTTP %d", response.StatusCode)
+			// The key did nothing wrong; the server is failing. A named
+			// wait is honoured as advice above the curve, and exhausting
+			// the retries reports a BusyError so a loop can space its
+			// whole next round, not just its next request (#51).
 			wait = backoffDelay(attempt)
+			lastErr = &BusyError{}
 			if after := retryAdvice(response); after > 0 {
-				// A waiting instruction, not a key problem: the key did
-				// nothing wrong, the server is congested.
-				lastErr = fmt.Errorf("the KNMI Open Data API is busy and asked to retry in %v", after)
 				if after > retryGrace {
-					return lastErr
+					return &BusyError{RetryAfter: after}
 				}
-				wait = after
+				lastErr = &BusyError{RetryAfter: after}
+				if after > wait {
+					wait = after
+				}
 			}
 			continue
 		default:

@@ -73,8 +73,15 @@ services:
       - --client-id
       # An MQTT session is named, and a broker keeps one per name (ADR 0009):
       # two deployments sharing this default displace each other's session,
-      # so there is no shared default to fall back to.
+      # so there is no shared default to fall back to, and nothing here
+      # derives one from a hostname that a rebuild could change (#51).
       - ${RAINVECTOR_INGEST_CLIENT_ID:?a session name unique to this deployment}
+      # No --poll-interval here: the five-minute default is the release's
+      # cadence, and fair use lets no deployment schedule a fallback round
+      # sooner than the feed publishes — the program refuses one aimed at
+      # the live endpoint, flag or no flag (issue #51). A separate
+      # Notification Service token, if this deployment has one, is mounted
+      # and named by --notification-key-file the way the Open Data key is.
     secrets:
       # The provider's key lives here, on the writer alone: the process that
       # answers strangers never reads it (ADR 0003). A bucket's own credentials

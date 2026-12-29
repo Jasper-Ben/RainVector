@@ -25,6 +25,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -98,20 +99,42 @@ type Options struct {
 	Started func()
 
 	// TestPace declares that this loop's provider is a fiction: it lifts
-	// the one-minute polling floor, which exists to keep a real loop polite
-	// to the real KNMI (DESIGN.md 4.2). A production deployment has no
-	// reason to set it, and a fake provider has no one to be polite to.
+	// the feed-cadence polling floor and shortens the reconnect curve,
+	// both of which exist to keep a real loop polite to the real KNMI
+	// (DESIGN.md 4.2, issue #51). A production deployment has no reason to
+	// set it, and a fake provider has no one to be polite to.
 	TestPace bool
 }
 
 // Defaults: react by polling every five minutes if no notification has said
-// anything, and never poll more often than once a minute or more late than
-// once an hour. A forecast is published every five minutes, so a quiet five
-// minutes is the smallest thing worth waiting out before asking anyway.
+// anything, and never poll more late than once an hour. A forecast is
+// published every five minutes, so a quiet five minutes is the smallest
+// thing worth waiting out before asking anyway — and the floor is that same
+// cadence spelled as a promise: fair use asks a cache to enquire of a feed
+// no oftener than the feed answers (#51).
 const (
 	defaultPollInterval    = 5 * time.Minute
 	defaultMaxPollInterval = time.Hour
-	minimumPollInterval    = time.Minute
+
+	// fairUsePollInterval is the floor: neither a flag, nor jitter, nor a
+	// wake-up may schedule a listing closer than the feed's own cadence
+	// against the live provider. Only a loop that declared a test pace — a
+	// loop pointed at a fake — gets to hurry.
+	fairUsePollInterval = 5 * time.Minute
+
+	// The reconnect curve: a broker that keeps refusing sessions, or keeps
+	// losing them young, is waited out with a bounded, jittered exponential
+	// rather than hammered; the fallback poll keeps the cache current while
+	// the next attempt is deferred (#51).
+	reconnectBase = 2 * time.Second
+	// settleWindow is the grace a session gets, at being won back or at
+	// being first granted, to hand over the events it kept before the
+	// loop spends the reconciliation its return buys (#51).
+	settleWindow = 500 * time.Millisecond
+	reconnectCap = 15 * time.Minute
+	// sessionGrace is how long a stream must have lasted for its loss to
+	// read as an ordinary blip rather than a flap.
+	sessionGrace = time.Minute
 
 	// listingDepth is how far into the listing a reconciliation looks:
 	// anything older than the newest handful is a gap in the provider's own
@@ -141,15 +164,22 @@ func Run(ctx context.Context, options *Options) error {
 	if r.poll <= 0 {
 		r.poll = defaultPollInterval
 	}
-	if r.poll < minimumPollInterval && !options.TestPace {
+	if r.poll < fairUsePollInterval && !options.TestPace {
 		// The floor is the fair-use promise (DESIGN.md 4.2): a loop aimed
-		// at the real provider never polls more often than once a minute,
-		// whatever the flag said. Only a loop that declared a test pace —
-		// a loop pointed at a fake — gets to hurry.
-		r.poll = minimumPollInterval
+		// at the real provider never schedules a listing closer than the
+		// feed's own cadence, whatever the flag said. Only a loop that
+		// declared a test pace — a loop pointed at a fake — gets to hurry.
+		r.poll = fairUsePollInterval
 	}
+	r.sessionGrace, r.reconnectBase, r.reconnectCap = sessionGrace, reconnectBase, reconnectCap
+	r.settleWindow = settleWindow
 	if !options.TestPace {
-		r.floor = minimumPollInterval
+		r.floor = fairUsePollInterval
+	} else {
+		r.sessionGrace = 10 * time.Millisecond
+		r.reconnectBase = 5 * time.Millisecond
+		r.reconnectCap = 160 * time.Millisecond
+		r.settleWindow = time.Millisecond
 	}
 	r.jitter = defaultJitter
 	if r.maxPoll < r.poll {
@@ -206,9 +236,44 @@ type loop struct {
 
 	quietPolls int
 
-	// lastStreamEnd is when a notification stream last died; it is the
-	// flap detector of the closed-stream branch.
-	lastStreamEnd time.Time
+	// settle, settleHint and settleWindow are the session's return: the
+	// window a restored or first-granted session gets to tell what it
+	// kept, and whether it said anything while the window stood. A window
+	// that heard nothing asks only what the interval has not asked
+	// recently; one that heard something spends exactly one listing at
+	// its close (#51).
+	settle             <-chan time.Time
+	settleHint         bool
+	windowOpen         bool
+	settleWindow       time.Duration
+	lastSettledListing time.Time
+
+	// lastListed is when this loop last asked the listing anything,
+	// answered or refused: the allowance every once-per-interval
+	// reconciliation spends against.
+	lastListed time.Time
+
+	// streamOpened, connectFails and retry are the reconnect curve: how
+	// long the current session has lasted, how many sessions in a row have
+	// been brief or refused, and when the next attempt may be asked for.
+	// The fallback poll keeps running while the door is closed, so waiting
+	// costs reaction speed and no correctness (#51).
+	streamOpened  time.Time
+	deathAt       time.Time
+	connectFails  int
+	sessionGrace  time.Duration
+	reconnectBase time.Duration
+	reconnectCap  time.Duration
+	retry         <-chan time.Time
+
+	// cooldownUntil is the provider's own "come back later" — a quota wall
+	// or a server error that named a wait. Every wake-up honours it: no
+	// candidate, tick or notification buys an upstream request inside the
+	// wait, and a round that meets one stops instead of falling through
+	// to the next candidate (#51).
+	cooldownUntil time.Time
+	coolingSaid   bool
+	haltRound     bool
 
 	// status is this loop's page in the store's state/ingest.json: totals
 	// and timestamps, no diary. It is written after every round that moved
@@ -221,10 +286,11 @@ type loop struct {
 
 	// seen remembers the provider records of the last pair this loop looked
 	// at. The manifest alone cannot answer "is what we serve still what the
-	// provider has?" for the accumulation — a manifest names the forecast —
-	// so the records themselves are the memory, rebuilt from the provider on
-	// a restart, which is exactly what reconciling with the newest file
-	// after a restart means (DESIGN.md 4.2 step 7).
+	// provider has?" for the accumulation — a manifest names the forecast.
+	// The records of the published pair survive a restart anyway, written
+	// into the payload's own provenance by the publication that used them:
+	// a loop with no memory reads them back from the current publication
+	// before it spends a download a restart was never meant to cost (#51).
 	seen *pairRecords
 }
 
@@ -240,7 +306,18 @@ func (r *loop) logf(format string, args ...any) {
 
 func (r *loop) run(ctx context.Context) error {
 	r.reconcile(ctx)
+	// The startup subscription settles too: a restart can resume the
+	// same broker session, and the replay it hands over arrives as
+	// asynchronously as any reconnect's (#51). A refused door deafens
+	// the loop from now, and the first successful session will answer
+	// for the gap like any other.
 	events := r.subscribe(ctx)
+	if events == nil && r.options.Subscriber != nil {
+		r.deathAt = r.now()
+		r.armRetry()
+	} else if events != nil {
+		r.openSettle()
+	}
 	arm := r.arm()
 	arm()
 	for {
@@ -251,32 +328,8 @@ func (r *loop) run(ctx context.Context) error {
 			_ = event
 			if !open {
 				events = nil
-				// Reconciliation on a lost stream is the reconnect pass —
-				// but only if the loop has not asked the provider within
-				// an interval. A broker that grants subscriptions and
-				// drops them immediately would otherwise turn every drop
-				// into a listing round the fair-use spacing exists to
-				// prevent (#11); the resubscribe itself stays immediate.
-				// A stream that dies after holding for a while means the
-				// loop was deaf: reconcile. A stream that dies immediately
-				// after its predecessor died means the broker is flapping
-				// subscriptions — reconcile once per interval at most, so
-				// the reconnect promise never becomes a listing hammer
-				// (#11). The resubscribe itself stays immediate.
-				if r.now().Sub(r.lastStreamEnd) >= r.poll {
-					r.logf("ingest: the notification stream ended, reconciling before resubscribing")
-					r.reconcile(ctx)
-					r.lastStreamEnd = r.now()
-					// A reconciled round earns a fresh poll deadline; a
-					// suppressed one does not. Re-arming on every drop
-					// would slide the fallback poll forever past a broker
-					// that drops streams faster than the poll interval —
-					// the flap would then starve both healing paths (#11).
-					arm()
-				} else {
-					r.logf("ingest: the notification stream is flapping; resubscribing, reconciling at most once per interval")
-				}
-				events = r.subscribe(ctx)
+				r.settle = nil // the window of a closed stream outlives nothing
+				events = r.streamLost(ctx, arm)
 				continue
 			}
 			// The event says something happened somewhere; the listing says
@@ -285,22 +338,213 @@ func (r *loop) run(ctx context.Context) error {
 			// and so the name is not repeated here either: it arrives from
 			// the broker's payload and belongs to nobody's validation,
 			// while whatever reconciles next is named by the listing.
+			//
+			// A replay arrives as a queue: an at-least-once broker that
+			// kept the day's events hands them over in one breath, and
+			// every one of them says exactly what the first one did — go
+			// and look. Answering them one by one would turn the replay
+			// into the listing loop the deduplication rule exists to stop,
+			// so whatever else is already in hand is spent before the
+			// listing is asked. A stream that ends among them is answered
+			// after the round it cannot cancel (#51).
+			ended := false
+		drain:
+			for {
+				select {
+				case _, alive := <-events:
+					if !alive {
+						ended = true
+						break drain
+					}
+				default:
+					break drain
+				}
+			}
+			if ended {
+				events = nil
+			}
+			if r.windowOpen {
+				// A session still settling — a restored one being told
+				// its replay, or the startup one being told what the
+				// broker kept across the restart (the adapter registers
+				// its handler before connecting precisely for this): the
+				// message joins the ones it is bringing, and the whole
+				// queue is answered once when the window closes. A loss
+				// inside the window still needs its new session — and
+				// still owes the answer this message was keeping (#51).
+				// A reopen timer is NOT a window: news arriving while an
+				// older answer waits the budget out is news, and news
+				// never waits (#51).
+				r.settleHint = true
+				if ended {
+					r.windowOpen = false
+					events = r.streamLost(ctx, arm)
+				}
+				continue
+			}
 			r.logf("ingest: a notification said something moved; reconciling against the listing")
 			r.reconcile(ctx)
 			arm()
+			if ended {
+				events = r.streamLost(ctx, arm)
+			}
 		case <-r.tick:
 			r.reconcile(ctx)
 			// A subscription that failed — at startup or on a previous
 			// attempt — is retried by every poll until it works. Without
 			// this the loop would poll alone forever after one broker
 			// refusal at boot, because there is no closed channel left to
-			// remind it; the poll is the reminder.
-			if events == nil {
+			// remind it; the poll is the reminder. A pending reconnect
+			// wait is that reminder already, and the poll does not
+			// duplicate it (#51).
+			if events == nil && r.retry == nil {
 				events = r.subscribe(ctx)
+				if events == nil && r.options.Subscriber != nil {
+					if r.deathAt.Before(r.lastListed) {
+						r.deathAt = r.now() // deaf since this refusal, not longer
+					}
+					r.armRetry()
+				} else if events != nil {
+					r.openSettle()
+				}
 			}
+			arm()
+		case <-r.retry:
+			r.retry = nil
+			if events != nil {
+				continue // a poll reopened the stream while the wait ran
+			}
+			events = r.subscribe(ctx)
+			if events == nil && r.options.Subscriber != nil {
+				r.armRetry()
+			} else if events != nil {
+				r.openSettle()
+			}
+		case <-r.settle:
+			r.settle = nil
+			r.windowOpen = false
+			// The window's promise, once per interval: everything the
+			// session kept, and everything the mailbox added meanwhile,
+			// answered by one listing — and a session that kept nothing
+			// is still asked the question its return was meant to pay
+			// for, the gap it waited through having published in
+			// silence (#51). The asking keeps the interval's budget,
+			// spent at the first window and then once per interval:
+			// a broker that drops streams — young or healthy, keeping
+			// or replaying — turns every drop into a listing round no
+			// other rule would forgive, and an answer deferred is not
+			// an answer lost: the hint waits for the next window whose
+			// budget does hold (#11).
+			// A deferred answer is not a parked one: the window reopens
+			// the moment the reason for deferring expires — the budget
+			// turning, or the upstream's wait lifting — so a kept hint
+			// rides its own timer, not whatever the quiet-poll backoff
+			// has drifted into.
+			if !r.lastSettledListing.IsZero() {
+				if left := r.poll - r.now().Sub(r.lastSettledListing); left > 0 {
+					r.settle = r.after(left)
+					continue
+				}
+			}
+			if !r.cooldownUntil.IsZero() {
+				if left := r.cooldownUntil.Sub(r.now()); left > 0 {
+					r.settle = r.after(left + time.Millisecond)
+					continue
+				}
+			}
+			if !r.settleHint && !r.deathAt.After(r.lastListed) {
+				continue // a round since the death already asked
+			}
+			r.lastSettledListing = r.now()
+			r.logf("ingest: the session settled; reconciling what the gap was for")
+			r.reconcile(ctx)
 			arm()
 		}
 	}
+}
+
+// streamLost is the reconnect pass. The listing waits for the session's
+// answer, not the death's: a broker that grants subscriptions and drops
+// them immediately must not turn every drop into a listing round the
+// fair-use spacing exists to prevent (#11). A stream that dies after
+// holding a while means the loop was deaf, and one ordinary blip
+// reconnects at once — into a settle window that answers whatever the new
+// session kept. A stream that dies young — or a run of refused connections
+// — is a flap, and the next session is asked for on the bounded retry
+// curve while the fallback poll holds the cache current (#51).
+func (r *loop) streamLost(ctx context.Context, arm func()) <-chan Event {
+	r.deathAt = r.now() // the deaf interval opens now, whatever the listing waits for
+	// The window of the session that just died dies with it — but not
+	// the hints it heard: a message delivered is a message that moved,
+	// whoever delivered it, and the next window answers for them too.
+	r.settle = nil
+	if r.now().Sub(r.streamOpened) < r.sessionGrace {
+		r.connectFails++
+	} else {
+		r.connectFails = 0
+	}
+	r.logf("ingest: the notification stream ended; the listing waits for the session's answer (#11, #51)")
+	if r.connectFails > 0 {
+		r.armRetry()
+		return nil
+	}
+	events := r.subscribe(ctx)
+	if events == nil && r.options.Subscriber != nil {
+		// The one immediate attempt was refused; the curve takes the
+		// next ones. Without this the loop would sit on the fallback
+		// poll alone until an hour had passed, having asked the broker
+		// exactly once (#51).
+		r.armRetry()
+	} else if events != nil {
+		r.openSettle()
+	}
+	return events
+}
+
+// openSettle lets a just-restored session hand over what it kept before
+// the loop asks anyone anything: a listing belongs to the session's
+// return, not to the moment the old one died — a listing taken before a
+// gap opened cannot say what the gap published, and a listing asked at
+// every death spends itself on each flap of a broker that drops streams
+// faster than the poll. Replayed messages arriving within the settle
+// window join one reconciliation at the window's end; a session that
+// kept nothing pays nothing beyond the interval's own round; and a
+// broker that only refuses connections leaves the fallback poll where
+// the fair-use spacing put it, unadvanced by rounds that never reached
+// the provider (#51).
+func (r *loop) openSettle() {
+	if r.options.Subscriber == nil {
+		return
+	}
+	r.windowOpen = true
+	r.settle = r.after(r.settleWindow)
+}
+
+// armRetry spaces the next session attempt: exponentially longer for each
+// brief or refused session in a row, bounded, jittered — and never instead
+// of the fallback poll, which keeps answering while the door is closed (#51).
+func (r *loop) armRetry() {
+	if r.options.Subscriber == nil || r.retry != nil {
+		return
+	}
+	r.retry = r.after(r.nextReconnect())
+}
+
+func (r *loop) nextReconnect() time.Duration {
+	d := r.reconnectBase
+	if r.connectFails > 1 {
+		d = r.reconnectBase << min(r.connectFails-1, 12)
+	}
+	if d > r.reconnectCap || d <= 0 {
+		d = r.reconnectCap
+	}
+	if r.jitter > 0 {
+		d = time.Duration(float64(d) * (1 + r.jitter*(rand.Float64()*2-1)))
+		if d > r.reconnectCap {
+			d = r.reconnectCap
+		}
+	}
+	return d
 }
 
 // subscribe asks for the event stream once, and answers nil when it cannot
@@ -312,9 +556,11 @@ func (r *loop) subscribe(ctx context.Context) <-chan Event {
 	}
 	events, err := r.options.Subscriber.Subscribe(ctx)
 	if err != nil {
+		r.connectFails++
 		r.logf("ingest: notifications unavailable, polling until the next attempt: %v", err)
 		return nil
 	}
+	r.streamOpened = r.now()
 	return events
 }
 
@@ -340,17 +586,23 @@ func (r *loop) nextPoll() time.Duration {
 		}
 	}
 	if r.jitter > 0 {
-		interval = time.Duration(float64(interval) * (1 + r.jitter*(rand.Float64()*2-1)))
+		// One-way jitter: a thousand loops told to spread their polling
+		// spread out in time — which for a fair-use promise means later,
+		// never sooner than the interval, so no configuration at least
+		// the floor's size is ever asked for a shorter one than its
+		// length (#51).
+		interval = time.Duration(float64(interval) * (1 + r.jitter*rand.Float64()))
 		if interval > r.maxPoll {
 			// The bound is the promise; jitter is only how the loop lands
 			// near it. An interval that jitters past the cap is a poll the
-			// fair-use story did not ask for — and a floor it jitters
-			// under is the promise the minute makes to KNMI.
+			// fair-use story did not ask for.
 			interval = r.maxPoll
 		}
-		if r.floor > 0 && interval < r.floor {
-			interval = r.floor
-		}
+	}
+	// And a floor jitter would otherwise jitter under is the promise the
+	// feed's cadence makes to KNMI: spread later, never sooner (#51).
+	if r.floor > 0 && interval < r.floor {
+		interval = r.floor
 	}
 	return interval
 }
@@ -368,10 +620,36 @@ func (r *loop) reconcile(ctx context.Context) {
 	// the file before the round ends, however the round ends (#11: stale
 	// metrics after a transient write failure are still stale metrics).
 	defer r.flushStatus(ctx)
+	r.haltRound = false
+	if until := r.cooldownUntil; !until.IsZero() {
+		if left := until.Sub(r.now()); left > 0 {
+			// The provider asked for a wait, and a wait is not a
+			// suggestion. Candidate fall-through, timer ticks and
+			// notification wakes all land here, and none of them buys an
+			// upstream request inside the pause (#51).
+			r.quietPolls++
+			if !r.coolingSaid {
+				r.coolingSaid = true
+				r.logf("ingest: waiting out the %s the provider still asks for before asking again", left.Truncate(time.Second))
+			}
+			return
+		}
+		r.cooldownUntil = time.Time{}
+		r.coolingSaid = false
+	}
+	r.lastListed = r.now() // the asking happened, answered or refused
+	// A window's kept hint is answered by the first listing that asks —
+	// live, ticked or settled — and by nothing less: a round the
+	// cooldown gate turns away never contacted the provider, and an
+	// answer erased without the asking is an answer lost (#51).
 	files, err := r.options.Provider.ListNewest(ctx,
 		knmi.RadarForecastDataset, knmi.RadarForecastVersion, forecastNamePrefix, listingDepth)
+	if err == nil {
+		r.settleHint = false
+	}
 	if err != nil {
 		r.noteFailure(ctx, fmt.Sprintf("the provider listing failed, keeping what is published: %v", err))
+		r.noteProviderError(err)
 		r.quietPolls++
 		return
 	}
@@ -399,7 +677,16 @@ func (r *loop) reconcile(ctx context.Context) {
 				// and the answer "nothing moved" then costs no download.
 				maskName := "RAD_NL25_RAC_RT_" + reference.Format("200601021504") + ".h5"
 				mask, err := r.options.Provider.Lookup(ctx, knmi.DomainMaskDataset, knmi.DomainMaskVersion, maskName)
-				if err == nil && r.currentRecords(file, mask) {
+				if err != nil {
+					// The asking of this question is an upstream request
+					// like any other: if it met a refusal that named a
+					// wait, falling through to the download would repeat
+					// the refusal and buy it twice (#51).
+					r.noteProviderError(err)
+					if r.haltRound {
+						return
+					}
+				} else if r.currentRecords(ctx, file, mask) {
 					r.quietPolls++ // a round that found nothing earns a longer wait
 					return
 				}
@@ -407,6 +694,11 @@ func (r *loop) reconcile(ctx context.Context) {
 		}
 		if r.ingestFile(ctx, file) {
 			r.quietPolls = 0
+			return
+		}
+		if r.haltRound {
+			// The round met a refusal that named a wait: the next
+			// candidate is the same refusal, paid for again (#51).
 			return
 		}
 		// The newest file did not become a snapshot — its accumulation is
@@ -423,15 +715,120 @@ func (r *loop) reconcile(ctx context.Context) {
 // currentRecords reports whether the provider's records for the pair are the
 // very ones this loop last looked at, against a manifest that already names
 // this forecast file at this record.
-func (r *loop) currentRecords(forecast, mask opendata.File) bool {
+func (r *loop) currentRecords(ctx context.Context, forecast, mask opendata.File) bool {
 	if r.seen == nil {
-		return false
+		// A restarted loop has one memory left: the publication itself. The
+		// payload names the provider records its bytes were bracketed
+		// against, so the question "did anything move while we were down?"
+		// is answered from the shelf before it is asked of the provider
+		// with a download (#51).
+		r.seen = r.publishedRecords(ctx)
+		if r.seen == nil {
+			return false
+		}
 	}
 	same := func(a, b opendata.File) bool {
 		return a.Name == b.Name && a.Size == b.Size &&
 			a.Created.Equal(b.Created) && a.LastModified.Equal(b.LastModified)
 	}
 	return same(r.seen.forecast, forecast) && same(r.seen.mask, mask)
+}
+
+// publishedRecords reads the verified revision evidence out of the store's
+// current publication: the payload is content-addressed, so the records it
+// names are the records its bytes were proved against. An empty store, a
+// payload that will not open, or provenance that does not name the whole
+// pair is no evidence at all — and no evidence never suppresses a fetch
+// that may be needed (#51).
+func (r *loop) publishedRecords(ctx context.Context) *pairRecords {
+	manifest, have := r.current(ctx)
+	if !have {
+		return nil
+	}
+	reader, _, err := r.options.Store.ObjectContext(ctx, manifest.Snapshot.SHA256)
+	if err != nil {
+		return nil
+	}
+	defer reader.Close()
+	raw, err := io.ReadAll(reader)
+	if err != nil {
+		return nil
+	}
+	opened, err := snapshot.Open(raw)
+	if err != nil {
+		return nil
+	}
+	if opened.Metadata().Body.SHA256 != manifest.Snapshot.BodySHA256 {
+		// The manifest is what clients are told; evidence that does not
+		// agree with it — about the samples or about the forecast's
+		// provider record, which the manifest names as the publication's
+		// own source — is no evidence about what is served, however well
+		// the payload opens (the object's own hash the store already
+		// checked; this checks the promise) (#51).
+		return nil
+	}
+	var forecastSource *snapshot.Source
+	for i := range opened.Metadata().Provenance.Sources {
+		if opened.Metadata().Provenance.Sources[i].Role == snapshot.RoleForecast {
+			forecastSource = &opened.Metadata().Provenance.Sources[i]
+		}
+	}
+	if forecastSource == nil ||
+		manifest.Source.Revision != forecastSource.File ||
+		manifest.Source.ETag != forecastSource.SHA256 ||
+		!manifest.Source.LastModified.Equal(forecastSource.LastModified) {
+		return nil
+	}
+	if err := snapshot.KNMIRadarDomain.Check(opened); err != nil {
+		// Evidence the domain would not have published is not evidence.
+		// A store that came from somewhere else, or a payload the
+		// publisher's own rules refuse, may name a pair — but trusting
+		// it could suppress a fetch that is needed, and no evidence
+		// never does that (#51).
+		return nil
+	}
+	records := &pairRecords{}
+	for _, source := range opened.Metadata().Provenance.Sources {
+		record := opendata.File{
+			Name: source.File, Size: source.Bytes,
+			Created: source.Created, LastModified: source.LastModified,
+		}
+		switch source.Role {
+		case snapshot.RoleForecast:
+			records.forecast = record
+		case snapshot.RoleDomainMask:
+			records.mask = record
+		}
+	}
+	if records.forecast.Name == "" || records.mask.Name == "" ||
+		records.forecast.Created.IsZero() || records.mask.Created.IsZero() {
+		return nil
+	}
+	return records
+}
+
+// noteProviderError gives the loop the memory of a refusal that asked for a
+// wait: the round stops where it stands, and no wake-up asks the provider
+// anything until the wait has passed. The quota wall and the busy server
+// are the two refusals KNMI states in HTTP; a plain outage already had the
+// polling backoff, and a refused key is final and unrepeatable (#51, #18).
+func (r *loop) noteProviderError(err error) {
+	var quota *opendata.QuotaError
+	var busy *opendata.BusyError
+	var wait time.Duration
+	switch {
+	case errors.As(err, &quota):
+		wait = quota.RetryAfter
+	case errors.As(err, &busy):
+		wait = busy.RetryAfter
+	default:
+		return
+	}
+	r.haltRound = true
+	if wait < r.poll {
+		wait = r.poll
+	}
+	r.cooldownUntil = r.now().Add(wait)
 }
 
 // ingestFile fetches one forecast and its accumulation, brackets the
@@ -450,16 +847,19 @@ func (r *loop) ingestFile(ctx context.Context, file opendata.File) bool {
 	mask, err := r.options.Provider.Lookup(ctx, knmi.DomainMaskDataset, knmi.DomainMaskVersion, maskName)
 	if err != nil {
 		r.noteFailure(ctx, fmt.Sprintf("%s: %v", maskName, err))
+		r.noteProviderError(err)
 		return false
 	}
 	forecastBytes, err := r.options.Provider.Download(ctx, knmi.RadarForecastDataset, knmi.RadarForecastVersion, file.Name)
 	if err != nil {
 		r.noteFailure(ctx, fmt.Sprintf("%s: %v", file.Name, err))
+		r.noteProviderError(err)
 		return false
 	}
 	maskBytes, err := r.options.Provider.Download(ctx, knmi.DomainMaskDataset, knmi.DomainMaskVersion, maskName)
 	if err != nil {
 		r.noteFailure(ctx, fmt.Sprintf("%s: %v", maskName, err))
+		r.noteProviderError(err)
 		return false
 	}
 	// The bracket: what the listing said before and what it says now, with
@@ -474,6 +874,7 @@ func (r *loop) ingestFile(ctx context.Context, file opendata.File) bool {
 		now, err := r.options.Provider.Lookup(ctx, ask.dataset, ask.version, ask.want.Name)
 		if err != nil {
 			r.noteFailure(ctx, fmt.Sprintf("%s: the record could not be re-read: %v", ask.want.Name, err))
+			r.noteProviderError(err)
 			return false
 		}
 		if !now.Created.Equal(ask.want.Created) || !now.LastModified.Equal(ask.want.LastModified) || now.Size != ask.want.Size {

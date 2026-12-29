@@ -129,6 +129,40 @@ render bucket-split --set baseUrl=https://cache.example \
     --set storage.s3.credentialsSecret=weather-cache-credentials \
     --set ingest.apiKeySecret=knmi-open-data \
     --set workload.combined=false
+# The writer's fair-use floor and its session name: whatever shape the chart
+# is rendered into, the ingest container carries the five-minute fallback
+# default and a client id that belongs to the release, never to a pod and
+# never absent (issue #51).
+cadence_check() { # cadence_check CASE
+    local name=$1
+    grep -q -- '--poll-interval' "$WORK/$name.yaml" \
+        && grep -A1 -- '--poll-interval' "$WORK/$name.yaml" | grep -q '"5m"' \
+        || { say "ingest cadence ($name)" 'NO FIVE-MINUTE FALLBACK DEFAULT'; exit 1; }
+    local id
+    id=$(grep -A1 -- '--client-id' "$WORK/$name.yaml" | tail -1 | tr -d ' "') \
+        && [ -n "$id" ] \
+        || { say "ingest session ($name)" 'NO CLIENT ID'; exit 1; }
+    [ ${#id} -le 23 ] \
+        || { say "ingest session ($name)" "CLIENT ID $id IS OVER THE PROTOCOL'S 23 CHARACTERS"; exit 1; }
+}
+
+# The one broker, two installs: the session name belongs to a deployment,
+# and a name two installs share is one session displacing the other at
+# every reconnect — which is the failure the stable name was chosen to
+# end, reappearing as a collision instead of a rollout (#51).
+collision_check() {
+    local id_a id_b
+    id_a=$("$HELM" template weather "$CHART" --namespace alpha \
+        --set baseUrl=https://cache.example | grep -A1 -- '--client-id' | tail -1 | tr -d ' "')
+    id_b=$("$HELM" template weather "$CHART" --namespace beta \
+        --set baseUrl=https://cache.example | grep -A1 -- '--client-id' | tail -1 | tr -d ' "')
+    [ "$id_a" != "$id_b" ] \
+        || { say 'ingest session collision (two namespaces)' "BOTH INSTALLS SAY $id_a"; exit 1; }
+    [ ${#id_a} -le 23 ] && [ ${#id_b} -le 23 ] \
+        || { say 'ingest session collision (two namespaces)' "A NAME IS OVER 23: $id_a / $id_b"; exit 1; }
+    say 'ingest session collision (two namespaces)' ok
+}
+
 render bucket-behind-a-proxy --set storage.backend=s3 \
     --set storage.s3.bucket=weather-cache \
     --set storage.s3.endpoint=http://storage:9000 \
@@ -138,6 +172,12 @@ render bucket-behind-a-proxy --set storage.backend=s3 \
     --set ingress.enabled=true --set ingress.host=cache.example \
     --set baseUrl=https://cache.example/knmi \
     --set metrics.serviceMonitor=true --set networkPolicy=true
+
+for shape in filesystem-one-pod filesystem-shared bucket-split bucket-behind-a-proxy; do
+    cadence_check "$shape"
+done
+say 'ingest cadence and session (all shapes)' ok
+collision_check
 
 # Prometheus resolves the scrape port by name on the selected Service. Only
 # the monitor's endpoint list and the Service's port list supply those names;

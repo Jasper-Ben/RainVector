@@ -447,7 +447,7 @@ type ingestCmd struct {
 	// only on what the listing confirms, so "off" costs reaction speed and
 	// nothing at all in correctness.
 	Notifications string `default:"knmi" enum:"knmi,off" help:"knmi watches the KNMI Notification Service and polls as fallback; off polls only."`
-	ClientID      string `default:"" help:"Notification Service client id. The broker replays missed events to a named session, so a deployment that wants reconnects cheap should give a stable one. Empty means the host name, and otherwise a fresh random session."`
+	ClientID      string `default:"" help:"Notification Service client id. The broker replays missed events to a named session, so a deployment must give one stable id unique to itself; the broker keeps one session per name, so two installs sharing a name displace each other. Empty means the host name, which a Kubernetes pod's is not: a rollout changes it, and that is exactly when events get missed — on Kubernetes, pass an explicit id."`
 
 	// NotificationKeyFile names the Notification Service token when it is
 	// not the Open Data key. KNMI's portal issues keys per product, and
@@ -455,7 +455,7 @@ type ingestCmd struct {
 	// default and a separate token is one flag away rather than a
 	// surprise failure at the broker.
 	NotificationKeyFile string        `name:"notification-key-file" type:"path" help:"File holding the Notification Service token, for the deployment whose notification token is not its Open Data key. KNMI_NOTIFICATION_SERVICE_KEY is honoured when no file is configured; without either, the Open Data key is offered."`
-	PollInterval        time.Duration `type:"duration" default:"5m" help:"First fallback poll spacing; quiet rounds back off from it."`
+	PollInterval        time.Duration `type:"duration" default:"5m" help:"First fallback poll spacing; quiet rounds back off from it. Against the live KNMI feed it is never below the feed's own five-minute cadence, however set (KNMI fair use); only a loop pointed at a test endpoint may poll faster."`
 
 	// logf receives the loop's lines; the test puts its own here rather
 	// than fighting the process-global stderr for them.

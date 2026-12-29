@@ -261,19 +261,25 @@ are `include ... | nindent 8` under a containers: list.
     - --key-file
     - {{ . | quote }}
     {{- end }}
-    {{- if .Values.workload.combined }}
-    {{- with .Values.ingest.clientID }}
+    {{- /* One stable client id, named after the deployment rather than
+    after any pod: the Notification Service replays the events of a
+    session it recognises, keeps one session per name, and a pod name
+    changes with every rollout — which is exactly when events get
+    missed. Both workload shapes take the same default, so a rollout
+    never derives the session from a pod. The name is a release initial
+    plus a hash of where the cache is published, the release name and
+    the namespace, because the MQTT protocol gives a session
+    twenty-three characters at most and the fullname leaves no room for
+    a namespace — two installs that share a release name in different
+    namespaces, or the same pair in two clusters at different public
+    addresses, would otherwise displace each other from the broker, one
+    session kicking the other off at every reconnect. Two installs that
+    share release, namespace AND public address cannot be told apart
+    from inside a chart; those must override ingest.clientID (issue
+    #51). Any explicit id must stay unique across every deployment that
+    uses the broker, within the same twenty-three characters. */}}
     - --client-id
-    - {{ . | quote }}
-    {{- end }}
-    {{- else }}
-    {{- /* A stable client id, because the Notification Service replays the
-    events of a session it recognises, and a pod name changes with every
-    rollout — which is exactly when events get missed. A combined pod has no
-    name of its own to borrow, so there it is configured or nothing. */}}
-    - --client-id
-    - {{ default (printf "%s-ingest" (include "rainvector.fullname" .)) .Values.ingest.clientID | quote }}
-    {{- end }}
+    - {{ default (printf "%s-%s-ingest" (regexFind "^[a-z0-9]{1,6}" .Release.Name | default "rv") (sha256sum (printf "%s/%s/%s" .Values.baseUrl .Release.Name .Release.Namespace) | trunc 8)) .Values.ingest.clientID | quote }}
   {{- $env := or (eq .Values.storage.backend "s3") .Values.ingest.apiKeySecret .Values.ingest.extraEnv }}
   {{- if and (eq .Values.ingest.notifications "knmi") .Values.ingest.notificationKeySecret }}
   {{- $env = true }}

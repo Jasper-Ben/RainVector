@@ -338,8 +338,20 @@ func calibrationOf(step Step) knmi.Calibration {
 func provenanceLines(metadata *Metadata) []string {
 	lines := make([]string, 0, len(metadata.Provenance.Sources)+4)
 	for _, source := range metadata.Provenance.Sources {
-		lines = append(lines, fmt.Sprintf("%s: dataset %s %s, file %s (SHA-256 %s, %d bytes)",
-			source.Role, source.Dataset, source.DatasetVersion, source.File, source.SHA256, source.Bytes))
+		record := ""
+		if source.Dataset != "" && source.DatasetVersion != "" {
+			// The catalogue record is the page that states the licence and
+			// the credit owed for these particular bytes; fair use asks for
+			// it where the data is offered, not only in a terms page
+			// somewhere else (#51). It is spelled from the dataset name and
+			// version the payload already carries, so every payload names
+			// its record — and no reader needs a newer format to show it:
+			// the v1 decoder refuses unknown fields, so the link lives in
+			// what v1 already states, not beside it.
+			record = " (" + knmi.DatasetRecordURL(source.Dataset, source.DatasetVersion) + ")"
+		}
+		lines = append(lines, fmt.Sprintf("%s: dataset %s %s%s, file %s (SHA-256 %s, %d bytes)",
+			source.Role, source.Dataset, source.DatasetVersion, record, source.File, source.SHA256, source.Bytes))
 	}
 	if metadata.Provenance.Organization != "" {
 		lines = append(lines, fmt.Sprintf("data attribution: %s, %s, licence %s",
