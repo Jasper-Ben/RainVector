@@ -547,3 +547,61 @@ func selfHostedWithoutANetwork(t *testing.T, dir, hosted string) {
 		t.Errorf("the failed refresh changed the hosted source's answer: %v", answer)
 	}
 }
+
+// TestTheProviderAPIIsNotACache is issue #52's bound on the bindings: the only
+// address a phone may name is a RainVector cache, and the KNMI Open Data
+// endpoint — however its host is spelled, ported or mounted — is refused
+// before a request is built. Two things follow, and both are witnessed here:
+// a cache password can never be offered to the provider, and a refresh that
+// names the provider changes nothing about what this directory holds or
+// contacted (DESIGN.md 4.3; the guard that outlives the deleted key path).
+func TestTheProviderAPIIsNotACache(t *testing.T) {
+	february := payloadOfPair(t, "RAD_NL25_RAC_FM_202602150000.h5", "RAD_NL25_RAC_RT_202602150000.h5")
+	hosted := serveWitnessed(t, february,
+		time.Date(2026, 2, 15, 0, 5, 0, 0, time.UTC), "", "")
+	dir := t.TempDir()
+	if answer := refresh(t, hosted.address(), dir); answer["status"] != "refreshed" {
+		t.Fatalf("installing from the hosted cache: %v", answer)
+	}
+	hostedHits := hosted.hits.Load()
+	book, err := os.ReadFile(dir + "/cache.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, address := range []string{
+		"https://api.dataplatform.knmi.nl/",
+		"https://API.DataPlatform.KNMI.NL:443/open-data/",
+	} {
+		out, err := RefreshFromCache(requestJSON(t, map[string]any{
+			"base": address, "dir": dir, "user": "cyclist", "password": "rain-gates",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		answer := answerJSON(t, out)
+		if kind := mustKind(t, answer); kind != "address" {
+			t.Errorf("%s failed as %q, not as an address", address, kind)
+		}
+		if message, _ := answer["message"].(string); !strings.Contains(message, "not a RainVector cache") {
+			t.Errorf("%s was refused without naming what it is: %q", address, message)
+		}
+
+		out, err = TestCache(requestJSON(t, map[string]any{
+			"base": address, "user": "cyclist", "password": "rain-gates",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if message, _ := answerJSON(t, out)["message"].(string); !strings.Contains(message, "not a RainVector cache") {
+			t.Errorf("testing %s did not refuse it as the provider: %v", address, answerJSON(t, out))
+		}
+	}
+
+	if extra := hosted.hits.Load() - hostedHits; extra != 0 {
+		t.Errorf("refusing the provider sent %d requests to the hosted cache", extra)
+	}
+	if after, err := os.ReadFile(dir + "/cache.json"); err != nil || string(after) != string(book) {
+		t.Errorf("a refused address changed what the directory remembers: %v", err)
+	}
+}

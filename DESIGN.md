@@ -21,7 +21,7 @@ Unlike a destination forecast or an animated radar map, RainVector evaluates a *
 
 > Weather data travels to the user. The user's journey never travels to the server.
 
-The optional Go backend downloads, normalizes, caches and distributes public weather data. Users may instead bypass it entirely and retrieve forecasts directly from KNMI using their own API key entered in the app, subject to provider terms. The same MIT-licensed Go core can run in a CLI, on Android via gomobile, or in third-party applications. Route calculations take place on the device by default; the public server does not expose a route evaluation endpoint.
+The optional Go backend holds the only relationship this product has with KNMI: it downloads, normalizes, caches and distributes public weather data, and its operator supplies the provider credentials. Clients — the CLI, the Android app, a third-party Go user — read forecasts from a cache and never from KNMI, so no distributed client needs or can carry a provider credential (issue #52). Running RainVector without RainVector's service means running a cache of one's own, which section 4.3.1 makes a first-class choice rather than a fork. The same MIT-licensed Go core can run in a CLI, on Android via gomobile, or in third-party applications. Route calculations take place on the device by default; the public server does not expose a route evaluation endpoint.
 
 ## 2. Goals and scope
 
@@ -33,7 +33,7 @@ The optional Go backend downloads, normalizes, caches and distributes public wea
 - Compare candidate departure times within a user-defined window and recommend a suitable departure.
 - Display forecast coverage, age, source and uncertainty limitations; distinguish missing data from dry conditions.
 - Cache weather locally and recalculate routes offline while downloaded forecasts remain valid.
-- Offer an explicit choice of hosted cache, self-hosted cache or direct provider access with a user-supplied API key. Self-hosted mode must accept a user-configured cache server base URL in the app, without requiring a custom build. Direct mode must not contact a RainVector server, including for configuration or fallback.
+- Offer an explicit choice of hosted cache or self-hosted cache. Self-hosted mode must accept a user-configured cache server base URL in the app, without requiring a custom build. A self-hosted cache is how RainVector is used without RainVector's own service, and choosing it must not cause any request to a RainVector server, including for configuration or fallback (issue #52).
 - Support saved commuting routes on Android and integrate with OsmAnd without requiring a fork.
 - Provide a documented, reusable Go library and self-hostable weather distribution service.
 
@@ -66,9 +66,7 @@ flowchart TD
     PUB --> STORE[Filesystem or S3-compatible object storage]
     STORE --> HTTP[HTTPS distribution / optional CDN]
     HTTP --> CACHE
-    KNMI -->|Direct mode: personal API key| DIRECT
     subgraph DEVICE[User device - MIT]
-        DIRECT[Direct provider client / HDF5 decoder] --> CACHE
         CACHE[Local weather cache] --> CORE[Go forecasting engine]
         GPX[GPX / timed route] --> CORE
         OSM[OsmAnd integration] --> CORE
@@ -135,27 +133,26 @@ north = -(geo_row_offset)  + (row + 0.5) x geo_y_pixel_size
 6. Encode the normalized grid; publish immutable content before atomically updating the latest manifest.
 7. On restart or reconnect, reconcile with the newest available file. Use bounded, infrequent fallback polling with backoff and jitter; respect KNMI quotas and fair-use requirements.
 
-The backend retains the last valid snapshot if ingestion fails. Stale data remains explicitly marked; it must never be treated as a fresh forecast. For hosted and self-hosted deployments, API keys are supplied by the operator through a secret file or environment variable. Never embed operator keys in distributed clients, logs or public manifests. KNMI recommends server-side caching for public applications [4][14]. Direct mode uses only a key personally supplied by the user at runtime, never an embedded or shared project credential.
+The backend retains the last valid snapshot if ingestion fails. Stale data remains explicitly marked; it must never be treated as a fresh forecast. API keys belong to whoever runs the ingestion workload and are supplied to it through a secret file or environment variable. Never embed provider keys in distributed clients, logs or public manifests: a credential that ships inside a binary is one that can be extracted from it, and a personal key is nobody's to distribute. KNMI recommends server-side caching for public applications [4][14].
 
-### 4.3 Weather access modes and direct provider access (bring your own API key)
+### 4.3 Weather access: a cache, hosted or self-hosted
 
-Direct mode is a required client capability, planned for the Android MVP alongside cached distribution. It eliminates the dependency on RainVector infrastructure without moving any route processing off-device.
+A client reaches the weather through a cache and nowhere else (issue #52, ADR 0013). That is the whole of what a client knows about where forecasts come from: one HTTPS address, spoken to in the protocol of [docs/protocol.md](docs/protocol.md), asking one region for its latest snapshot. Eliminating the dependency on RainVector's own infrastructure is what the self-hosted choice does, without moving any route processing off-device.
 
-| Mode | Weather retrieval | Credential owner | Route calculation |
+| Source | Weather retrieval | Provider credential | Route calculation |
 | --- | --- | --- | --- |
 | Hosted cache (default proposal) | Public RainVector distribution endpoint | Server operator | Local |
 | Self-hosted cache | User-configured cache base URL (HTTPS) | Instance operator | Local |
-| Direct / BYOK | KNMI Open Data API and provider-issued download URL | Individual user | Local |
 
-- Present these modes in onboarding and settings. Direct mode accepts a personal Open Data API key, provides a link to KNMI registration/documentation, validates credentials without sending them to any RainVector service, and permits replacing or deleting the key. No RainVector account is required.
-- Store the key in app-private storage encrypted with an Android Keystore-backed key; exclude credentials from backup, exports, logs, crash reports and analytics. Never embed credentials in source code or release artifacts. CLI users may use an environment variable or protected credential file.
-- Query fixed dataset identifiers rather than coordinates. Use the provider API to resolve a download URL and fetch only new files; cache source file identifiers and the last usable normalized snapshot. Authenticate only to the intended KNMI API host; never forward authorization headers to a signed download URL or an unrelated redirect. Validate HTTPS URLs and redact temporary URLs.
-- Refresh on demand or during active use, with deduplication, bounded retries, quota awareness and exponential backoff; respect HTTP 429 and Retry-After when supplied. Avoid continuous background polling; evaluate the Notification Service only if appropriate for mobile lifecycle and user-supplied notification credentials. Support Wi-Fi-only refresh and explicit stale/expired states.
-- Use the shared MIT-licensed provider decoder to normalize HDF5 on the device. Apply the same resource limits, validation and attribution as server ingestion. Benchmark download size, memory, CPU and battery use on actual Android hardware.
-- Do not silently fall back to the hosted cache on failure. Show authentication, quota, network or decoding errors and let users explicitly switch modes. Offline evaluation remains available while cached coverage permits it.
-- Direct mode exposes IP address, request timing and the personal API key to KNMI, but no route, GPS coordinates, destination or travel schedule. Explain this distinction in the privacy notice.
 
-**Provider-policy gate:** KNMI's FAQ discourages use of keys in public mobile apps, and its fair-use policy explicitly prohibits embedding keys in distributed clients and sharing personal credentials [4][14]. User-entered personal keys are distinct from distributing a developer key, but the acceptability of this specific direct-client pattern at scale must be confirmed with KNMI before public release. The direct mode is an explicit design requirement, not an assertion of provider approval. If approval or a compatible data access method cannot be established, disclose the blocker and keep self-hosted caching available; do not silently substitute hosted access.
+- Present these two choices in onboarding and settings. The hosted cache is chosen from the app and never typed; a self-hosted cache is typed, tested and saved (4.3.1). Nothing is contacted before the traveler has chosen, and no RainVector account is required for either choice.
+- The provider's credential belongs to whoever runs the ingestion workload (4.2), and reaches no client in any form: not in a binary, not in a settings screen, not in an environment variable. The one credential a client may hold is a private cache's user and password, stored in app-private storage encrypted with an Android Keystore-backed key, scoped to the address it was typed beside, and excluded from backup, exports, logs, crash reports and analytics. CLI users keep it in a protected credential file. Never embed credentials in source code or release artifacts.
+- Ask fixed dataset identifiers rather than coordinates, and ask the cache, not the provider, for them: one catalog and one manifest per region, never a per-route or per-position query, so one request is the same whoever made it and whatever trip is being planned. Validate HTTPS URLs and refuse a cache address that names the provider's own API host, which speaks no RainVector protocol: the host is compared as the ASCII name a resolver looks up, so case, a trailing dot, a port or a mount path change the spelling and not the refusal, and a host spelled outside ASCII is refused outright rather than normalized by one machine and not another — a cache host that really needs other letters has its punycode spelling, which is an ASCII name like any other.
+- Refresh on demand or during active use, with deduplication, bounded retries and exponential backoff; respect HTTP 429 and Retry-After when supplied. A refresh that finds nothing newer costs one conditional request and moves no reported age. Avoid continuous background polling; reacting to the provider's notification service is the cache's ingestion loop's business (ADR 0009), not a phone's. Support Wi-Fi-only refresh and explicit stale/expired states.
+- Do not silently substitute one source for another. A failed self-hosted refresh contacts no hosted service, and a refused address, credential or certificate changes no selection and no age. Show what failed and let the traveler switch sources deliberately. Offline evaluation remains available while cached coverage permits it, reading the one payload already on the machine.
+- What a cache learns about a client is an IP address and the moment of a request, and nothing else: no route, no GPS coordinates, no destination and no travel schedule. A self-hosted cache is the choice for a traveler who will not grant even that to a third party. Explain the distinction in the privacy notice.
+
+**Provider access is the operator's problem.** KNMI's fair-use policy prohibits embedding keys in distributed clients and sharing personal credentials [4][14], which is the reason the key stays with the ingestion workload: a hosted cache serves every client from its operator's own credential, and a self-hosted cache from its operator's. Retiring the bring-your-own-key path also retires the need to seek KNMI's approval for a personal key inside a distributed app (ADR 0013); what remains is fair-use behavior on the hosted service, which issue #51 owns.
 
 #### 4.3.1 User-configurable self-hosted cache
 
@@ -163,8 +160,8 @@ Self-hosted cache mode is a first-class Android MVP feature. Users must be able 
 
 - Accept user-supplied HTTPS base URLs, including custom domains, ports and deployment path prefixes (for example, `https://weather.example.org/rainvector/`). Reject malformed URLs, embedded credentials, query strings and fragments. Normalize the trailing slash and resolve API paths relative to the configured base URL, preserving any path prefix.
 - Provide an explicit **Test connection** action that fetches `api/v1/catalog.json` from the configured base URL and verifies supported protocol versions and available coverage. Report TLS, DNS, authentication, incompatibility and connectivity errors clearly. Require normal TLS certificate validation; never silently disable it.
-- Use the selected base URL for all cache requests. Resolve manifest object references against the same base URL; reject cross-origin redirects or object references in the MVP. Operators using a CDN or reverse proxy must expose compatible paths under the configured origin. Never transmit provider API keys to a cache server.
-- Persist the custom URL locally and allow switching between hosted, self-hosted and direct modes at any time. Namespace cached manifests and weather snapshots by source/endpoint to avoid mixing data or freshness metadata when switching. Keep saved routes independent of the selected weather source.
+- Use the selected base URL for all cache requests. Resolve manifest object references against the same base URL; reject cross-origin redirects or object references in the MVP. Operators using a CDN or reverse proxy must expose compatible paths under the configured origin. A client holds no provider key to transmit, and offers a private cache's own credential to that cache and to no other host.
+- Persist the custom URL locally and allow switching between the hosted and the self-hosted cache at any time. Namespace cached manifests and weather snapshots by source/endpoint to avoid mixing data or freshness metadata when switching. Keep saved routes independent of the selected weather source.
 - In self-hosted mode, do not contact the public RainVector cache for discovery, configuration, updates to forecast data or fallback. A connection failure must leave the selected URL unchanged, clearly mark stale cached forecasts, and allow explicit retry or mode switching. No public-service availability check is required.
 - The CLI and reusable client configuration should expose an equivalent cache base URL setting. Document a working Helm ingress example, including deployment below a reverse-proxy path prefix.
 
@@ -192,7 +189,7 @@ The initial proposal is a small JSON manifest plus a compressed binary payload c
 
 What was a candidate is now measured: v1 states scale and offset per step, keeps both of the provider's no-data codes, splits the samples into byte planes under DEFLATE-9, and carries the mask as its own bitmap ([docs/protocol.md](docs/protocol.md), measured in [docs/feasibility/knmi-snapshot-encoding.md](docs/feasibility/knmi-snapshot-encoding.md)). The golden vectors are the payload and expected values committed under `testdata/protocol/`, written by an implementation that shares no code with the Go one. Zstandard remains the largest known saving and remains unchosen, for the dependency reasons recorded in 5.2.
 
-A payload sentinel alone does not express what is known. `radar_forecast` 2.0 can store zero outside the radar composite, indistinguishable from a dry prediction. The publisher and direct client derive a mask from the same reference-time KNMI accumulation and retain its provenance with the snapshot (ADR 0008). Cache clients consume that mask without requesting the accumulation themselves.
+A payload sentinel alone does not express what is known. `radar_forecast` 2.0 can store zero outside the radar composite, indistinguishable from a dry prediction. The publisher derives a mask from the same reference-time KNMI accumulation and retains its provenance with the snapshot (ADR 0008). Cache clients consume that mask without requesting the accumulation themselves, which is what retiring direct access leaves unchanged (issue #52).
 
 A native projected grid avoids needless resampling and loss of precision. The client transforms WGS84 route coordinates to grid space. Any reprojection introduced later must be tested against a reference implementation.
 
@@ -351,7 +348,7 @@ gomobile bind -target=android -o android/app/libs/rainvector.aar ./mobile
 
 The command is illustrative; module paths and pinned build tooling are to be established. The Android SDK/NDK and Java toolchain are required even if the core itself has no CGO dependencies beyond the mobile binding mechanism.
 
-Initial screens: GPX import through the Storage Access Framework; route overview and speed/departure settings; forecast timeline with rain exposure, coverage and source age; candidate departure comparison; local saved routes and provider/download settings (hosted, self-hosted with an editable cache base URL and connection test, or direct with a personal API key). No location permission is needed for manually imported routes. Live navigation is a later opt-in feature with explicit permission and Android foreground-service lifecycle handling.
+Initial screens: GPX import through the Storage Access Framework; route overview and speed/departure settings; forecast timeline with rain exposure, coverage and source age; candidate departure comparison; local saved routes and weather source settings (the hosted cache, or a self-hosted one with an editable cache base URL, optional credential and connection test). No location permission is needed for manually imported routes. Live navigation is a later opt-in feature with explicit permission and Android foreground-service lifecycle handling.
 
 Store routes and cached weather in app-private storage. Exclude sensitive route data from Android cloud backup by default. Allow deleting routes, history and cache. Avoid persistent GPS history, Google-dependent libraries and unnecessary permissions.
 
@@ -377,7 +374,7 @@ A native OsmAnd plugin is not the initial architecture: it would require upstrea
 | Metadata leakage | Fixed regions; no user IDs; minimize access logs and retention; document IP/request-time exposure including CDN logs |
 | Forecast tampering/corruption | HTTPS, content checksums, strict manifest validation; optional signed manifests if threat model requires them |
 | Malformed HDF5/GPX or compressed data | Limit input size, dimensions, samples and decompression; fuzz parsers; reject malformed data; avoid arbitrary URL fetches |
-| Credential exposure | Operator keys only on ingestion server; direct-mode user keys stored locally with Keystore-backed encryption; redact logs, isolate credential destinations and protect temporary download URLs |
+| Credential exposure | Provider keys only on the ingestion server; a private cache's user and password stored locally with Keystore-backed encryption, scoped to the address they belong to and offered to no host that was not given them; redact logs |
 | Stale forecasts | Track reference time and coverage; retain last good snapshot with explicit stale state; alert operators |
 | Resource exhaustion | Cache limits, request timeouts, bounded work and download concurrency, CDN or rate limits for public distribution |
 | Misleading forecasts | Display unknown intervals, source and age; never guarantee dry travel or substitute for official warnings |
@@ -417,7 +414,7 @@ The local driver lints and renders the chart and holds every rendered manifest a
 
 Track ingest success/failure, last successful reference time, processing duration, published payload size, age, and cache health. Use structured logging without user-specific identifiers. Liveness must stay independent of provider outages, and readiness too: what fails readiness is having nothing left to serve, while a snapshot's staleness stays a field of the answers and a metric, not a gate (a stale-but-served cache is working, not failing — story 55). Publish a privacy notice explaining network metadata and any third-party infrastructure.
 
-Support hosted and self-hosted distribution endpoints, plus independent direct KNMI access as specified in section 4.3. Document the externally reachable cache base URL that users enter in the app, including any ingress path prefix; verify that the published catalog, manifests and object paths work through that URL. Kubernetes, Helm and S3 are deployment requirements for the caching backend only; direct-mode users do not need any RainVector infrastructure.
+Support hosted and self-hosted distribution endpoints as specified in section 4.3. Document the externally reachable cache base URL that users enter in the app, including any ingress path prefix; verify that the published catalog, manifests and object paths work through that URL. Kubernetes, Helm and S3 are deployment requirements for the caching backend only; a user of someone else's cache needs no RainVector infrastructure of their own, and a cache operator's provider credential is theirs to supply (issue #52).
 
 ## 9. Implementation and repository layout
 
@@ -445,7 +442,7 @@ rainvector/
 
 Planned packages stay in the same module: `cmd/rainvector` (CLI), `cmd/rainvector-server`, `internal/{route,forecast,weather}`, `internal/server/{ingestion,cache,storage,distribution}`, `mobile/` (gomobile bindings), `android/` (Kotlin/Gradle) and `deploy/helm/rainvector/`. A `REUSE.toml` with the canonical licence texts belongs to the licence audit, not to the calculation code.
 
-Dependency direction, whatever the tree looks like: the calculation core imports no network, storage, server or mobile package; provider adapters import the core, never the reverse; the public weather protocol is versioned separately from the module. Android consumes the mobile bindings, the shared provider adapters and the protocol, not server internals. The feasibility code already keeps `internal/geo`, `internal/verify` and `internal/provider/knmi` free of `net/http`, which only `cmd/rvfeas` imports; when the core starts sampling a decoded grid, the grid type must live in a package both the core and the adapter can import, so that reaching for the weather never reaches for the network.
+Dependency direction, whatever the tree looks like: the calculation core imports no network, storage, server or mobile package; provider adapters import the core, never the reverse; the public weather protocol is versioned separately from the module. Android consumes the mobile bindings and the protocol, not server internals, and no part of it speaks to a weather provider (issue #52). The feasibility code already keeps `internal/geo`, `internal/verify` and `internal/provider/knmi` free of `net/http`, which only `cmd/rvfeas` imports; when the core starts sampling a decoded grid, the grid type must live in a package both the core and the adapter can import, so that reaching for the weather never reaches for the network.
 
 ### Technology choices
 
@@ -463,7 +460,7 @@ Dependency direction, whatever the tree looks like: the calculation core imports
 | Android | Kotlin, Compose, gomobile, Android SDK/NDK |
 | Tooling | Nix flake for pinned development dependencies; pinned Go and Gradle tooling; OCI image |
 
-HDF5 decoding is server-side in cached modes and on-device in direct mode. A shared pure-Go decoder is preferred. If native dependencies are necessary, verify Android ABI support, F-Droid source-build feasibility, MIT compatibility and resource limits before selection. Keep the forecast core independent of the raw provider decoder. A server-only fallback does not satisfy the direct-mode requirement.
+The provider's HDF5 pair is decoded where ingestion runs; a client reads one normalized payload and never re-pairs provider files (issue #52 retires the on-device path that did). A shared pure-Go decoder is preferred. If native dependencies are necessary, verify Android ABI support, F-Droid source-build feasibility, MIT compatibility and resource limits before selection. Keep the forecast core independent of the raw provider decoder.
 
 ## 10. Licensing and contribution policy
 
@@ -479,9 +476,8 @@ KNMI attribution accompanies redistributed forecast data and is visible in clien
 - **Provider integration tests:** actual attributed KNMI fixtures compared with a trusted HDF5 decoder and PROJ coordinates; malformed data and masks; file updates and ingestion restart. This one runs on every `go test ./...` for desktop: the fixtures and the reference contracts written by h5py and PROJ are in `testdata/`, and `internal/verify` refuses to report agreement when the two reads describe different files or come from the same tool.
 - **Protocol tests:** golden payload vectors, independent version compatibility, checksums, interrupted publishing and decoding size limits.
 - **End-to-end tests:** simulated upstream -> server -> client cache -> evaluation; complete and partial coverage; offline calculation; stale snapshots.
-- **Privacy tests:** intercept client network requests during GPX import, calculation and saved route use; assert that no route coordinates, GPX, destination or travel time are transmitted. In direct mode assert zero RainVector endpoint requests (including failures), no credential leakage across redirects, and no secret in backups, logs or exports.
+- **Privacy tests:** intercept client network requests during GPX import, calculation and saved route use; assert that no route coordinates, GPX, destination or travel time are transmitted. Assert zero requests to a RainVector endpoint when a self-hosted cache is selected, including on failure, and no secret in backups, logs or exports.
 - **Self-hosted-mode integration tests:** custom hostname, port and path-prefix URL handling; catalog validation; TLS and unavailable-server failures; endpoint persistence and switching; source-isolated caches; rejection of cross-origin object references/redirects; assert zero public RainVector cache requests even on failure.
-- **Direct-mode integration tests:** mock KNMI authentication, download URLs, duplicate files, HTTP 401/403/429, timeouts, malformed HDF5, key rotation/deletion and explicit mode switching; compare normalized output with server ingestion for the same source file.
 - **Mobile tests:** Android emulator and physical arm64 device, including a Google-free environment; AAR build, memory and battery profiling, OsmAnd version compatibility.
 - **Supply chain:** pinned dependency versions, `go test`, race detector, fuzzing, static analysis, dependency vulnerability scanning, SBOMs and licence checks. Publish signed release artifacts and provenance where practical.
 
@@ -514,7 +510,7 @@ The desktop side of that measurement exists: opening a 25-step product's metadat
 | 0 — Feasibility | Go KNMI HDF5 decoder and projection proof of concept | Actual file decoded correctly against reference tools; format and interval semantics verified — met on desktop (2026-12-20); on-device decoding still open |
 | 1 — Core / CLI | GPX evaluation, synthetic grids, departure optimizer | Analytical tests pass; missing coverage handled explicitly; offline CLI works |
 | 2 — Weather distribution / deployment | Ingestion service, versioned grid format, both stores, both deployment shapes, local client cache | Automated ingestion and safe manifest publishing; Compose and Helm installation and restart recovery verified on both stores; route-free HTTP traffic |
-| 3 — Android | Kotlin UI, gomobile bindings, GPX import, hosted/self-hosted/direct provider modes and custom cache URL settings | Runs without Google Play Services; saved routes stay local; self-hosted mode works with a user-entered URL and no public-cache dependency; direct mode works without RainVector infrastructure; credentials protected; mobile performance measured; provider-policy gate resolved before public distribution |
+| 3 — Android | Kotlin UI, gomobile bindings, GPX import, hosted and self-hosted cache modes with custom cache URL settings | Runs without Google Play Services; saved routes stay local; self-hosted mode works with a user-entered URL and no public-cache dependency; cache credentials protected; mobile performance measured |
 | 4 — OsmAnd | GPX handoff and AIDL integration | Supported version matrix and fallback established; at least one useful widget or callback integration |
 | 5 — Extensions | Longer-horizon providers, live recalculation, optional route alternatives | Provider terms validated; uncertainty and coverage behavior tested |
 | Later — Public distribution | GitHub Releases and OCI artifacts, then F-Droid submission | Tagged reproducible build instructions, signed release artifacts, licence audit and F-Droid-compatible source build; inclusion subject to review |
@@ -532,8 +528,8 @@ The CLI downloads the regional grid if necessary and performs all route calculat
 
 | Decision / risk | Current position |
 | --- | --- |
-| HDF5 pure-Go support | Decided for desktop: pure Go reads real KNMI files correctly and needs no C toolchain. Open for Android, where a freely licensed native fallback stays permitted (ADR 0007) |
-| Direct provider access | Required BYOK mode; confirm KNMI policy for user-entered personal keys and validate mobile decoding, quotas and credential handling before release |
+| HDF5 pure-Go support | Decided for desktop: pure Go reads real KNMI files correctly and needs no C toolchain. Decoding now runs only beside ingestion, so the Android half of this question closed with direct access (ADR 0013); a freely licensed native fallback stays permitted where decoding runs |
+| Provider access from a client | Decided against: a cache holds the provider credential, and no client asks KNMI anything (ADR 0013). What remains is fair-use behavior on the hosted service — issue #51 |
 | Grid metadata and interval semantics | Verified against real files and PROJ; see §4.1. The remaining risk is drift in a future product version, which the decoder refuses rather than reinterprets |
 | Radar domain mask | Use the exact-reference-time KNMI radar/gauge accumulation in all modes (ADR 0008). [Measurements and refresh cost](docs/feasibility/knmi-domain-mask.md) |
 | Distribution format | Proposed binary + JSON + Zstandard; finalize through benchmarks. The source's own deflate chunk per raster reaches 0.34-1.15 MB for the whole product, which is the bar to beat |

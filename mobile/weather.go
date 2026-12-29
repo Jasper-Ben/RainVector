@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
-	"github.com/Jasper-Ben/RainVector/internal/direct"
 	"github.com/Jasper-Ben/RainVector/internal/fsutil"
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
@@ -93,21 +92,20 @@ func RefreshFromCache(request string) (string, error) {
 			"message": err.Error(),
 		}), nil
 	}
-	if namesKNMIEndpoint(client.Base) {
+	if cacheclient.NamesProviderAPI(client.Base) {
 		// The KNMI endpoint speaks the provider's Open Data API, not the
 		// RainVector protocol, and a cache password offered there would be
 		// one credential handed to the wrong service (DESIGN.md 4.3; issue
-		// #18 criterion 3). Direct mode is the path that speaks to KNMI,
-		// and it carries a key, not a password. Host case, an explicit
-		// port or a mount under that host change the spelling, not whose
-		// servers the password would reach.
+		// #18 criterion 3, kept in place by issue #52). Host case, an
+		// explicit port or a mount under that host change the spelling, not
+		// whose servers the password would reach.
 		return answer(map[string]any{
 			"status":  "failed",
 			"kind":    "address",
-			"message": "that address is the KNMI Open Data API, not a RainVector cache; direct mode refreshes it with a personal key",
+			"message": "that address is the KNMI Open Data API, not a RainVector cache; this app gets weather from a cache and holds no provider key",
 		}), nil
 	}
-	result, err := cacheclient.Refresh(context.Background(), client, req.Dir, direct.ProtectPayloads(req.Dir))
+	result, err := cacheclient.Refresh(context.Background(), client, req.Dir)
 	out := map[string]any{}
 	if err != nil {
 		out["status"] = "failed"
@@ -254,6 +252,15 @@ func fillSnapshot(out map[string]any, opened *snapshot.Snapshot, state cacheclie
 	if !state.Expires.IsZero() {
 		out["expires"] = formatInstant(state.Expires)
 	}
+}
+
+// sourceRecord is the record one source's answer reads: that cache's own page
+// in the directory's book. A directory that holds another operator's snapshot
+// still says nothing is installed for this one, because this source was never
+// asked for it (issue #1 story 40; issue #17 criterion 3).
+func sourceRecord(dir, base string) (cacheclient.State, string) {
+	book, note := cacheclient.ReadBook(dir)
+	return book.Record(base), note
 }
 
 // stateObject is a cache record as data — the same fields every layer of

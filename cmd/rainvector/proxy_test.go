@@ -258,8 +258,9 @@ func travelerInTheChildProcess(t *testing.T) {
 	// The trust store is the one TestMain settled for this process, which is how an
 	// operator states it for a private certificate authority: a file named for the
 	// operating system's own verifier, and nothing in this program's code.
-	// A key that must never travel anywhere near a cache, present so that the
-	// caches' own logs can be read for it.
+	// A provider key, present only so that the caches' own logs can be read for
+	// it: no client reads this variable any more (issue #52), and a run whose
+	// logs carry it would say that a secret walked into a stranger's cache.
 	t.Setenv("KNMI_OPEN_DATA_API_KEY", providerKeyInUse)
 	first, second := mustEnv(t, privateCacheAEnv), mustEnv(t, privateCacheBEnv)
 	one, two := mustEnv(t, credentialAEnv), mustEnv(t, credentialBEnv)

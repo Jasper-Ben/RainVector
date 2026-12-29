@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/fsutil"
@@ -68,6 +67,16 @@ type State struct {
 	ValidTo     time.Time `json:"validTo"`
 	Revision    string    `json:"revision"`
 	UpdatedAt   time.Time `json:"updatedAt"`
+	// Owned says the payload named by File is one this program wrote into a place
+	// where nothing stood before, or inherited that claim from another record here
+	// that did. It is what makes a record the owner of bytes rather than merely
+	// their describer: content addressing gives one forecast one name whoever
+	// fetched it, so a file can stand here because an older release's installer put
+	// it here, because a machine was restored from a backup, or because a person
+	// copied it in — and none of those is this record's to reclaim. A payload no
+	// record claims stays where it is, which is the cost of never deleting what was
+	// not written here (issue #1 story 40; issue #52; ADR 0013).
+	Owned bool `json:"owned,omitempty"`
 }
 
 // Book is what a cache directory knows: which cache's snapshot this machine
@@ -154,33 +163,26 @@ func (book Book) NewestReference() time.Time {
 }
 
 // Result is a refresh's outcome as data: the verb the refresh answered with,
-// the snapshot that answer describes, and the notes beside it. An adapter
-// that prints says Verb, State and Notes in that order whenever Reported
-// holds; the notes alone say the answer a failed refresh had to add, and a
-// failure with Reported false is one whose error text is the whole message.
+// the snapshot that answer describes, and the notes beside it. An adapter that
+// prints says Verb, State and Notes in that order; an empty Verb means the
+// refresh ended in a failure, and then the error text carries the answer and
+// Notes holds only what that failure had to add beside it.
 type Result struct {
 	// Verb is "current", "refreshed" or "keeping", or empty when the refresh
 	// ended in a failure rather than an answer.
 	Verb string
-	// State names the snapshot the answer describes — and on a reported
-	// failure, the record of what that failure left in place, which is how a
-	// caller can say what it kept without reading the directory twice.
+	// State names the snapshot the answer describes — and on a failure that
+	// got far enough to see what it was leaving in place, the record of that,
+	// which is how a caller can say what it kept without reading the directory
+	// twice.
 	State State
 	// Notes are the observations that belong beside the answer or the failure.
 	Notes []string
-	// Reported says whether the refresh has something to say beyond the
-	// error it returned. A failure that got far enough to see what it was
-	// leaving in place reports; one that never got that far does not.
-	Reported bool
 }
-
-// Avoid protects payloads named outside the cache book. Refresh checks these
-// references under the directory lock before reclaiming a replaced file.
-type Avoid func(file string) bool
 
 // Refresh asks the cache for one region's latest forecast and installs it
 // if, and only if, it is newer than what stands here and proves itself.
-func Refresh(ctx context.Context, client *protocol.Client, dir string, avoid ...Avoid) (Result, error) {
+func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Result{}, err
 	}
@@ -237,12 +239,12 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, avoid ...
 		// age, which is a property of the forecast and not of when it was last
 		// asked about. A refresh that moved the age would make a device look
 		// better informed than it is (DESIGN.md 6).
-		return Result{Verb: "current", State: state, Notes: notes, Reported: true}, nil
+		return Result{Verb: "current", State: state, Notes: notes}, nil
 	case err != nil:
 		if note := keptNote(dir, own); note != "" {
 			notes = append(notes, note)
 		}
-		return Result{State: own, Notes: notes, Reported: true}, err
+		return Result{State: own, Notes: notes}, err
 	}
 
 	// Which forecast is newer is settled by what it is, not by when somebody
@@ -268,7 +270,7 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, avoid ...
 			}
 			held = recorded
 		}
-		return Result{Verb: "current", State: held, Notes: notes, Reported: true}, nil
+		return Result{Verb: "current", State: held, Notes: notes}, nil
 	}
 	// A forecast measured before the freshest thing in this directory, arriving
 	// late: the cache calls it newest, and the traveller's question is about the
@@ -292,23 +294,23 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, avoid ...
 		}
 		notes = append(notes, fmt.Sprintf("%s: the cache published a forecast measured at %s, before the freshest one here, %s",
 			manifest.Source.Revision, formatTime(manifest.Snapshot.UpdatedFrom), formatTime(newest)))
-		return Result{Verb: "keeping", State: kept, Notes: notes, Reported: true}, nil
+		return Result{Verb: "keeping", State: kept, Notes: notes}, nil
 	}
 
-	next, err := install(ctx, client, dir, manifest, etag, book, avoid)
+	next, err := install(ctx, client, dir, manifest, etag, book)
 	if err != nil {
 		if note := keptNote(dir, own); note != "" {
 			notes = append(notes, note)
 		}
-		return Result{State: own, Notes: notes, Reported: true}, err
+		return Result{State: own, Notes: notes}, err
 	}
-	return Result{Verb: "refreshed", State: next, Notes: notes, Reported: true}, nil
+	return Result{Verb: "refreshed", State: next, Notes: notes}, nil
 }
 
 // install fetches the payload a manifest names into a staging file, verifies
 // every promise the manifest and the payload make about it, decodes every
 // step it holds, and only then renames it into place and records it.
-func install(ctx context.Context, client *protocol.Client, dir string, manifest *protocol.Manifest, etag string, book Book, avoid []Avoid) (State, error) {
+func install(ctx context.Context, client *protocol.Client, dir string, manifest *protocol.Manifest, etag string, book Book) (State, error) {
 	name := snapshot.PayloadFileName(manifest.Snapshot.SHA256)
 	staged := fsutil.StagingName(dir, name)
 	file, err := os.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, installedPermissions)
@@ -341,6 +343,15 @@ func install(ctx context.Context, client *protocol.Client, dir string, manifest 
 		}
 	}
 
+	// Whether these bytes are ours to remove later is decided before they land.
+	// Once the rename has happened the file is ours by any test that can be applied
+	// to it, and the only question that matters — did something stand here that we
+	// did not put there — has stopped being answerable. Absence is what has to be
+	// proven: a directory this program cannot see is not a directory it may clean.
+	var wasEmpty bool
+	if _, err := os.Stat(filepath.Join(dir, name)); errors.Is(err, os.ErrNotExist) {
+		wasEmpty = true
+	}
 	if err := os.Rename(staged, filepath.Join(dir, name)); err != nil {
 		return State{}, err
 	}
@@ -357,6 +368,7 @@ func install(ctx context.Context, client *protocol.Client, dir string, manifest 
 		ValidTo:     manifest.Snapshot.ValidTo,
 		Revision:    manifest.Source.Revision,
 		UpdatedAt:   manifest.UpdatedAt,
+		Owned:       wasEmpty || book.claimsOwnership(name),
 	}
 	// The record for this cache address is replaced, and only the payload that
 	// record named is this refresh's to remove: every other file here was made by
@@ -371,13 +383,33 @@ func install(ctx context.Context, client *protocol.Client, dir string, manifest 
 	if err := writeBook(dir, book); err != nil {
 		return State{}, err
 	}
-	// Content addressing lets another cache or an adapter's own record
-	// name the same file. Moving this cache's record doesn't move theirs.
-	if replaced.File != "" && replaced.File != next.File && !book.References(replaced.File, client.Base.String()) &&
-		!slices.ContainsFunc(avoid, func(keep Avoid) bool { return keep(replaced.File) }) {
+	// Content addressing lets another cache name the same file, so a record is not
+	// deleted while any other cache's record still names its payload. And a record
+	// that never claimed ownership is not a deletion order at all: the bytes it
+	// describes may be shared with a source this build cannot enumerate, and a
+	// forecast that stops being readable in the middle of someone's offline replay
+	// is a worse failure than a payload that outlives its usefulness
+	// (issue #52; ADR 0013).
+	if replaced.File != "" && replaced.Owned && replaced.File != next.File &&
+		!book.References(replaced.File, client.Base.String()) {
 		os.Remove(filepath.Join(dir, replaced.File))
 	}
 	return next, nil
+}
+
+// claimsOwnership reports whether some record here already says these bytes were put
+// down by this program. Ownership belongs to the payload rather than to whichever
+// record happens to describe it: content addressing lets two caches name one file, and
+// the day the first of them moves on cannot turn that file into one nobody may remove,
+// any more than a record arriving second can make it removable when nothing here ever
+// wrote it (issue #1 story 40; issue #52; ADR 0013).
+func (b Book) claimsOwnership(file string) bool {
+	for _, state := range b.Sources {
+		if state.File == file && state.Owned {
+			return true
+		}
+	}
+	return false
 }
 
 // recordHeld notes, for the endpoint being refreshed, that the payload already in
@@ -398,6 +430,11 @@ func recordHeld(dir string, book Book, base string, manifest *protocol.Manifest,
 	if err != nil {
 		return State{}, fmt.Errorf("the snapshot already in this directory is not what this cache says it is: %w", err)
 	}
+	// The bytes were already here, so this record inherits whatever is known about
+	// how they arrived rather than inventing a claim of its own: bytes this program
+	// installed through one cache stay its to reclaim when a second cache offers the
+	// same file, and bytes it never wrote stay nobody's
+	// (issue #1 story 40; issue #52).
 	held := State{
 		Base:        base,
 		ETag:        etag,
@@ -411,6 +448,7 @@ func recordHeld(dir string, book Book, base string, manifest *protocol.Manifest,
 		ValidTo:     manifest.Snapshot.ValidTo,
 		Revision:    manifest.Source.Revision,
 		UpdatedAt:   manifest.UpdatedAt,
+		Owned:       book.claimsOwnership(file),
 	}
 	if book.Sources == nil {
 		book.Sources = map[string]State{}

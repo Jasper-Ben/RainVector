@@ -62,11 +62,6 @@ class TripViewModelTest {
         var validate = """{"ok":true,"canonical":"https://private.example/rainvector/"}"""
         var test = """{"status":"ok","base":"https://private.example/rainvector/","protocol":"1.0",
             "forecasts":[{"provider":"knmi","region":"nl","schemaVersion":1}]}"""
-        // The direct-mode answers, swapped per test for the same reason:
-        // the KNMI fake that decides them lives on the Go side of the
-        // binding (issue #18).
-        var refreshDirect = """{"status":"refreshed"}"""
-        var knmiTest = """{"status":"ok","latestFile":"RAD_NL25_RAC_FM_202612130600.h5"}"""
         var compare = comparisonAnswer
         // Makes a comparison call fail the way one does when the cache it was
         // reading was replaced underneath it.
@@ -94,20 +89,7 @@ class TripViewModelTest {
         }
         override fun snapshotStatus(request: String): String { calls += "status($request)"; return status }
         override fun refreshFromCache(request: String): String { calls += "refresh($request)"; return refresh }
-        override fun refreshDirect(request: String): String { calls += "refreshDirect($request)"; return refreshDirect }
         override fun testCache(request: String): String { calls += "test($request)"; return test }
-        // Fires while a key test is on its way, the way the store hook
-        // races a listing: the race a deletion can win over a verdict.
-        var onKNMITest: (() -> Unit)? = null
-        // When set, the question dies on the wire instead: the hook fires
-        // first, the failure after — the race a deletion can win even when
-        // the answer never arrives.
-        var knmiDown: (() -> Unit)? = null
-        override fun testKNMI(request: String): String {
-            calls += "testKNMI($request)"; onKNMITest?.invoke()
-            knmiDown?.let { it(); throw java.io.IOException("the wire went dead") }
-            return knmiTest
-        }
         override fun validateCacheAddress(request: String): String {
             calls += "validate($request)"; return validate
         }
@@ -170,9 +152,8 @@ class TripViewModelTest {
     /** The Keystore vault as a map, with the lookups recorded: which
      *  address a credential was fetched for is a fact a test can see
      *  (issue #17 criterion 2). */
-    class Secrets : CredentialStore, ApiKeyStore {
+    class Secrets : CredentialStore {
         val saved = mutableMapOf<String, Credential>()
-        val keys = mutableMapOf<String, String>()
         val calls = mutableListOf<String>()
         override fun credential(base: String): Credential? {
             calls += "credential($base)"
@@ -187,19 +168,6 @@ class TripViewModelTest {
             calls += "clear-credential($base)"
             saved.remove(base)
         }
-        override fun apiKey(base: String): String? {
-            calls += "apiKey($base)"
-            return keys[base]
-        }
-        override fun hasKey(base: String): Boolean = keys.containsKey(base)
-        override fun saveKey(base: String, key: String) {
-            calls += "save-key($base)"
-            keys[base] = key
-        }
-        override fun clearKey(base: String) {
-            calls += "clear-key($base)"
-            keys.remove(base)
-        }
     }
 
     private fun viewModel(
@@ -210,7 +178,7 @@ class TripViewModelTest {
     ) {
         val dispatcher = StandardTestDispatcher()
         runTest(dispatcher) {
-            val model = TripViewModel(fake, gate, secrets, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher)
+            val model = TripViewModel(fake, gate, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher)
             runCurrent()
             body(model, fake)
         }
@@ -223,6 +191,22 @@ class TripViewModelTest {
             model.refresh()
             runCurrent()
             assertTrue("a refresh before confirming must not reach the backend", fake.calls.none { it.startsWith("refresh") })
+            assertNotNull(model.state.value.error)
+        }
+    }
+
+    @Test
+    fun `a stored source kind this build retired asks for a choice and dials nothing`() {
+        val fake = Fake()
+        // "direct" is the value an older release stored for provider access
+        // with a personal key, which this build removed outright (issue #52).
+        // It is not a source here, and a hosted confirmation left over from
+        // before it was chosen is not consent to use the hosted cache now.
+        viewModel(fake, Gate(hostedConfirmed = true, sourceKind = "direct")) { model, _ ->
+            assertFalse("a retired kind read as a chosen source", model.state.value.confirmed)
+            model.refresh()
+            runCurrent()
+            assertTrue("a retired kind dialled the hosted cache", fake.calls.none { it.startsWith("refresh") })
             assertNotNull(model.state.value.error)
         }
     }
@@ -1090,6 +1074,45 @@ class TripViewModelTest {
             assertEquals("address", done.kind)
             assertTrue(done.message!!.contains("hosted cache"))
             assertFalse("the hosted service received no test", fake.calls.any { it.startsWith("test(") })
+        }
+    }
+
+    @Test
+    fun `the cache editor refuses the provider API host in both of its actions`() {
+        val fake = Fake()
+        val provider = "https://${SettingsStore.PROVIDER_API_HOST}/"
+        fake.validate = """{"ok":true,"canonical":"$provider"}"""
+        val secrets = Secrets()
+        val gate = Gate(hostedConfirmed = true)
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startCacheSetup()
+            model.setDraftBase("https://${SettingsStore.PROVIDER_API_HOST}")
+            runCurrent()
+            assertEquals(provider, model.state.value.validatedDraftBase)
+            model.testConnection()
+            runCurrent()
+            val done = model.state.value.connection as ConnectionState.Done
+            assertEquals("failed", done.status)
+            assertEquals("address", done.kind)
+            assertTrue("the answer says why the address is refused",
+                done.message!!.contains("not a RainVector cache"))
+            assertTrue("the password never goes there", fake.calls.none { it.startsWith("test(") })
+            model.savePrivateSource()
+            runCurrent()
+            assertNotNull(model.state.value.error)
+            assertEquals(SettingsStore.KIND_HOSTED, gate.sourceKind)
+            assertTrue("no credential was saved for the provider's address", secrets.saved.isEmpty())
+            // The formal spelling is the same endpoint: a host guard that
+            // stopped one must stop the other (issue #18 criterion 3).
+            fake.validate = """{"ok":true,"canonical":"https://${SettingsStore.PROVIDER_API_HOST}."}"""
+            model.setDraftBase("https://mirror.example/")
+            runCurrent()
+            model.testConnection()
+            runCurrent()
+            val dotted = model.state.value.connection as ConnectionState.Done
+            assertEquals("failed", dotted.status)
+            assertEquals("address", dotted.kind)
+            assertTrue("the password never goes there either", fake.calls.none { it.startsWith("test(") })
         }
     }
 

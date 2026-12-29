@@ -47,7 +47,7 @@ class SettingsStoreTest {
         val fake = TripViewModelTest.Fake()
         val secrets = TripViewModelTest.Secrets()
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val model = TripViewModel(fake, gate, secrets, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher)
+        val model = TripViewModel(fake, gate, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher)
         runCurrent()
 
         assertEquals("https://cache.rainvector.fancydomain.eu", model.state.value.hostedBase)
@@ -77,25 +77,19 @@ class SettingsStoreTest {
     }
 
     @Test
-    fun `legacy confirmation migration preserves private and direct sources`() = runTest {
+    fun `legacy confirmation migration preserves a private source`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        for (kind in listOf(SettingsStore.KIND_CACHE, SettingsStore.KIND_DIRECT)) {
-            val gate = SettingsStore(preferences(
-                "hosted_confirmed" to true,
-                "source_kind" to kind,
-                "cache_base" to "https://private.example/",
-            ))
-            val fake = TripViewModelTest.Fake()
-            val secrets = TripViewModelTest.Secrets()
-            val model = TripViewModel(fake, gate, secrets, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher)
-            runCurrent()
-            assertTrue("the saved private choice remains confirmed", model.state.value.confirmed)
-            if (kind == SettingsStore.KIND_CACHE) {
-                assertEquals(WeatherSource.SelfHosted("https://private.example/"), model.state.value.source)
-            } else {
-                assertEquals(WeatherSource.Direct(), model.state.value.source)
-            }
-            assertTrue("starting the app contacts no weather source", fake.calls.none { it.startsWith("refresh") })
-        }
+        val gate = SettingsStore(preferences(
+            "hosted_confirmed" to true,
+            "source_kind" to SettingsStore.KIND_CACHE,
+            "cache_base" to "https://private.example/",
+        ))
+        val fake = TripViewModelTest.Fake()
+        val secrets = TripViewModelTest.Secrets()
+        val model = TripViewModel(fake, gate, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher)
+        runCurrent()
+        assertTrue("the saved private choice remains confirmed", model.state.value.confirmed)
+        assertEquals(WeatherSource.SelfHosted("https://private.example/"), model.state.value.source)
+        assertTrue("starting the app contacts no weather source", fake.calls.none { it.startsWith("refresh") })
     }
 }

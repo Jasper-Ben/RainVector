@@ -49,12 +49,13 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
     companion object {
         const val KIND_HOSTED = "hosted"
         const val KIND_CACHE = "cache"
-        const val KIND_DIRECT = "direct"
 
-        /** Direct mode's source, named by the provider's canonical API
-         *  address — the one spelling the phone's direct code, the vault
-         *  entry and the saved setting all agree on (issue #18). */
-        const val DIRECT_BASE = "https://api.dataplatform.knmi.nl/"
+        /** The provider's own API host, named here for one purpose only: so
+         *  the cache editor can refuse to aim a cache password at it (issue
+         *  #18 criterion 3, kept by issue #52). Nothing else in the app
+         *  speaks to it — the phone contacts no provider API at all, only
+         *  the RainVector cache it was pointed at. */
+        const val PROVIDER_API_HOST = "api.dataplatform.knmi.nl"
 
         // The address the hosted cache will have. It is a constant in a
         // preview whose hosted mode is the only source a traveler has
@@ -65,11 +66,10 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
     }
 }
 
-/** Which of the sources the traveler last chose, and the saved private
- *  address. KIND_DIRECT selects KNMI direct access, whose identity is the
- *  DIRECT_BASE constant and needs no address of its own; cacheBase belongs
- *  to the cache alone. A device remembers the choice; it never decides one
- *  by itself. */
+/** Which of the two caches the traveler last chose, and the saved private
+ *  address: KIND_HOSTED the confirmation screen's constant, KIND_CACHE an
+ *  address typed and saved, which is what cacheBase records. A device
+ *  remembers the choice; it never decides one by itself. */
 interface SourceChoice {
     var sourceKind: String
     var cacheBase: String

@@ -2,10 +2,11 @@
 
 // Command rainvector evaluates planned trips against a locally available
 // forecast snapshot. trip and compare perform no network requests; refresh
-// is the one command that reaches out, and it reaches exactly one place —
-// the KNMI Open Data API, with the user's own key (DESIGN.md 4.3).
-// Everything from GPX parsing to departure ranking happens on this machine
-// (ADR 0001).
+// is the one command that reaches out, and it reaches exactly one place — the
+// RainVector cache the machine names, hosted or self-hosted, with no
+// credential of the weather provider's anywhere in it (DESIGN.md 4.3,
+// issue #52). Everything from GPX parsing to departure ranking happens on this
+// machine (ADR 0001).
 package main
 
 import (
@@ -154,10 +155,10 @@ func (flags evaluationFlags) options(answer time.Time) (forecast.Options, error)
 
 // snapshotFlags name the one forecast a command evaluates. Nothing here fetches
 // anything: the payload is already on this machine, placed there by an explicit
-// refresh — direct or from a cache (issues #26 and #9) — or written by the
-// publisher. Offline evaluation has this one input: the provider's HDF5 pair
-// is what a refresh reads on its way in, never something a trip re-pairs on
-// every open (ADR 0005: one snapshot reader).
+// refresh from a cache (issues #26 and #9) or written by the publisher. Offline
+// evaluation has this one input: the provider's HDF5 pair is what a refresh
+// reads on its way in, never something a trip re-pairs on every open
+// (ADR 0005: one snapshot reader).
 type snapshotFlags struct {
 	Snapshot string `type:"existingfile" help:"An installed snapshot payload (rainvector-snapshot-v1); refresh names the file it installed."`
 }
@@ -318,7 +319,7 @@ func run(args []string, stdout io.Writer) error {
 		Version bool       `help:"Print the version and exit."`
 		Trip    tripCmd    `cmd:"" help:"Evaluate one GPX route and departure against a local forecast snapshot."`
 		Compare compareCmd `cmd:"" help:"Compare candidate departures in a window against a local forecast snapshot."`
-		Refresh refreshCmd `cmd:"" help:"Download the newest KNMI forecast with your own Open Data key, for offline evaluation."`
+		Refresh refreshCmd `cmd:"" help:"Fetch the newest forecast from a RainVector cache, for offline evaluation."`
 		Cache   cacheCmd   `cmd:"" help:"Ask a cache endpoint about itself, without refreshing anything from it."`
 	}
 	parser, err := kong.New(&cli,

@@ -29,3 +29,12 @@ func printCacheAnswer(verb string, out io.Writer, dir string, state cacheclient.
 	fmt.Fprintf(out, "valid=%s..%s\n", formatTime(state.ValidFrom), formatTime(state.ValidTo))
 	fmt.Fprintf(out, "cache=%s\n", filepath.Join(dir, cacheclient.StateName))
 }
+
+// printNotes says the observations a refresh noticed on its way to its
+// verdict, one to a line. They travel with the answer rather than inside it,
+// because none of them is the verdict.
+func printNotes(out io.Writer, notes []string) {
+	for _, note := range notes {
+		fmt.Fprintf(out, "note: %s\n", note)
+	}
+}

@@ -67,7 +67,10 @@ on an operator's own endpoint.
 ## The four installs
 
 Create the two Secrets first; the chart names them and never creates them,
-exactly as compose mounts files you created:
+exactly as compose mounts files you created. `knmi-open-data-key` is this
+cache's own provider credential — what the ingestion workload reads KNMI with —
+and nothing a client of this deployment needs: the app and the CLI speak to the
+cache address alone, with no key of their own (ADR 0013).
 
 ```sh
 kubectl -n rainvector create secret generic knmi-open-data-key \

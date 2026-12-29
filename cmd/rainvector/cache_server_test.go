@@ -24,6 +24,7 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/server/distribution"
 	"github.com/Jasper-Ben/RainVector/internal/server/storage"
+	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
 // These runs put this command on the far side of a real cache: the store a
@@ -762,80 +763,6 @@ func TestAPayloadTwoCachesInstalledIsNotTidiedAway(t *testing.T) {
 	}
 }
 
-func TestCacheRefreshLeavesDirectSnapshotAlone(t *testing.T) {
-	const key = "knmi-shared-payload-key"
-	fmName, rtName, fmBytes, rtBytes, fmCreated, fmModified, rtCreated, rtModified, _, _ := knmiFixturePair(t)
-	provider := newKNMIFake(t, key)
-	provider.set("radar_forecast", "2.0", fmName, &fakeFile{body: fmBytes, created: fmCreated, lastModified: fmModified})
-	provider.set("nl_rdr_data_rtcor_5m", "1.0", rtName, &fakeFile{body: rtBytes, created: rtCreated, lastModified: rtModified})
-	t.Setenv("KNMI_OPEN_DATA_API_KEY", key)
-	correction := correctedPayload(t)
-
-	for _, test := range []struct {
-		name    string
-		damaged bool
-	}{
-		{name: "readable direct record"},
-		{name: "damaged direct record", damaged: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
-			cache := serveForecastPair(t, fmName, rtName)
-			defer cache.close()
-
-			var out bytes.Buffer
-			if err := run([]string{"refresh", "--dir", dir, "--api-url", provider.server.URL}, &out); err != nil {
-				t.Fatalf("direct refresh: %v\n%s", err, out.String())
-			}
-			recordPath := filepath.Join(dir, directStateFileName)
-			before := readDirectRecord(t, recordPath)
-			shared := before.Snapshot.File
-			cacheArgs := []string{"refresh", "--cache", cache.address(), "--dir", dir}
-			out.Reset()
-			if err := run(cacheArgs, &out); err != nil {
-				t.Fatalf("first cache refresh: %v\n%s", err, out.String())
-			}
-			if got := recordFor(t, dir, cache.address()).File; shared == "" || got != shared {
-				t.Fatalf("direct and cache refreshes should name the same payload: %q and %q", shared, got)
-			}
-
-			recordBytes, err := os.ReadFile(recordPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if test.damaged {
-				// The record still names the shared payload but can no longer be parsed.
-				recordBytes = append(recordBytes, '!')
-				if err := os.WriteFile(recordPath, recordBytes, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			cache.offer(correction)
-			out.Reset()
-			if err := run(cacheArgs, &out); err != nil {
-				t.Fatalf("cache refresh after a correction: %v\n%s", err, out.String())
-			}
-			if got := recordFor(t, dir, cache.address()).File; got == "" || got == shared {
-				t.Fatalf("the cache has not moved to its corrected payload:\n%s", out.String())
-			}
-			if after, err := os.ReadFile(recordPath); err != nil || !bytes.Equal(after, recordBytes) {
-				t.Errorf("the cache refresh did not leave the direct record unchanged: %v", err)
-			}
-			path := filepath.Join(dir, shared)
-			if digest, err := digestFile(path); err != nil || digest != before.Snapshot.SHA256 {
-				t.Errorf("the cache refresh left the direct record naming an unusable payload: digest=%q, err=%v", digest, err)
-			}
-
-			out.Reset()
-			if err := run([]string{"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
-				"--depart", "2026-12-13T06:00:00Z", "--now", "2026-12-13T06:00:00Z", "--snapshot", path}, &out); err != nil {
-				t.Errorf("the direct snapshot cannot answer a trip offline: %v\n%s", err, out.String())
-			}
-		})
-	}
-}
-
 // TestACacheThatOfferedBytesAnotherCacheDeliveredRecordsThem is the other half of a
 // directory shared between two operators: the second cache offers bytes the first one
 // already delivered, so there is nothing to download and the answer says `current`. The
@@ -1010,5 +937,100 @@ func TestACacheCannotMoveTheRollbackFloorWithARestatedManifest(t *testing.T) {
 	if err := run([]string{"refresh", "--cache", neighbour.address(), "--dir", dir}, &third); err != nil {
 		t.Fatalf("the next honest forecast could not be installed after the restatement was refused: %v\n%s",
 			err, third.String())
+	}
+}
+
+// Content addressing gives one forecast one file name whoever fetched it, so a payload
+// can be standing in this directory because an older release's installer put it there,
+// or because a machine was restored, or because a person copied it in. A record cannot
+// see those other claims, so it is not entitled to delete: the privilege reaches only
+// bytes this program put down on empty space, because an offline replay that loses its
+// payload halfway through the trip is a worse failure than a file that outlives its
+// usefulness (issue #52; ADR 0013).
+func TestRefreshReclaimsOnlyThePayloadsItWroteItself(t *testing.T) {
+	correction, restated := correctedPayload(t), otherCorrectedPayload(t)
+
+	// What this build wrote into empty space is what it may reclaim, so that moving
+	// on to a newer forecast does not pile up a payload per refresh.
+	written := t.TempDir()
+	first := serveForecastPair(t, decemberForecastFile, decemberAccumulationFile)
+	defer first.close()
+	var out bytes.Buffer
+	if err := run([]string{"refresh", "--cache", first.address(), "--dir", written}, &out); err != nil {
+		t.Fatalf("installing the forecast this build is to reclaim: %v\n%s", err, out.String())
+	}
+	doomed := filepath.Join(written, recordFor(t, written, first.address()).File)
+	first.offer(correction)
+	out.Reset()
+	if err := run([]string{"refresh", "--cache", first.address(), "--dir", written}, &out); err != nil {
+		t.Fatalf("refreshing past the payload this build wrote: %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(doomed); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a payload this build installed into empty space was left behind: %v", err)
+	}
+
+	// An install landing on a file that was already here claims nothing, and the
+	// refresh after it leaves that file where it stands.
+	inherited := t.TempDir()
+	standing := serveForecastPair(t, decemberForecastFile, decemberAccumulationFile)
+	defer standing.close()
+	pair := payloadOfPair(t, decemberForecastFile, decemberAccumulationFile)
+	shared := snapshot.PayloadFileName(hashOf(pair))
+	if err := os.WriteFile(filepath.Join(inherited, shared), pair, 0o644); err != nil {
+		t.Fatalf("standing in a payload this build did not write: %v", err)
+	}
+	out.Reset()
+	if err := run([]string{"refresh", "--cache", standing.address(), "--dir", inherited}, &out); err != nil {
+		t.Fatalf("installing onto a payload that was already here: %v\n%s", err, out.String())
+	}
+	record := recordFor(t, inherited, standing.address())
+	if record.Owned {
+		t.Error("installing onto a file that already existed claimed ownership of it")
+	}
+	if record.File != filepath.Base(shared) {
+		t.Fatalf("the record names %q, not the payload that stood here (%q)", record.File, shared)
+	}
+	standing.offer(restated)
+	out.Reset()
+	if err := run([]string{"refresh", "--cache", standing.address(), "--dir", inherited}, &out); err != nil {
+		t.Fatalf("refreshing past a payload this build never wrote: %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(inherited, record.File)); err != nil {
+		t.Errorf("the payload this build never wrote was deleted: %v", err)
+	}
+
+	// Two caches can name one file, and the claim belongs to the file rather than to
+	// whichever record mentions it first: the payload is reclaimed once the last of
+	// them has moved on, not when the first of them does.
+	sharedDir := t.TempDir()
+	left, right := serveForecastPair(t, decemberForecastFile, decemberAccumulationFile),
+		serveForecastPair(t, decemberForecastFile, decemberAccumulationFile)
+	defer left.close()
+	defer right.close()
+	for _, cache := range []*fakeCache{left, right} {
+		out.Reset()
+		if err := run([]string{"refresh", "--cache", cache.address(), "--dir", sharedDir}, &out); err != nil {
+			t.Fatalf("installing the forecast both caches offer: %v\n%s", err, out.String())
+		}
+	}
+	sharedFile := filepath.Join(sharedDir, recordFor(t, sharedDir, left.address()).File)
+	if name := recordFor(t, sharedDir, right.address()).File; filepath.Base(sharedFile) != name {
+		t.Fatalf("the two caches did not come to share one payload: %q and %q", sharedFile, name)
+	}
+	left.offer(correction)
+	out.Reset()
+	if err := run([]string{"refresh", "--cache", left.address(), "--dir", sharedDir}, &out); err != nil {
+		t.Fatalf("moving the first cache on: %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(sharedFile); err != nil {
+		t.Errorf("the payload was reclaimed while the second cache still named it: %v", err)
+	}
+	right.offer(restated)
+	out.Reset()
+	if err := run([]string{"refresh", "--cache", right.address(), "--dir", sharedDir}, &out); err != nil {
+		t.Fatalf("moving the second cache on: %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(sharedFile); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the payload both caches had moved off was left behind: %v", err)
 	}
 }

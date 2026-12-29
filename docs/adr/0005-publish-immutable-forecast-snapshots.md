@@ -6,6 +6,8 @@ Keep the payload referenced by the latest manifest even after its validity ends.
 
 ## Direct-access retention
 
+Status: retired along with direct access itself (ADR 0013). What survives here is the rule that mattered — one normalized payload per forecast, one reader, and a publisher's normalization rather than a client's — and the payloads this section describes are history, not a supported source.
+
 Direct access retains only the last good normalized forecast snapshot for its weather source, in the same format as cached forecasts. The direct client and cache publisher use the same provider pairing and normalization at refresh. Offline evaluation uses one snapshot reader and does not reopen the raw HDF5 pair. Sharing the format does not require the direct client to use the cache protocol or contact a cache endpoint. [#9](https://github.com/Jasper-Ben/RainVector/issues/9) defines the v1 encoding and decode limits based on real files and representative Android measurements.
 
 Verify and report a snapshot digest covering the stored data, domain mask and metadata used for evaluation. Separately retain both KNMI dataset names and versions, file identifiers, provider revision records and source content hashes, plus the normalization version, as forecast provenance. The source hashes identify the original files but cannot recover their bytes. Fixing normalization or mask derivation requires re-ingesting the source pair into a new snapshot; it does not change an installed snapshot.

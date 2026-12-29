@@ -302,10 +302,11 @@ func TestCacheRequestsSayNothingAboutTheTrip(t *testing.T) {
 	}
 }
 
-// TestCacheModeNeedsNoProviderKeyAndRefusesADirectEndpoint: a cache refresh is
-// not direct access with a second URL bolted on, and it must work on a machine
-// that has never heard of a KNMI key.
-func TestCacheModeNeedsNoProviderKeyAndRefusesADirectEndpoint(t *testing.T) {
+// TestCacheModeNeedsNoProviderKeyAndRefusesTheProvider: a cache refresh is the
+// only refresh there is, it must work on a machine that has never heard of a
+// KNMI key, and the provider's own address is not a cache under any spelling
+// (issue #52).
+func TestCacheModeNeedsNoProviderKeyAndRefusesTheProvider(t *testing.T) {
 	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
 	defer cache.close()
 	dir := t.TempDir()
@@ -320,6 +321,7 @@ func TestCacheModeNeedsNoProviderKeyAndRefusesADirectEndpoint(t *testing.T) {
 	for _, args := range [][]string{
 		{"refresh", "--cache", cache.address(), "--api-url", "https://api.example", "--dir", dir},
 		{"refresh", "--cache", cache.address(), "--key-file", filepath.Join(t.TempDir(), "key"), "--dir", dir},
+		{"refresh", "--cache", "https://api.dataplatform.knmi.nl", "--dir", dir},
 		{"refresh", "--cache", "http://cache.example", "--dir", dir},
 		{"refresh", "--cache", "https://cache.example?token=secret", "--dir", dir},
 	} {
@@ -330,7 +332,7 @@ func TestCacheModeNeedsNoProviderKeyAndRefusesADirectEndpoint(t *testing.T) {
 			continue
 		}
 		if strings.Contains(err.Error(), "KNMI Open Data API key") {
-			t.Errorf("%v fell through to direct access and asked for a key: %v", args, err)
+			t.Errorf("%v asked for a provider key: %v", args, err)
 		}
 	}
 }

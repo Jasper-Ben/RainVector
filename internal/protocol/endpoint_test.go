@@ -125,6 +125,31 @@ func TestPlaintextIsRefusedWhereverTheAddressIs(t *testing.T) {
 	}
 }
 
+// A host is spelled in the characters every resolver reads the same way. Folding an
+// internationalized name instead would make one string two hosts depending on the
+// machine doing the reading, and the second reading could be the provider's own API:
+// the guard that refuses to carry a cache credential there compares names, and a name
+// written in another alphabet is not the name it compares. A host that really needs
+// non-Latin letters still has the punycode spelling, which is ASCII and works here
+// like anywhere else (DESIGN.md 4.3; issue #52).
+func TestAHostIsSpelledInCharactersResolversAgreeOn(t *testing.T) {
+	for _, address := range []string{
+		"https://ａpi.example.org/",   // a fullwidth Latin "a"
+		"https://cache.example.рф/",  // Cyrillic letters, of a real registry
+		"https://сache.example.org/", // a Cyrillic "с" wearing a Latin one
+	} {
+		if got, err := Address(address); err == nil {
+			t.Errorf("Address(%q) = %s, a host only some resolvers will read this way", address, got)
+		}
+	}
+	if got, err := Address("https://CACHE.Example.ORG/rainvector/"); err != nil {
+		t.Errorf("refusing an ASCII host typed in the wrong case: %v (%s)", err, got)
+	}
+	if got, err := Address("https://xn--s1-ddd.example.org/"); err != nil {
+		t.Errorf("refusing a punycode host, which is plain ASCII to look up: %v (%s)", err, got)
+	}
+}
+
 // The directory of installed snapshots keys its record of what each cache
 // installed by that cache's address, so two spellings of one endpoint must be one
 // key: a trailing slash an operator happened to type cannot be what decides

@@ -59,6 +59,16 @@ func Address(raw string) (*url.URL, error) {
 	if parsed.Host == "" {
 		return nil, fmt.Errorf("the cache address %s names no host", quotable(parsed))
 	}
+	// A host is spelled in the characters a lookup can be agreed on, because a
+	// name in another alphabet is one name to a resolver that applies the
+	// internationalization rules and a different name to one that does not — and a
+	// credential cannot travel on that disagreement. Refusing rather than folding is
+	// also what leaves the guard on the provider's own host nothing left to try:
+	// case, a trailing dot, a port and a mount are spellings of one host, and this
+	// rule closes the rest (DESIGN.md 4.3; issue #52).
+	if !isASCII(parsed.Host) {
+		return nil, fmt.Errorf("the cache address %s names a host spelled in characters resolvers disagree on; spell the host in letters, digits, dots and hyphens, and use its punycode form if it has one", quotable(parsed))
+	}
 	for _, segment := range strings.Split(parsed.Path, "/") {
 		if segment == ".." {
 			return nil, fmt.Errorf("the cache address %s climbs above the server's root; a cache is addressed by the directory it is mounted under", quotable(parsed))
@@ -92,6 +102,18 @@ func Address(raw string) (*url.URL, error) {
 	}
 	parsed.RawPath, parsed.Path = escaped, plain
 	return parsed, nil
+}
+
+// isASCII reports whether a host is spelled only in bytes every resolver reads
+// the same way: no byte at or above 0x80 means no internationalized name left to
+// normalize, one way or the other.
+func isASCII(host string) bool {
+	for i := range len(host) {
+		if host[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // quotable is an address as it may be repeated back to whoever typed it: the

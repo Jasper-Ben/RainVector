@@ -89,9 +89,10 @@ func TestACacheTestAsksTheCacheOneQuestion(t *testing.T) {
 	}
 }
 
-// A cache is chosen by its address and its credential, and nothing else: a KNMI key
-// must not be reachable from this path at all, because a key that can be sent to a
-// cache eventually will be (DESIGN.md 4.3, issue #1 stories 38 and 43).
+// A cache is chosen by its address and its credential, and nothing else. The
+// provider's API is neither: it speaks no RainVector protocol, and a test is a
+// request, so the address it dials is where a cache password would arrive
+// (DESIGN.md 4.3; issue #1 stories 38 and 43; issue #52).
 func TestACacheTestNeedsNoProviderKeyAndIgnoresOne(t *testing.T) {
 	t.Setenv("KNMI_OPEN_DATA_API_KEY", "a-key-that-must-not-travel")
 	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
@@ -99,12 +100,18 @@ func TestACacheTestNeedsNoProviderKeyAndIgnoresOne(t *testing.T) {
 	if err := run([]string{"cache", "test", "--cache", cache.address()}, &stdout); err != nil {
 		t.Fatalf("testing a cache with a provider key in the environment: %v\n%s", err, stdout.String())
 	}
-	// Naming a KNMI endpoint beside a cache is a contradiction rather than a
-	// preference, and it is refused the same way refresh refuses it.
-	var noisy bytes.Buffer
-	if err := run([]string{"cache", "test", "--cache", cache.address(),
-		"--api-url", "https://api.dataplatform.knmi.nl"}, &noisy); err == nil {
-		t.Errorf("a connection test accepted a KNMI endpoint beside the cache:\n%s", noisy.String())
+	// The option that used to name a provider endpoint is gone from the grammar,
+	// and naming the provider's address as the cache is refused before anything
+	// is dialled.
+	for _, args := range [][]string{
+		{"cache", "test", "--cache", cache.address(), "--api-url", "https://api.dataplatform.knmi.nl"},
+		{"cache", "test", "--cache", "https://api.dataplatform.knmi.nl"},
+		{"cache", "test", "--cache", "https://api.dataplatform.knmi.nl:443/knmi"},
+	} {
+		var refused bytes.Buffer
+		if err := run(args, &refused); err == nil {
+			t.Errorf("a connection test accepted %v:\n%s", args[2:], refused.String())
+		}
 	}
 }
 

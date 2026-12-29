@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -195,6 +197,13 @@ func publishedPair(t *testing.T, forecastName, accumulationName string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+// hashOf is the digest a payload is addressed by, computed here rather than by
+// the code under test.
+func hashOf(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // payloadOfPair encodes one KNMI pair into the payload a cache would publish.

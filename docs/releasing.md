@@ -107,10 +107,13 @@ release image in hand, the cut runs the workflows those artifacts support:
 1. **The module** — build, vet, gofmt and `go test` for every package,
    recorded on the sheet as `tools/check.sh`.
 2. **CLI workflows** — the release binary answers `--version` with the tag
-   and commit, refreshes a forecast from the controlled provider (the
-   committed fixtures, a fictional key), and then evaluates a trip and
-   compares a departure window from what that refresh installed. Offline
-   evaluation needs no network, so this half also proves it stays that way.
+   and commit, and then evaluates a trip and compares a departure window from
+   a payload the release cache built by ingesting the controlled provider (the
+   committed fixtures, a fictional key). The key is the cache's in that run and
+   the client never holds one, which is the whole arrangement of ADR 0013;
+   offline evaluation needs no network, so this half also proves it stays that
+   way. Refreshing a client's own directory from a served cache over TLS is
+   requirement 3's release-image smoke, with the same release binary.
 3. **The Compose cache workflow** — `tools/compose-smoke.sh` drives the
    deployment of `deploy/compose/` with `RAINVECTOR_CACHE_IMAGE` pointed at
    the release image, on the same runtime that built it: retrieval through
@@ -408,7 +411,7 @@ What a release is built and checked against, and therefore what it claims:
 | Helm chart | Helm 3.13 or newer (4.x is what the flake shell carries and tests); charts install without cluster-admin: no chart asks for cluster-scoped rights |
 | Kubernetes | validated against the v1.37 API schemas (`tools/helm-check.sh`); the cluster smoke runs `kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5`; nothing newer is assumed and nothing older is promised |
 | Android app | `minSdk` 30; the Go bindings are cross-compiled from this source by the pinned toolchain (NDK r27), and the APK is signed by the one release key — installed from the GitHub Release, upgradable only under that key (see *Android release signing*) |
-| Weather | one fixed region (the Netherlands) from the KNMI Data Platform; direct access wants a personal key, cache mode needs only the cache's HTTPS address |
+| Weather | one fixed region (the Netherlands), obtained by a RainVector cache from the KNMI Data Platform: the hosted cache or a self-hosted one. A cache user needs only the cache's HTTPS address; the provider credential belongs to whoever runs the cache (ADR 0013) |
 
 Android artifacts are cut by [`tools/android-build.sh`](../tools/android-build.sh)
 under `.#android` and keep their own verification notes

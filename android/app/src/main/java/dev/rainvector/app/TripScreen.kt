@@ -50,11 +50,10 @@ class MainActivity : ComponentActivity() {
         // clearing (issue #16 criterion 3). filesDir is app-private, and the
         // manifest keeps all of it out of cloud backup (DESIGN.md 7.1).
         val routes = File(filesDir, "saved-routes").also { it.mkdirs() }
-        // Cache credentials and the direct-mode provider key share one
-        // Keystore-backed vault file that lives outside every backup set:
-        // no cloud sync, no device-to-device transfer, no export carries a
-        // password or a key off the device that was given it (issue #1
-        // story 42; issue #17 criterion 2; issue #18 criterion 1).
+        // Cache credentials live in one Keystore-backed vault file outside
+        // every backup set: no cloud sync, no device-to-device transfer, no
+        // export carries a password off the device that was given it (issue
+        // #1 story 42; issue #17 criterion 2).
         val credentials = SecretVault(
             File(noBackupFilesDir, "cache-credentials.bin"),
             KeystoreCipherBox(),
@@ -63,7 +62,6 @@ class MainActivity : ComponentActivity() {
             backend = GoBackend(),
             gate = SettingsStore(applicationContext),
             secrets = credentials,
-            apiKeys = credentials,
             weatherDir = dir.absolutePath,
             routesDir = routes.absolutePath,
             scope = scope,
@@ -157,12 +155,6 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
             onTest = model::testConnection,
             onSave = model::savePrivateSource,
             onClearCredential = model::clearCredential,
-            onSetUpDirect = model::startDirectSetup,
-            onCancelDirect = model::cancelDirectSetup,
-            onKey = model::setDraftKey,
-            onTestKey = model::testKey,
-            onSaveDirect = model::saveDirectSource,
-            onClearKey = model::clearDirectKey,
         )
         return
     }
@@ -180,7 +172,7 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                 Text(it, Modifier.padding(12.dp))
             }
         }
-        SnapshotCard(state, onRefresh = model::refresh, onChangeSource = model::startCacheSetup, onSetUpDirect = model::startDirectSetup)
+        SnapshotCard(state, onRefresh = model::refresh, onChangeSource = model::startCacheSetup)
         if (state.editingSource) {
             SourceEditor(
                 state = state,
@@ -192,19 +184,6 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                 onCancel = model::cancelCacheSetup,
                 onClearCredential = model::clearCredential,
                 onChooseHosted = model::confirmHosted,
-                onChooseDirect = model::startDirectSetup,
-            )
-        }
-        if (state.editingDirect) {
-            DirectEditor(
-                state = state,
-                onKey = model::setDraftKey,
-                onTestKey = model::testKey,
-                onSave = model::saveDirectSource,
-                onCancel = model::cancelDirectSetup,
-                onClearKey = model::clearDirectKey,
-                onChooseHosted = model::confirmHosted,
-                onChooseCache = model::startCacheSetup,
             )
         }
         RouteCard(state, onPick = { picker.launch(arrayOf("*/*")) }, onSelect = model::selectSegment,
@@ -247,12 +226,6 @@ fun ConfirmPage(
     onTest: () -> Unit,
     onSave: () -> Unit,
     onClearCredential: () -> Unit,
-    onSetUpDirect: () -> Unit,
-    onCancelDirect: () -> Unit,
-    onKey: (String) -> Unit,
-    onTestKey: () -> Unit,
-    onSaveDirect: () -> Unit,
-    onClearKey: () -> Unit,
 ) {
     Column(
         Modifier.padding(24.dp).fillMaxSize().verticalScroll(rememberScrollState()),
@@ -272,7 +245,6 @@ fun ConfirmPage(
         )
         Button(onClick = onConfirm) { Text("Use the hosted cache") }
         OutlinedButton(onClick = onSetUpPrivate) { Text("Use a cache of my own") }
-        OutlinedButton(onClick = onSetUpDirect) { Text("Use KNMI with my own key") }
         if (state.editingSource) {
             SourceEditor(
                 state = state,
@@ -284,101 +256,7 @@ fun ConfirmPage(
                 onCancel = onCancelPrivate,
                 onClearCredential = onClearCredential,
                 onChooseHosted = onConfirm,
-                onChooseDirect = onSetUpDirect,
             )
-        }
-        if (state.editingDirect) {
-            DirectEditor(
-                state = state,
-                onKey = onKey,
-                onTestKey = onTestKey,
-                onSave = onSaveDirect,
-                onCancel = onCancelDirect,
-                onClearKey = onClearKey,
-                onChooseHosted = onConfirm,
-                onChooseCache = onSetUpPrivate,
-            )
-        }
-    }
-}
-
-/**
- * The direct-mode key editor (issue #18 criterion 1): the traveler's own
- * KNMI Open Data key, typed once, tested with one bounded question, and
- * kept in the Keystore-backed vault that backups never carry. Editing the
- * field changes nothing; Save stores the key and makes direct mode the
- * source, a blank field leaves a saved key standing, and deletion is this
- * screen's own button. What a refresh then sends — your IP address and the
- * moment of the request, and nothing about any route — is said here,
- * before it is true (DESIGN.md 4.3).
- */
-@Composable
-fun DirectEditor(
-    state: UiState,
-    onKey: (String) -> Unit,
-    onTestKey: () -> Unit,
-    onSave: () -> Unit,
-    onCancel: () -> Unit,
-    onClearKey: () -> Unit,
-    onChooseHosted: () -> Unit,
-    onChooseCache: () -> Unit,
-) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("KNMI directly, with your key", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Direct refreshes ask KNMI's own API with a personal Open Data key " +
-                    "(free under KNMI's data terms) and involve no RainVector service at all — " +
-                    "KNMI sees your IP address and the moment of each request, nothing about " +
-                    "your route or position. The key is kept in this device's Keystore-backed " +
-                    "storage and never leaves it: not in backups, not in exports, not in any " +
-                    "request header but KNMI's own."
-            )
-            // The link to the provider's own registration and terms (DESIGN.md 4.3):
-            // the browser says who holds the key, not this app, which asks for none.
-            val browser = androidx.compose.ui.platform.LocalContext.current
-            TextButton(onClick = {
-                browser.startActivity(
-                    android.content.Intent(
-                        android.content.Intent.ACTION_VIEW,
-                        android.net.Uri.parse("https://developer.dataplatform.knmi.nl/register"),
-                    ),
-                )
-            }) { Text("Register with the KNMI developer portal (opens the browser)") }
-            TextButton(onClick = onChooseHosted) { Text("Use the RainVector cache instead") }
-            TextButton(onClick = onChooseCache) { Text("Use a cache of my own instead") }
-            OutlinedTextField(
-                value = state.draftKey,
-                onValueChange = onKey,
-                label = {
-                    Text(if (state.hasSavedKey) "Replace key (blank keeps the saved one)"
-                    else "KNMI Open Data key")
-                },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (state.hasSavedKey) {
-                TextButton(onClick = onClearKey) { Text("Delete the saved key") }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onTestKey, enabled = state.keyCheck != ConnectionState.Running) {
-                    Text("Test key")
-                }
-                Button(onClick = onSave) { Text("Save & use") }
-                TextButton(onClick = onCancel) { Text("Cancel") }
-            }
-            when (val check = state.keyCheck) {
-                ConnectionState.Running -> CircularProgressIndicator(Modifier.size(20.dp))
-                is ConnectionState.Done -> when (check.status) {
-                    "ok" -> Text("KNMI accepts this key — newest forecast file: ${check.message ?: "?"}",
-                        color = MaterialTheme.colorScheme.primary)
-                    else -> Text("KNMI refused (${check.kind ?: "?"}): ${check.message ?: ""}",
-                        color = MaterialTheme.colorScheme.error)
-                }
-                else -> {}
-            }
         }
     }
 }
@@ -402,7 +280,6 @@ fun SourceEditor(
     onCancel: () -> Unit,
     onClearCredential: () -> Unit,
     onChooseHosted: () -> Unit,
-    onChooseDirect: () -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -412,7 +289,6 @@ fun SourceEditor(
             // whoever is editing a self-hosted address is the person most
             // likely to want it (DESIGN.md 4.3.1; issue #1 story 18).
             TextButton(onClick = onChooseHosted) { Text("Use the RainVector cache instead") }
-            TextButton(onClick = onChooseDirect) { Text("Use KNMI with my own key instead") }
             OutlinedTextField(
                 value = state.draftBase,
                 onValueChange = onBase,
@@ -472,7 +348,6 @@ fun SnapshotCard(
     state: UiState,
     onRefresh: () -> Unit,
     onChangeSource: () -> Unit,
-    onSetUpDirect: () -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -481,13 +356,9 @@ fun SnapshotCard(
             when (val source = state.source) {
                 is WeatherSource.Hosted -> Text("Hosted cache: ${source.base}")
                 is WeatherSource.SelfHosted -> Text("Your cache: ${source.base}")
-                is WeatherSource.Direct -> Text("KNMI directly, with your own key")
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onChangeSource) { Text("Change weather source") }
-                if (state.source !is WeatherSource.Direct) {
-                    TextButton(onClick = onSetUpDirect) { Text("Use KNMI with my own key") }
-                }
             }
             when {
                 snapshot == null -> Text("Reading local weather…")
@@ -508,7 +379,7 @@ fun SnapshotCard(
                 }
                 when (val refresh = state.refresh) {
                     RefreshState.Running -> CircularProgressIndicator(Modifier.size(20.dp))
-                    is RefreshState.Done -> Text(refreshLine(refresh, state.source is WeatherSource.Direct))
+                    is RefreshState.Done -> Text(refreshLine(refresh))
                     else -> {}
                 }
             }
@@ -857,10 +728,9 @@ fun stretchLine(stretch: Stretch): String {
 }
 
 
-fun refreshLine(done: RefreshState.Done, direct: Boolean = false): String = when (done.status) {
+fun refreshLine(done: RefreshState.Done): String = when (done.status) {
     "refreshed" -> "Refreshed with a newer forecast."
-    "current" -> if (direct) "Already current — nothing newer at KNMI."
-    else "Already current — nothing newer at the cache."
+    "current" -> "Already current — nothing newer at the cache."
     // Neutral about whose file is kept: the binding suppresses a snapshot
     // belonging to another cache and says so in a note, so this line must
     // not promise one the chosen cache has (issue #17 criterion 3).

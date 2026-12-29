@@ -10,9 +10,14 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
+
+// maxSecretFileBytes bounds what a credential file may hold: one token or one
+// user:password line, and anything larger is not a credential.
+const maxSecretFileBytes = 4096
 
 // cacheCmd is where the questions about a cache endpoint live, kept apart from
 // `refresh --cache` because asking whether an endpoint works is not the same action
@@ -41,6 +46,13 @@ func (cmd *cacheTestCmd) Run(host runContext) error {
 	client, err := protocol.NewClient(cmd.Cache, credential)
 	if err != nil {
 		return err
+	}
+	if cacheclient.NamesProviderAPI(client.Base) {
+		// A test is a request with the credential beside it, so the address it
+		// dials is where the password would arrive: not the provider's API,
+		// which speaks no RainVector protocol and holds no cache's weather
+		// (DESIGN.md 4.3; issue #52).
+		return fmt.Errorf("%s is the KNMI Open Data API, not a RainVector cache: a test asks a cache, and needs no key of yours to do it", client.Base)
 	}
 	report, err := client.Test(context.Background(), snapshot.RegionKNMI)
 	if err != nil {

@@ -93,7 +93,7 @@ _Avoid_: Track, trace, weather profile.
 ### Weather access
 
 **Weather source**:
-The selected cache endpoint or weather provider from which forecasts are obtained.
+The selected cache — RainVector's hosted one, or a self-hosted one — from which forecasts are obtained. A weather provider is not a source a client can select (ADR 0013).
 
 **Forecast region**:
 A fixed geographic area for which a weather product is distributed, independent of any route. A location in the region is not necessarily covered at every time.
@@ -106,9 +106,6 @@ RainVector's public service for distributing weather forecasts without receiving
 
 **Self-hosted cache**:
 An independently operated RainVector-compatible forecast service selected by the user.
-
-**Direct access**:
-Retrieval of forecasts from the weather provider with the user's own credentials, without using a RainVector cache.
 
 ### Stores and shelves
 

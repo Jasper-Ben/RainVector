@@ -30,20 +30,6 @@ interface CredentialStore {
     fun clear(base: String)
 }
 
-/** What the app can do with a personal provider key — direct mode's KNMI
- *  Open Data key (DESIGN.md 4.3; issue #18 criterion 1). A key is one
- *  token, not a user and a password, and it is offered to one named host,
- *  so it is its own kind of secret on the vault rather than a password
- *  wearing a user name it will never be sent with. Like every secret here
- *  it belongs to an address and leaves no trace of its own in backups,
- *  logs or exports. */
-interface ApiKeyStore {
-    fun apiKey(base: String): String?
-    fun hasKey(base: String): Boolean
-    fun saveKey(base: String, key: String)
-    fun clearKey(base: String)
-}
-
 /** The encryption the vault trusts for its whole content; the vault itself
  *  knows no crypto, which is what lets a JVM test drive it with a software
  *  key over the same code. */
@@ -53,13 +39,12 @@ interface CipherBox {
 }
 
 /**
- * The vault: one file holding the map from address to secret — a cache's
- * user and password, or direct mode's personal provider key, keyed by that
- * source's canonical base — encrypted as a whole and written atomically.
+ * The vault: one file holding the map from a cache's canonical base to that
+ * cache's user and password, encrypted as a whole and written atomically.
  * The file lives under noBackupFilesDir and the key under the Android
  * Keystore, so neither cloud backup nor a device-to-device export can carry
- * a password or a key off the device that learned it (issue #1 story 42,
- * issue #17 criterion 2, issue #18 criterion 1).
+ * a password off the device that learned it (issue #1 story 42,
+ * issue #17 criterion 2).
  *
  * A blob that will not decrypt — a factory-reset key, an edited byte — is
  * treated as the absence of credentials rather than as a crash: what the
@@ -67,7 +52,7 @@ interface CipherBox {
  * traveler is asked again. The file is removed with that verdict so the
  * question is not asked of a broken file forever.
  */
-class SecretVault(private val file: File, private val box: CipherBox) : CredentialStore, ApiKeyStore {
+class SecretVault(private val file: File, private val box: CipherBox) : CredentialStore {
     private companion object {
         // The same 12-byte IV every blob begins with; see KeystoreCipherBox.
         const val IV_BYTES = 12
@@ -79,9 +64,9 @@ class SecretVault(private val file: File, private val box: CipherBox) : Credenti
         else Credential(one.optString("user"), one.getString("password"))
     }
 
-    // "A credential is saved here" means a user-password credential, and
-    // says nothing about a key: the two are different secrets with
-    // different editors, and the screens ask about each only its own way.
+    // "A credential is saved here" is asked of the vault rather than
+    // remembered by the screen, so the phrase means a user and a password
+    // stored under this exact address (issue #1 story 36).
     override fun has(base: String): Boolean = credential(base) != null
 
     override fun save(base: String, credential: Credential) = synchronized(this) {
@@ -90,36 +75,13 @@ class SecretVault(private val file: File, private val box: CipherBox) : Credenti
         write(all)
     }
 
-    // Delete removes the credential and, with it, an entry that now states
-    // nothing; a different kind of secret kept under the same address — a
-    // key, say — is not this button's to touch.
+    // Delete removes the credential and, with it, the entry that stated
+    // only it, so a cleared address leaves no empty record behind.
     override fun clear(base: String) = synchronized(this) {
         val all = read()
         val one = all.optJSONObject(base) ?: return@synchronized
         one.remove("user")
         one.remove("password")
-        if (one.length() == 0) all.remove(base)
-        write(all)
-    }
-
-    override fun apiKey(base: String): String? = synchronized(this) {
-        read().optJSONObject(base)?.optString("key")?.takeIf { it.isNotEmpty() }
-    }
-
-    override fun hasKey(base: String): Boolean = apiKey(base) != null
-
-    override fun saveKey(base: String, key: String) = synchronized(this) {
-        val all = read()
-        entry(all, base).put("key", key)
-        write(all)
-    }
-
-    // Delete removes the key and, with it, an entry that now states
-    // nothing; whatever some other address's secrets hold is untouched.
-    override fun clearKey(base: String) = synchronized(this) {
-        val all = read()
-        val one = all.optJSONObject(base) ?: return@synchronized
-        one.remove("key")
         if (one.length() == 0) all.remove(base)
         write(all)
     }

@@ -21,8 +21,9 @@
 #
 # What the cut verifies before calling the bundle ready: the release CLI
 # binary answers its version and then runs the workflows a release CLI user
-# runs — refresh against the controlled provider, offline evaluation against
-# what that refresh installed — and the release image runs the real Compose
+# runs — offline evaluation against a payload the release cache published from
+# the controlled provider, which is where a provider credential now lives
+# (ADR 0013) — and the release image runs the real Compose
 # deployment through the same smoke the flake boots in a virtual machine,
 # on the same runtime that built the image. The chart is linted and rendered
 # by tools/helm-check.sh, and where a cluster driver exists the packaged
@@ -613,7 +614,9 @@ else
         say "  the $HOSTARCH binary answers '$stamp'; $other ships from the same stamps ($qemu_name not installed here)"
     fi
     PROVIDER=$WORK/rvtestprovider
+    CACHE=$WORK/rainvector-cache
     "$GO" build -o "$PROVIDER" ./cmd/rvtestprovider
+    "$GO" build -o "$CACHE" ./cmd/rainvector-cache
     port=''
     for _ in $(seq 1 20); do
         candidate=$((18000 + RANDOM % 20000))
@@ -623,7 +626,8 @@ else
     "$PROVIDER" serve --listen "127.0.0.1:$port" --fixtures "$REPO/testdata/knmi" \
         --pair 202602150000 &
     provider_pid=$!
-    trap 'kill $provider_pid 2>/dev/null || true; rm -rf "$WORK"' EXIT
+    ingest_pid=''
+    trap 'kill $provider_pid $ingest_pid 2>/dev/null || true; rm -rf "$WORK"' EXIT
     for _ in $(seq 1 60); do
         code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "http://127.0.0.1:$port/" || true)
         [[ $code != 000 && -n $code ]] && break
@@ -633,13 +637,39 @@ else
         die 'the controlled provider did not come up'
     printf 'fake-open-data-key\n' >"$WORK/key"
     chmod 600 "$WORK/key"
-    refreshed=$("${RV[@]}" refresh --api-url "http://127.0.0.1:$port" --key-file "$WORK/key" \
-        --dir "$WORK/state") || die 'refresh with the release binary failed'
+    # The key belongs to the cache's ingestion here and to no client (ADR 0013),
+    # so this is the half of the release that holds a provider credential: it
+    # turns the committed fixtures into the one payload the release CLI then
+    # reads offline. Refreshing from a served cache over TLS is what the Compose
+    # smoke below proves with the same release binary.
+    "$CACHE" ingest --root "$WORK/cache" --api-url "http://127.0.0.1:$port" \
+        --key-file "$WORK/key" --notifications off --poll-interval 1s \
+        >"$WORK/ingest.log" 2>&1 &
+    ingest_pid=$!
+    # The pointer is what a publication is: an object already in the shelf but
+    # not yet named by a manifest is nobody's forecast, and reading it would be
+    # the release reading a half-finished publication (ADR 0005). So wait for
+    # the manifest, and take the bytes that one pointer names.
+    published=''
+    for _ in $(seq 1 120); do
+        published=$(find "$WORK/cache/state/latest" -name '*.json' -print -quit 2>/dev/null || true)
+        [[ -n $published ]] && break
+        sleep 0.5
+    done
+    kill $ingest_pid 2>/dev/null || true
+    wait "$ingest_pid" 2>/dev/null || true
     kill $provider_pid 2>/dev/null || true
     wait "$provider_pid" 2>/dev/null || true
-    snapshot=$(grep -m1 '^snapshot=' <<<"$refreshed" | cut -d= -f2- || true)
-    [[ $snapshot == "$WORK/state/"* && -f $snapshot ]] ||
-        die "refresh did not name an installed snapshot: $refreshed"
+    [[ -n $published ]] ||
+        die "the release cache committed no manifest: $(tail -5 "$WORK/ingest.log")"
+    # The manifest's own reference is the payload, not merely some payload: an
+    # object on the shelf that no pointer names is a half-finished publication,
+    # and one that is missing while named is the failure ADR 0005 forbids.
+    digest=$(grep -o 'api/v1/objects/[0-9a-f]\{64\}\.bin\.zz' "$published" | head -1 |
+        grep -o '[0-9a-f]\{64\}')
+    snapshot=$WORK/cache/objects/$digest.bin.zz
+    [[ -n $digest && -f $snapshot ]] ||
+        die "the manifest $published names no payload the shelf holds"
     cat >"$WORK/ride.gpx" <<'GPX'
 <?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="release-verify" xmlns="http://www.topografix.com/GPX/1/1">
@@ -650,12 +680,12 @@ else
 </gpx>
 GPX
     "${RV[@]}" trip --gpx "$WORK/ride.gpx" --speed 30 --depart 2026-02-15T00:15:00Z \
-        --snapshot "$snapshot" >"$WORK/trip.out" || die 'trip over the refreshed snapshot failed'
+        --snapshot "$snapshot" >"$WORK/trip.out" || die 'trip over the published snapshot failed'
     grep -q 'coverage=' "$WORK/trip.out" || die "trip answered without coverage: $(cat "$WORK/trip.out")"
     "${RV[@]}" compare --gpx "$WORK/ride.gpx" --speed 30 \
         --earliest 2026-02-15T00:05:00Z --latest 2026-02-15T01:05:00Z --spacing 30m \
-        --snapshot "$snapshot" >/dev/null || die 'compare over the refreshed snapshot failed'
-    verified+=('the release CLI refreshed from the controlled provider, evaluated a trip and compared a window')
+        --snapshot "$snapshot" >/dev/null || die 'compare over the published snapshot failed'
+    verified+=('the release cache ingested the controlled provider behind a key no client holds, and the release CLI evaluated a trip and compared a window from the payload that published')
 
     if [[ ${RELEASE_VERIFY_COMPOSE:-1} != 1 ]]; then
         skipped+=('the Compose deployment verification (RELEASE_VERIFY_COMPOSE=0)')
