@@ -31,6 +31,7 @@
             ./tools/check.sh
             ./tools/helm-check.sh
             ./deploy/helm
+            ./deploy/compose
           ];
         };
 
