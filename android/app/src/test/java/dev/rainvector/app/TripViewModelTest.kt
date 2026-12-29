@@ -884,7 +884,7 @@ class TripViewModelTest {
             assertTrue("the vault credential is offered with it",
                 asked[0].contains("\"user\":\"cyclist\"") && asked[0].contains("\"password\":\"rain-gates\""))
             assertFalse("the hosted address appears in no call of a self-hosted session",
-                fake.calls.any { it.contains("cache.rainvector.fancydomain.eu") })
+                fake.calls.any { it.contains(SettingsStore.HOSTED_BASE) })
         }
     }
 
@@ -903,7 +903,7 @@ class TripViewModelTest {
                 model.state.value.source == WeatherSource.SelfHosted(privateCanonical))
             assertTrue("the status after the failure asks the same source",
                 fake.calls.filter { it.startsWith("status(") }.all { it.contains(privateCanonical) })
-            assertFalse(fake.calls.any { it.contains("cache.rainvector.fancydomain.eu") })
+            assertFalse(fake.calls.any { it.contains(SettingsStore.HOSTED_BASE) })
         }
     }
 
@@ -1045,6 +1045,8 @@ class TripViewModelTest {
                 "https://cache.rainvector.fancydomain.eu/",
                 "https://cache.rainvector.fancydomain.eu:443/",
                 "https://cache.rainvector.fancydomain.eu:0443/",
+                "https://cache.rainvector.fancydomain.eu:8443/private/",
+                "https://cache.rainvector.fancydomain.eu/other/",
             )) {
                 fake.validate = """{"ok":true,"canonical":"$spelling"}"""
                 model.savePrivateSource()
@@ -1062,18 +1064,34 @@ class TripViewModelTest {
     @Test
     fun `testing the hosted address from the editor asks nothing of it`() {
         val fake = Fake()
-        fake.validate = """{"ok":true,"canonical":"https://cache.rainvector.fancydomain.eu:0443/"}"""
         viewModel(fake, Gate(hostedConfirmed = true), Secrets()) { model, _ ->
             model.startCacheSetup()
-            model.setDraftBase("https://cache.rainvector.fancydomain.eu")
-            runCurrent()
-            model.testConnection()
-            runCurrent()
-            val done = model.state.value.connection as ConnectionState.Done
-            assertEquals("failed", done.status)
-            assertEquals("address", done.kind)
-            assertTrue(done.message!!.contains("hosted cache"))
+            for (suffix in listOf(":0443/", ":8443/private/", "/other/")) {
+                val address = SettingsStore.HOSTED_BASE + suffix
+                fake.validate = """{"ok":true,"canonical":"$address"}"""
+                model.setDraftBase(address)
+                runCurrent()
+                model.testConnection()
+                runCurrent()
+                val done = model.state.value.connection as ConnectionState.Done
+                assertEquals("failed", done.status)
+                assertEquals("address", done.kind)
+                assertTrue(done.message!!.contains("hosted cache"))
+            }
             assertFalse("the hosted service received no test", fake.calls.any { it.startsWith("test(") })
+        }
+    }
+
+    @Test
+    fun `a previously saved private address on the hosted host contacts nothing`() {
+        val hostedHost = SettingsStore.HOSTED_BASE.removePrefix("https://")
+        val gate = Gate(sourceKind = SettingsStore.KIND_CACHE, cacheBase = "https://$hostedHost:8443/private/")
+        val fake = Fake()
+        viewModel(fake, gate, Secrets()) { model, _ ->
+            model.refresh()
+            runCurrent()
+            assertNotNull(model.state.value.error)
+            assertTrue(fake.calls.none { it.startsWith("refresh(") || it.startsWith("test(") })
         }
     }
 

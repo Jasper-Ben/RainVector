@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -32,18 +33,32 @@ type cacheCmd struct {
 // same way `refresh --cache` spells them, so what was tested is what will be used,
 // and a name that was tested by accident cannot be mistaken for the one that works.
 type cacheTestCmd struct {
-	Cache    string `required:"" help:"Cache endpoint to test: HTTPS, with an optional port and the path prefix it is mounted under; a private cache's credential belongs in --auth-file, never in this address."`
-	AuthFile string `name:"auth-file" type:"path" help:"File holding user:password for a cache whose reverse proxy asks for Basic Auth, readable by nobody but its owner."`
+	Cache    string `xor:"source" help:"HTTPS address of a cache to test; a private cache's credential belongs in --auth-file."`
+	Hosted   bool   `xor:"source" help:"Explicitly test RainVector's hosted cache."`
+	AuthFile string `name:"auth-file" type:"path" help:"File holding user:password for the private cache named by --cache, readable by nobody but its owner."`
 }
 
 func (cmd *cacheTestCmd) Run(host runContext) error {
+	if cmd.Hosted && cmd.Cache != "" {
+		return errors.New("choose either --hosted or --cache, not both")
+	}
+	if cmd.Hosted && cmd.AuthFile != "" {
+		return errors.New("--auth-file belongs to a private cache named by --cache, not --hosted")
+	}
+	address := cmd.Cache
+	if cmd.Hosted {
+		address = cacheclient.HostedBase()
+	}
+	if address == "" {
+		return errors.New("choose --hosted or name a cache with --cache; nothing was contacted")
+	}
 	// A cache needs no provider key, and reading one here would put a secret in a
 	// path that has no use for it (DESIGN.md 4.3).
 	credential, err := cacheCredential(cmd.AuthFile)
 	if err != nil {
 		return err
 	}
-	client, err := protocol.NewClient(cmd.Cache, credential)
+	client, err := protocol.NewClient(address, credential)
 	if err != nil {
 		return err
 	}

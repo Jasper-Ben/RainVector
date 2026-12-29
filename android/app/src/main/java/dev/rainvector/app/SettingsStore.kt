@@ -57,12 +57,9 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
          *  the RainVector cache it was pointed at. */
         const val PROVIDER_API_HOST = "api.dataplatform.knmi.nl"
 
-        // The address the hosted cache will have. It is a constant in a
-        // preview whose hosted mode is the only source a traveler has
-        // confirmed; a self-hosted cache is configured, not built in (#17) —
-        // the confirmation screen shows exactly this string, so what the
-        // app may contact is what the traveler was shown.
-        const val HOSTED_BASE = "https://cache.rainvector.fancydomain.eu"
+        // Generated from the same address the CLI embeds. Confirmation is
+        // bound to this exact value, not to an older hosted address.
+        val HOSTED_BASE = BuildConfig.HOSTED_BASE
     }
 }
 

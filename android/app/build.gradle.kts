@@ -56,6 +56,10 @@ android {
 
     defaultConfig {
         applicationId = "dev.rainvector.app"
+        // The Go CLI embeds this same file. A changed address requires a new
+        // Android confirmation because SettingsStore records the accepted base.
+        val hostedBase = file("../../internal/cacheclient/hosted-base.txt").readText().trim()
+        buildConfigField("String", "HOSTED_BASE", "\"$hostedBase\"")
         // The same floor the decoder verification harness uses: the Go
         // bindings' own PIE link needs API 30 (tools/knmi-android-verify.sh).
         minSdk = 30
@@ -78,6 +82,10 @@ android {
                 keyPassword = signingKeyPassword.get()
             }
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     buildTypes {

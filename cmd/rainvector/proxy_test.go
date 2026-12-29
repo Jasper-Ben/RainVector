@@ -412,11 +412,9 @@ func writeWrongCredentialFile(t *testing.T) string {
 	return path
 }
 
-// TestATravelersRequestsGoOnlyToTheCacheTheyConfigured is story 39 in the form that
-// can be tested from here: there is no public RainVector cache in this program to
-// contact, so the claim is that every request this process made went to the endpoint
-// that was named — including when the refresh after it failed and the answer was a
-// kept snapshot rather than a new one.
+// TestATravelersRequestsGoOnlyToTheCacheTheyConfigured proves that requests go
+// only to the named endpoint, including when a later refresh fails: the hosted
+// cache is not a fallback for a failed self-hosted request.
 func TestATravelersRequestsGoOnlyToTheCacheTheyConfigured(t *testing.T) {
 	cache := serveForecastPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
 	counted := &hostLog{inner: http.DefaultTransport}

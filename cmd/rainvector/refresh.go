@@ -15,8 +15,9 @@ import (
 
 // refreshCmd asks one RainVector cache for a newer forecast and installs what
 // it proves. It is the one command that reaches the network, and it reaches one
-// endpoint: the cache named by --cache, or the cache this directory was last
-// refreshed from. No route, GPS position or travel schedule leaves this machine
+// endpoint: the explicitly selected hosted cache, the cache named by --cache,
+// or the cache this directory was last refreshed from. No route, GPS position
+// or travel schedule leaves this machine
 // here, and no weather provider credential is read, sent or needed (DESIGN.md
 // 4.3; issue #52): credentials belong to the cache that runs ingestion, not to
 // the machines that read its weather.
@@ -25,8 +26,9 @@ import (
 // offline, one immutable payload and the record that names it (ADR 0005).
 type refreshCmd struct {
 	Dir      string `help:"Directory the refreshed forecast is installed into. Defaults to rainvector/knmi inside the OS cache directory." type:"path"`
-	Cache    string `help:"Cache to refresh from: HTTPS, with an optional port and the path prefix it is mounted under, and a credential in --auth-file if its front door asks for one. Either RainVector's hosted cache or a RainVector-compatible cache you or someone else runs. Omit it to refresh from the cache whose snapshot this directory last installed; a machine that has never named a cache is asked to name one."`
-	AuthFile string `name:"auth-file" type:"path" help:"File holding user:password for a cache whose reverse proxy asks for Basic Auth, readable by nobody but its owner. A cache credential belongs to the cache named by --cache and is never offered to another cache."`
+	Cache    string `xor:"source" help:"HTTPS address of a cache to refresh from. Omit it to use the last cache whose forecast this directory accepted; keeping an older or failed response does not switch sources."`
+	Hosted   bool   `xor:"source" help:"Explicitly select RainVector's hosted cache."`
+	AuthFile string `name:"auth-file" type:"path" help:"File holding user:password for the private cache named by --cache, readable by nobody but its owner."`
 }
 
 func (cmd *refreshCmd) Run(host runContext) error {
@@ -38,12 +40,9 @@ func (cmd *refreshCmd) Run(host runContext) error {
 		}
 		dir = filepath.Join(cache, "rainvector", "knmi")
 	}
-	// The cache comes first, and from one of exactly two places: named now, or
-	// named by the last refresh that installed something here. Neither of them
-	// is a guess, and neither of them is a default — a machine that has never
-	// been pointed at a cache is told so rather than quietly sent to whoever
-	// runs the hosted service (issue #52; issue #28 keeps the hosted default to
-	// an explicit confirmation of its own).
+	// A cache is selected now, or remembered from an earlier refresh. A machine
+	// that has never been pointed at one is not sent to the hosted service
+	// without an explicit --hosted choice.
 	address, remembered, err := cmd.cacheToRefresh(dir)
 	if err != nil {
 		return err
@@ -83,7 +82,11 @@ func (cmd *refreshCmd) Run(host runContext) error {
 	result, err := cacheclient.Refresh(context.Background(), client, dir)
 	if result.Verb != "" {
 		printCacheAnswer(result.Verb, host.stdout, dir, result.State)
+		if result.State.Base != "" {
+			fmt.Fprintf(host.stdout, "snapshot-record-cache=%s\n", result.State.Base)
+		}
 	}
+	fmt.Fprintf(host.stdout, "cache-selected=%s\n", client.Base)
 	printNotes(host.stdout, result.Notes)
 	return err
 }
@@ -91,6 +94,12 @@ func (cmd *refreshCmd) Run(host runContext) error {
 // cacheToRefresh is the address a refresh asks, and whether it was remembered
 // rather than named.
 func (cmd *refreshCmd) cacheToRefresh(dir string) (address string, remembered bool, err error) {
+	if cmd.Hosted && cmd.Cache != "" {
+		return "", false, errors.New("choose either --hosted or --cache, not both")
+	}
+	if cmd.Hosted {
+		return cacheclient.HostedBase(), false, nil
+	}
 	if cmd.Cache != "" {
 		return cmd.Cache, false, nil
 	}
@@ -106,5 +115,5 @@ func (cmd *refreshCmd) cacheToRefresh(dir string) (address string, remembered bo
 
 // noCacheSelected is the refusal, with the two ways out of it spelled out.
 func noCacheSelected() error {
-	return errors.New("no cache is selected, so nothing is contacted: refresh does not ask KNMI with a key of yours, and it will not pick a cache for you. Name one with --cache — either RainVector's hosted cache or a self-hosted RainVector-compatible cache — and `rainvector cache test --cache <https-address>` asks that endpoint whether it can serve a forecast before you rely on it. Offline evaluation is unaffected: `--snapshot <file>` reads a payload already on this machine.")
+	return errors.New("no cache is selected, so nothing is contacted: choose RainVector's hosted cache with --hosted, or a self-hosted RainVector-compatible cache with --cache <https-address>. `rainvector cache test --hosted` or `rainvector cache test --cache <https-address>` asks whether it can serve a forecast. Offline evaluation is unaffected: `--snapshot <file>` reads a payload already on this machine.")
 }

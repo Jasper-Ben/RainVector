@@ -3,9 +3,18 @@
 package cacheclient
 
 import (
+	_ "embed"
 	"net/url"
 	"strings"
 )
+
+//go:embed hosted-base.txt
+var hostedBase string
+
+// HostedBase is the public cache address shared by the CLI and Android app.
+func HostedBase() string {
+	return strings.TrimSpace(hostedBase)
+}
 
 // ProviderAPIHost is the weather provider's own API host. A RainVector client
 // obtains weather from a cache and never from a provider (issue #52), so this

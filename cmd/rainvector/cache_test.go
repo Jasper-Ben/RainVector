@@ -46,6 +46,9 @@ func TestRefreshFromCacheInstallsASnapshotThatEvaluatesOffline(t *testing.T) {
 	if !strings.Contains(out, "refreshed snapshot reference=2026-12-13T06:00:00Z") {
 		t.Errorf("the refresh did not say what it installed:\n%s", out)
 	}
+	if !strings.Contains(out, "cache-selected="+cache.address()) || !strings.Contains(out, "snapshot-record-cache="+cache.address()) {
+		t.Errorf("the refresh did not name the selected cache and snapshot record:\n%s", out)
+	}
 	path := installedPayload(t, dir)
 
 	// The cache is gone. A snapshot that needs the provider, or a cache, to be
@@ -103,6 +106,9 @@ func TestRefreshAsksWhetherItIsStillCurrent(t *testing.T) {
 	out := again.String()
 	if !strings.HasPrefix(out, "current snapshot reference=2026-12-13T06:00:00Z") {
 		t.Errorf("an unchanged forecast was not reported as current:\n%s", out)
+	}
+	if !strings.Contains(out, "cache-selected="+cache.address()) || !strings.Contains(out, "snapshot-record-cache="+cache.address()) {
+		t.Errorf("the revalidation did not name the selected cache and snapshot record:\n%s", out)
 	}
 	// Both answers must state these two facts and state them the same: two
 	// answers that both omit a line compare equal, which would prove nothing

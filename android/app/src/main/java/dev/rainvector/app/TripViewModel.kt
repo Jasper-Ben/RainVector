@@ -683,21 +683,10 @@ class TripViewModel(
     private fun failConnection(e: Exception): ConnectionState.Done =
         ConnectionState.Done("failed", "other", e.localizedMessage ?: e.toString(), emptyList())
 
-    /** Whether a canonical address names the RainVector hosted cache under
-     *  any spelling — the default port, a trailing slash, host case are
-     *  spellings, not servers. The hosted cache is chosen from the list,
-     *  never typed into the self-hosted field (issue #1 story 37). */
-    private fun namesHostedCache(canonical: String): Boolean {
-        val withoutScheme = canonical.substringAfter("//")
-        val authority = withoutScheme.substringBefore('/')
-        // The port is compared as a number, because ":0443" is one port
-        // under two spellings and a guard on characters would let the
-        // second one through.
-        val port = authority.substringAfterLast(':', "")
-        val defaultPort = port.isEmpty() || port.toIntOrNull() == 443
-        val path = "/" + withoutScheme.substringAfter('/', "").trimEnd('/')
-        return defaultPort && canonicalHost(canonical) == SettingsStore.HOSTED_BASE.substringAfter("//").lowercase() && path == "/"
-    }
+    /** Self-hosted mode must not contact the hosted server, even on another
+     *  port or path. The hosted source is selected only through confirmation. */
+    private fun namesHostedCache(canonical: String): Boolean =
+        canonicalHost(canonical) == canonicalHost(SettingsStore.HOSTED_BASE)
 
     /** The host of a canonical address, lower-cased: port and path belong
      *  to whichever service lives at the host, and a guard on the host
@@ -754,6 +743,12 @@ class TripViewModel(
             _state.update {
                 it.copy(error = "Confirm the weather source before refreshing; nothing is contacted before that.")
             }
+            return
+        }
+        // Older versions could save the hosted host under another path or port.
+        // That is not consent to use the hosted server as a private source.
+        if (source is WeatherSource.SelfHosted && namesHostedCache(source.base)) {
+            _state.update { it.copy(error = "Choose the hosted cache before refreshing this address; nothing was contacted.") }
             return
         }
         _state.update { it.copy(refresh = RefreshState.Running, error = null) }

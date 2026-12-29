@@ -11,10 +11,14 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
 )
@@ -131,8 +135,181 @@ func TestRefreshAsksTheCacheItRemembers(t *testing.T) {
 	if !strings.Contains(out.String(), "refreshed ") {
 		t.Errorf("the remembered cache was not refreshed from:\n%s", out.String())
 	}
+	if !strings.Contains(out.String(), "cache-selected="+cache.address()) {
+		t.Errorf("the answer does not identify the selected cache:\n%s", out.String())
+	}
 	if asked := cache.requests.all(); len(asked) == 0 {
 		t.Error("the remembered cache received no request")
+	}
+}
+
+func TestHostedSelectionRequiresAnExplicitFlag(t *testing.T) {
+	dir := t.TempDir()
+	address, remembered, err := (&refreshCmd{Hosted: true}).cacheToRefresh(dir)
+	if err != nil || remembered || address != cacheclient.HostedBase() {
+		t.Fatalf("hosted selection = %q, remembered=%v, err=%v", address, remembered, err)
+	}
+
+	cache := serveForecastPair(t, decemberForecastFile, decemberAccumulationFile)
+	defer cache.close()
+	previous := http.DefaultTransport
+	http.DefaultTransport = hostedTestTransport{cache: cache}
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	for _, args := range [][]string{
+		{"refresh", "--hosted", "--cache", cache.address(), "--dir", dir},
+		{"refresh", "--hosted", "--cache=", "--dir", dir},
+		{"refresh", "--hosted", "--auth-file", filepath.Join(dir, "credential"), "--dir", dir},
+		{"cache", "test", "--hosted", "--cache", cache.address()},
+		{"cache", "test", "--hosted", "--cache="},
+		{"cache", "test", "--hosted", "--auth-file", filepath.Join(dir, "credential")},
+		{"cache", "test"},
+	} {
+		var out bytes.Buffer
+		err := run(args, &out)
+		if err == nil {
+			t.Errorf("%v accepted conflicting options", args)
+		} else if strings.Contains(strings.Join(args, " "), "--cache") && !strings.Contains(err.Error(), "can't be used together") {
+			t.Errorf("%v did not reject the flag conflict: %v", args, err)
+		}
+	}
+	if asked := cache.requests.all(); len(asked) != 0 {
+		t.Errorf("conflicting options contacted the self-hosted cache: %v", asked)
+	}
+}
+
+func TestRefreshRemembersAnExplicitSwitchAfterRevalidation(t *testing.T) {
+	for _, changedETag := range []bool{false, true} {
+		t.Run(fmt.Sprintf("changed-etag=%t", changedETag), func(t *testing.T) {
+			first := serveForecastPair(t, decemberForecastFile, decemberAccumulationFile)
+			defer first.close()
+			second := serveForecastPair(t, decemberForecastFile, decemberAccumulationFile)
+			defer second.close()
+			dir := t.TempDir()
+
+			for _, address := range []string{first.address(), second.address()} {
+				var out bytes.Buffer
+				if err := run([]string{"refresh", "--cache", address, "--dir", dir}, &out); err != nil {
+					t.Fatalf("refresh from %s: %v\n%s", address, err, out.String())
+				}
+			}
+			if changedETag {
+				first.mu.Lock()
+				first.etag = `"same-payload-new-etag"`
+				first.mu.Unlock()
+			}
+			var switched bytes.Buffer
+			if err := run([]string{"refresh", "--cache", first.address(), "--dir", dir}, &switched); err != nil {
+				t.Fatalf("switching back: %v\n%s", err, switched.String())
+			}
+			first.requests.reset()
+			second.requests.reset()
+			var out bytes.Buffer
+			if err := run([]string{"refresh", "--dir", dir}, &out); err != nil {
+				t.Fatalf("refresh after switching back: %v\n%s", err, out.String())
+			}
+			if len(first.requests.all()) == 0 || len(second.requests.all()) != 0 {
+				t.Errorf("bare refresh did not use the explicitly revalidated source: first=%v second=%v",
+					first.requests.all(), second.requests.all())
+			}
+		})
+	}
+}
+
+func TestRefreshDoesNotActivateAnOlderRevalidatedSource(t *testing.T) {
+	for _, response := range []string{"304", "changed-etag", "misdated", "missing-reference"} {
+		t.Run(response, func(t *testing.T) {
+			older := serveForecastPair(t, "RAD_NL25_RAC_FM_202602150000.h5", "RAD_NL25_RAC_RT_202602150000.h5")
+			defer older.close()
+			newer := serveForecastPair(t, decemberForecastFile, decemberAccumulationFile)
+			defer newer.close()
+			dir := t.TempDir()
+			for _, address := range []string{older.address(), newer.address()} {
+				var out bytes.Buffer
+				if err := run([]string{"refresh", "--cache", address, "--dir", dir}, &out); err != nil {
+					t.Fatalf("refresh from %s: %v\n%s", address, err, out.String())
+				}
+			}
+			if response == "missing-reference" {
+				older.offer(correctedPayload(t))
+			}
+			if response != "304" {
+				older.mu.Lock()
+				older.etag = `"old-payload-new-etag"`
+				if response == "misdated" {
+					older.manifest.Snapshot.UpdatedFrom = time.Date(2026, 12, 14, 6, 0, 0, 0, time.UTC)
+				} else if response == "missing-reference" {
+					older.manifest.Snapshot.UpdatedFrom = time.Time{}
+				}
+				older.mu.Unlock()
+			}
+			older.requests.reset()
+			var out bytes.Buffer
+			err := run([]string{"refresh", "--cache", older.address(), "--dir", dir}, &out)
+			if response == "misdated" {
+				if err == nil || !strings.Contains(err.Error(), "different reference time") {
+					t.Fatalf("misdated snapshot was not rejected: %v\n%s", err, out.String())
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("revalidating older source: %v\n%s", err, out.String())
+				}
+				if !strings.HasPrefix(out.String(), "keeping snapshot") || !strings.Contains(out.String(), "snapshot-record-cache="+newer.address()) {
+					t.Errorf("older revalidation did not keep the newer snapshot:\n%s", out.String())
+				}
+			}
+			if response == "missing-reference" && len(older.requests.all()) != 1 {
+				t.Errorf("missing reference triggered a payload download: %v", older.requests.all())
+			}
+			older.requests.reset()
+			newer.requests.reset()
+			out.Reset()
+			if err := run([]string{"refresh", "--dir", dir}, &out); err != nil {
+				t.Fatalf("refresh after older revalidation: %v\n%s", err, out.String())
+			}
+			if len(older.requests.all()) != 0 || len(newer.requests.all()) == 0 {
+				t.Errorf("older source became active: older=%v newer=%v", older.requests.all(), newer.requests.all())
+			}
+		})
+	}
+}
+
+type hostedTestTransport struct {
+	cache *fakeCache
+}
+
+func (transport hostedTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme+"://"+req.URL.Host != cacheclient.HostedBase() {
+		return nil, fmt.Errorf("unexpected network destination: %s", req.URL)
+	}
+	answer := httptest.NewRecorder()
+	transport.cache.ServeHTTP(answer, req)
+	return answer.Result(), nil
+}
+
+func TestHostedFlagUsesTheSharedAddress(t *testing.T) {
+	cache := serveForecastPair(t, decemberForecastFile, decemberAccumulationFile)
+	defer cache.close()
+	previous := http.DefaultTransport
+	http.DefaultTransport = hostedTestTransport{cache: cache}
+	t.Cleanup(func() { http.DefaultTransport = previous })
+
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"cache", "test", "--hosted"},
+		{"refresh", "--hosted", "--dir", dir},
+		{"refresh", "--hosted", "--dir", dir},
+	} {
+		var out bytes.Buffer
+		if err := run(args, &out); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out.String())
+		}
+		if !strings.Contains(out.String(), cacheclient.HostedBase()) {
+			t.Errorf("%v did not identify the hosted address:\n%s", args, out.String())
+		}
+	}
+	requests := cache.requests.all()
+	if len(requests) != 4 || requests[3].etag == "" {
+		t.Errorf("expected catalog, manifest, payload, and conditional revalidation: %v", requests)
 	}
 }
 

@@ -2,7 +2,7 @@
 
 RainVector helps cyclists and commuters decide **when to leave on a route they already plan to take**. It compares predicted rain along the route at different departure times. The initial focus is the Netherlands, using KNMI radar forecasts.
 
-**Status: first buildable slice.** The offline CLI works: point it at a GPX route and a forecast snapshot a `rainvector refresh` installed — one immutable file, delivered by a cache — and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one from a RainVector cache, hosted or self-hosted, with no key of yours and nothing about your trip in the request ([ADR 0013](docs/adr/0013-reach-the-weather-only-through-a-cache.md)). An Android cache-only preview now builds from this repository (see [Development](#development)); a public hosted cache is not running yet, though a cache is now something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
+**Status: first buildable slice.** The offline CLI works: point it at a GPX route and a forecast snapshot a `rainvector refresh` installed — one immutable file, delivered by a cache — and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one from a RainVector cache, hosted or self-hosted, with no key of yours and nothing about your trip in the request ([ADR 0013](docs/adr/0013-reach-the-weather-only-through-a-cache.md)). An Android cache-only preview now builds from this repository (see [Development](#development)); the public hosted cache is live, and a cache is also something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
@@ -47,14 +47,18 @@ Refreshing weather is a separate, explicit action, and the one thing it needs to
 go run ./cmd/rainvector refresh --cache https://cache.example
 ```
 
-`refresh` prints the exact snapshot it installed — the same path then feeds any offline evaluation:
+To explicitly select RainVector's hosted cache instead, use `rainvector refresh --hosted`.
+`rainvector cache test --hosted` checks it without selecting or installing anything.
+`--hosted` and `--cache` are mutually exclusive.
+
+`refresh` prints the selected cache, the cache whose record describes the snapshot, and the exact snapshot it installed — the same path then feeds any offline evaluation:
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
   --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
 ```
 
-A machine that has never been pointed at a cache does not pick one for you: it says what the two choices are and contacts nothing until you name one. The address you do name is remembered by the directory it installed into, so the next bare `refresh` asks that same cache — and says which address it is about to ask before it asks it, because a source chosen on your behalf sometime in the past is still a source you are being sent to now. There is no provider key to configure anywhere in the clients — that credential belongs to whoever runs a cache's ingestion, which is what makes a self-hosted cache the way to use RainVector without RainVector. The one credential a client can hold is the user and password a private cache's front door asks for, and it goes to that address and nowhere else: in the CLI that credential is read from `--auth-file`, which the CLI accepts only beside the `--cache` it belongs to.
+A machine that has never been pointed at a cache does not pick one for you: it says what the two choices are and contacts nothing until you name one. The directory remembers the last cache whose forecast it accepted, including a successful revalidation that installs nothing. A failed refresh or a `keeping` answer for an older forecast does not switch the remembered cache. The next bare `refresh` names that address before asking it. There is no provider key to configure anywhere in the clients — that credential belongs to whoever runs a cache's ingestion, which is what makes a self-hosted cache the way to use RainVector without RainVector. The one credential a client can hold is the user and password a private cache's front door asks for, and it goes to that address and nowhere else: in the CLI that credential is read from `--auth-file`, which the CLI accepts only beside the `--cache` it belongs to.
 
 That fetches the whole Netherlands forecast and its full horizon as one immutable snapshot: no route, no departure time, no coordinates and no key in the request, because the request is the same for every region resident on the machine [issue #9](https://github.com/Jasper-Ben/RainVector/issues/9). Offline evaluation reads only that payload — never the provider's HDF5 pair ([ADR 0005](docs/adr/0005-publish-immutable-forecast-snapshots.md)):
 
@@ -117,7 +121,7 @@ RainVector evaluates existing routes. It does not choose roads, reroute trips, o
 
 Route import, storage, and evaluation stay on the device. Refreshing weather is a separate, explicit action: clients download a fixed regional forecast, not weather queries based on the route or departure window. Cached forecasts can be evaluated offline. No RainVector account or Google Play Services is required by the design.
 
-- **Hosted cache:** RainVector's planned public forecast distribution endpoint is `https://cache.rainvector.fancydomain.eu`. The service is not running yet; the client half of the protocol is what `--cache` speaks.
+- **Hosted cache:** RainVector's public forecast distribution endpoint is `https://cache.rainvector.fancydomain.eu` at the host root (`/`). Choose it explicitly with `rainvector refresh --hosted` or confirm it in Android before the first request.
 - **Self-hosted cache:** Use your own HTTPS endpoint. [`deploy/compose/`](deploy/compose/) runs the whole thing — the cache, its ingestion loop and a TLS-terminating proxy with optional Basic Auth — as three containers on one host; [`deploy/helm/`](deploy/helm/) runs the same two workloads as pods behind an Ingress. Either shape keeps its forecasts in either store: a directory on a volume, or a bucket on an S3-compatible endpoint (ADR 0003 keeps the two questions apart, and the single writer is a lease inside the store rather than anything the platform offers). See either README for what to fill in before the first start.
 
 A refresh failure will not silently switch weather sources. No client holds, asks for or stores a KNMI credential: the provider key is a cache operator's, supplied to the cache's ingestion workload, which is also what keeps a personal key out of a distributed app ([ADR 0013](docs/adr/0013-reach-the-weather-only-through-a-cache.md)).

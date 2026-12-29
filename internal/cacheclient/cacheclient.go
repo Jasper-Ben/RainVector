@@ -233,12 +233,36 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 
 	region := snapshot.RegionKNMI
 	manifest, etag, err := client.Forecast(ctx, region.Provider, region.ID, state.ETag)
+	if err == nil && state.File != "" && manifest.Snapshot.SHA256 == state.Digest &&
+		!manifest.Snapshot.UpdatedFrom.Equal(state.Reference) {
+		return Result{State: state, Notes: notes}, fmt.Errorf("the cache assigns a different reference time to an already verified snapshot: %w", protocol.ErrIncompatible)
+	}
+	// Apply the freshness floor even when a cache revalidates an older
+	// snapshot already installed here. A 304 does not make old weather new.
+	var offered time.Time
+	var revision string
+	if errors.Is(err, protocol.ErrNotModified) {
+		offered, revision = state.Reference, state.Revision
+	} else if err == nil {
+		offered, revision = manifest.Snapshot.UpdatedFrom, manifest.Source.Revision
+	}
+	if newest := book.NewestReference(); (err == nil || errors.Is(err, protocol.ErrNotModified)) && !newest.IsZero() && offered.Before(newest) {
+		kept, found := book.NewestUsable(dir)
+		if !found {
+			return Result{Notes: notes}, fmt.Errorf("%s: the cache offers a forecast measured at %s, before the freshest one this directory remembers (%s), and none of the snapshots recorded here can still be read",
+				revision, formatTime(offered), formatTime(newest))
+		}
+		notes = append(notes, fmt.Sprintf("%s: the cache published a forecast measured at %s, before the freshest one here, %s",
+			revision, formatTime(offered), formatTime(newest)))
+		return Result{Verb: "keeping", State: kept, Notes: notes}, nil
+	}
 	switch {
 	case errors.Is(err, protocol.ErrNotModified):
-		// The cache has nothing new, so nothing here changes — least of all the
-		// age, which is a property of the forecast and not of when it was last
-		// asked about. A refresh that moved the age would make a device look
-		// better informed than it is (DESIGN.md 6).
+		// The forecast and its age stay unchanged, but a successful explicit
+		// switch must still become the directory's remembered source.
+		if err := activateSource(dir, book, base); err != nil {
+			return Result{State: state, Notes: notes}, err
+		}
 		return Result{Verb: "current", State: state, Notes: notes}, nil
 	case err != nil:
 		if note := keptNote(dir, own); note != "" {
@@ -269,34 +293,11 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 				return Result{Notes: notes}, err
 			}
 			held = recorded
+		} else if err := activateSource(dir, book, base); err != nil {
+			return Result{State: state, Notes: notes}, err
 		}
 		return Result{Verb: "current", State: held, Notes: notes}, nil
 	}
-	// A forecast measured before the freshest thing in this directory, arriving
-	// late: the cache calls it newest, and the traveller's question is about the
-	// weather ahead, which this one knows less about. Age must not move backwards
-	// because a message arrived out of order, or because somebody repointed the
-	// directory at a mirror that has not caught up. The floor belongs to the
-	// directory rather than to the endpoint being refreshed, so it is read from
-	// every record: a local copy that turned out to be unreadable must not lower
-	// the bar for older weather, which is the one thing a reader cannot see for
-	// itself (ADR 0002, ADR 0005; issue #1 stories 40 and 51).
-	if newest := book.NewestReference(); !newest.IsZero() && manifest.Snapshot.UpdatedFrom.Before(newest) {
-		kept, found := book.NewestUsable(dir)
-		if !found {
-			// Nothing here can be read, and what is on offer is older than the
-			// freshest thing this directory remembers. Refusing is still the right
-			// answer — installing it would move the age backwards the moment a
-			// reader trusted it — but saying "keeping" about a file that will not
-			// decode would claim a forecast this machine does not have.
-			return Result{Notes: notes}, fmt.Errorf("%s: the cache offers a forecast measured at %s, before the freshest one this directory remembers (%s), and none of the snapshots recorded here can still be read",
-				manifest.Source.Revision, formatTime(manifest.Snapshot.UpdatedFrom), formatTime(newest))
-		}
-		notes = append(notes, fmt.Sprintf("%s: the cache published a forecast measured at %s, before the freshest one here, %s",
-			manifest.Source.Revision, formatTime(manifest.Snapshot.UpdatedFrom), formatTime(newest)))
-		return Result{Verb: "keeping", State: kept, Notes: notes}, nil
-	}
-
 	next, err := install(ctx, client, dir, manifest, etag, book)
 	if err != nil {
 		if note := keptNote(dir, own); note != "" {
@@ -305,6 +306,16 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 		return Result{State: own, Notes: notes}, err
 	}
 	return Result{Verb: "refreshed", State: next, Notes: notes}, nil
+}
+
+// activateSource remembers a successfully revalidated cache without changing
+// the forecast or rewriting the book when the source was already active.
+func activateSource(dir string, book Book, base string) error {
+	if book.Active == base {
+		return nil
+	}
+	book.Active = base
+	return writeBook(dir, book)
 }
 
 // install fetches the payload a manifest names into a staging file, verifies

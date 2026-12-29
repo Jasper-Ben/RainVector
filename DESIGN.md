@@ -141,7 +141,7 @@ A client reaches the weather through a cache and nowhere else (issue #52, ADR 00
 
 | Source | Weather retrieval | Provider credential | Route calculation |
 | --- | --- | --- | --- |
-| Hosted cache (default proposal) | Public RainVector distribution endpoint | Server operator | Local |
+| Hosted cache | Public RainVector distribution endpoint, selected explicitly before first contact | Server operator | Local |
 | Self-hosted cache | User-configured cache base URL (HTTPS) | Instance operator | Local |
 
 
