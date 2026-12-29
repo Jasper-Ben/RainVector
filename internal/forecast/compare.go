@@ -37,6 +37,12 @@ type CompareOptions struct {
 	// every candidate, but the comparison then says it is stale. Zero
 	// marks every snapshot stale rather than quietly call it current, so
 	// callers have to state a limit.
+	//
+	// It must be zero for a combined forecast, whose products each name their
+	// own limit: a nowcast and a numerical model age on different clocks, so
+	// one number here would judge one product by the other's clock, and a
+	// comparison that names both is refused rather than resolved by whichever
+	// limit the code happened to read first.
 	FreshnessLimit time.Duration
 }
 
@@ -57,6 +63,15 @@ type Comparison struct {
 	ForecastAge   time.Duration
 	Stale         bool
 	Provenance    []string
+
+	// Products is what the products of a combined forecast were at this
+	// comparison's answer time — names, reference ages, freshness verdicts,
+	// intervals and resolutions — stated once for the whole window because every
+	// candidate was judged against the same ones. Empty for a single forecast,
+	// which the four fields above already describe. How much of any one
+	// candidate's trip each product spoke for travels with that candidate's
+	// Result (issue #48 criterion 5).
+	Products []ProductReport
 
 	// best indexes the highest-ranked fully covered candidate, or is -1
 	// when none exists. A plain index keeps a copied Comparison valid.
@@ -121,6 +136,34 @@ func Compare(ctx context.Context, route TimedRoute, window DepartureWindow, weat
 	if opts.Now.IsZero() {
 		return Comparison{}, errors.New("forecast: a comparison needs Options.Now, so the forecast age the recommendation is judged at is known")
 	}
+	// A combined forecast is one answer read from fixed products, so it has to
+	// be bound to this comparison's answer time and to no other, and it has to
+	// carry its own freshness limits rather than share one here. Evaluate
+	// checks the same things for every candidate; checking them here is what
+	// refuses a window before paying for a thousand evaluations.
+	products, bound, combined := productsOf(weather)
+	var productReports []ProductReport
+	if combined {
+		if err := products.validate(); err != nil {
+			return Comparison{}, err
+		}
+		switch {
+		case bound.IsZero():
+			return Comparison{}, errors.New("forecast: a combined forecast answers at the instant it was bound to; ForAnswer must name one, or no candidate's freshness can be judged")
+		case !bound.Equal(opts.Now):
+			return Comparison{}, fmt.Errorf("forecast: the answer is given at %s, but these products were bound to %s; every candidate must be judged against one answer time",
+				opts.Now.Format(time.RFC3339Nano), bound.Format(time.RFC3339Nano))
+		}
+		if opts.FreshnessLimit != 0 {
+			return Comparison{}, fmt.Errorf("forecast: a combined forecast states a freshness limit for each product; %v beside it would judge one product by the other's clock", opts.FreshnessLimit)
+		}
+		// What the window is made of, stated once: every candidate is judged
+		// against these same products at this same instant, so a screen's one
+		// table of intervals, resolutions and freshness verdicts belongs to the
+		// window rather than to each of a thousand candidates (issue #48
+		// criterion 5).
+		productReports = products.Report(opts.Now)
+	}
 	if span := window.Latest.Sub(window.Earliest); !window.Earliest.Add(span).Equal(window.Latest) {
 		// A span wider than a Duration cannot be measured, and a saturated
 		// one would leave the enumeration below skipping over departures it
@@ -138,15 +181,30 @@ func Compare(ctx context.Context, route TimedRoute, window DepartureWindow, weat
 	comparison := Comparison{
 		ReferenceTime: reference,
 		ForecastAge:   opts.Now.Sub(reference),
-		Stale:         opts.Now.Sub(reference) > opts.FreshnessLimit,
-		Provenance:    weather.Provenance(),
-		best:          -1,
+		// One product's verdict is a subtraction; a combined forecast's is a
+		// question about the trips, because a product that answered nothing
+		// cannot make an answer stale. The loop below settles that one.
+		Stale:      !combined && opts.Now.Sub(reference) > opts.FreshnessLimit,
+		Provenance: weather.Provenance(),
+		Products:   productReports,
+		best:       -1,
 	}
 
 	for _, departure := range departures {
 		result, err := Evaluate(ctx, route, departure, weather, opts.Options)
 		if err != nil {
 			return Comparison{}, err
+		}
+		if combined {
+			// The products are the same for every candidate; whether an answer
+			// needed one of them is not. A candidate that never had to fall
+			// back on a stale product should not make the window stale, which
+			// is what the check below is for.
+			for _, report := range result.Products {
+				if report.Stale && report.Covered > 0 {
+					comparison.Stale = true
+				}
+			}
 		}
 		candidate := CandidateDeparture{Departure: departure, Result: result}
 		ranked := len(comparison.Candidates)

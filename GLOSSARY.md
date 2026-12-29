@@ -74,6 +74,14 @@ The grid cells a forecast can actually speak for at a given time. A cell outside
 **Longer-range forecast**:
 A numerical model forecast carrying the travel time beyond the nowcast horizon, at its own coarser interval and resolution. An answer states that interval rather than implying the nowcast's precision, and its own spatial bounds — not the nowcast's — decide whether it covers a position. Being older in reference time than the nowcast says nothing about whether it is current.
 
+**Product**:
+One weather input to an answer, with its own domain, reference time, validity, forecast interval, resolution and freshness limit: a nowcast or a longer-range forecast. An answer can be built from either alone, and states which minutes came from which.
+_Avoid_: Feed, layer, stream.
+
+**Combined forecast**:
+Two or more products answering one trip, chosen minute by minute rather than averaged: the current preferred product first, then the other current products, then the same order as stale. Nothing is blended, so every minute still names the forecast it is claiming, and where two products reach the same minute nothing is counted twice (ADR 0014). A product gives up a minute in three different ways — it was never installed, it has nothing to say about that minute, or it cannot be read at all — and only the last of these is stated as a failure, so a short coverage figure never has to be read as dry weather.
+_Avoid_: Blend, ensemble, merged forecast.
+
 **Rain depth**:
 The precipitation accumulated along the covered portion of a trip. It is not the amount of water that lands on the traveler.
 

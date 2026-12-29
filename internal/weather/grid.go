@@ -7,6 +7,7 @@
 package weather
 
 import (
+	"math"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
@@ -98,7 +99,12 @@ func (g *Grid) At(position forecast.Coordinate, at time.Time) (forecast.Sample, 
 	if cells == nil {
 		read, err := step.Values()
 		if err != nil {
-			return forecast.Sample{}, err
+			// The step's place in time is known even when its cells are not, and
+			// the core splits a trip on it: handing a piece that straddles this
+			// step's end to another product's coarser interval, without saying
+			// where this one stopped, would smear minutes this product was
+			// asked about across a boundary it did state.
+			return forecast.Sample{IntervalFrom: step.From, IntervalTo: step.To}, err
 		}
 		cells = read
 		if size := len(read) * 2; g.cachedBytes+size <= maxCachedBytes {
@@ -154,6 +160,39 @@ func (g *Grid) At(position forecast.Coordinate, at time.Time) (forecast.Sample, 
 // provider's reference time, never from when the file reached the disk.
 func (g *Grid) ReferenceTime() time.Time { return g.Reference }
 func (g *Grid) Provenance() []string     { return g.Sources }
+
+// Details is what this grid can say about its own make-up, which an answer
+// reports per product so a coarser forecast is never quoted at a finer one's
+// precision (issue #48 criterion 5).
+//
+// The predicted span starts at the reference time and not at the first step,
+// because a nowcast's first step holds the rain measured in the minutes before
+// that time — real rain that already fell, not a prediction — so it belongs to
+// the measured span instead (GLOSSARY "Coverage"). The cell is stated in the
+// units the grid's own axes use, whatever they are, and named with them, so
+// nobody reads a degree grid as a kilometre one or converts it at a latitude
+// this grid knows nothing about.
+func (g *Grid) Details() forecast.ProductDetails {
+	if len(g.Steps) == 0 {
+		return forecast.ProductDetails{}
+	}
+	details := forecast.ProductDetails{
+		Interval:  g.Steps[0].To.Sub(g.Steps[0].From),
+		ValidFrom: g.Reference,
+		ValidTo:   g.Steps[len(g.Steps)-1].To,
+	}
+	// The cell is stated in whatever units the grid's own axes use, because
+	// that is the only claim the grid can make without a projection: the radar
+	// product measures kilometres, a latitude-longitude grid measures degrees,
+	// and converting degrees to metres would mean choosing a latitude to
+	// convert at.
+	details.CellSize = [2]float64{math.Abs(g.Geometry.XSize), math.Abs(g.Geometry.YSize)}
+	details.CellUnits = g.Geometry.DimUnits
+	if first := g.Steps[0]; !first.To.After(g.Reference) {
+		details.MeasuredFrom, details.MeasuredTo = first.From, first.To
+	}
+	return details
+}
 
 // stepAt finds the step whose half-open interval contains at.
 func (g *Grid) stepAt(at time.Time) int {
@@ -213,4 +252,7 @@ var farTime = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
 // tolerance and well over double round-off at grid scale.
 const centreSnap = 1e-6
 
-var _ forecast.Forecast = (*Grid)(nil)
+var (
+	_ forecast.Forecast  = (*Grid)(nil)
+	_ forecast.Described = (*Grid)(nil)
+)

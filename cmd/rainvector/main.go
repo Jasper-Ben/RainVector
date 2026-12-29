@@ -200,24 +200,15 @@ func (s *decoded) printDigest(out io.Writer) {
 	fmt.Fprintf(out, "digest=%s\n", s.digest)
 }
 
-// validity is the span of predictions in the snapshot, which the answer
-// reports next to the age: a candidate departure whose trip runs past the end
-// of it is not dry out there, it is uncovered. It starts at the reference time
-// and not at the first step, because the first step of reference time T holds
-// the observed 5 minutes before T — real rain, already fallen, and not a
-// prediction (knmi.StepInterval).
-func (s *decoded) validity() (from, to time.Time) {
-	return s.grid.Reference, s.grid.Steps[len(s.grid.Steps)-1].To
-}
-
-// measured is the span of the first step, which a nowcast product fills with
-// rain already fallen rather than rain to come (knmi.StepInterval). It is part
-// of a coverage answer, and it is not a prediction, so the answer names it
-// beside the predicted span instead of letting one span describe the whole
-// snapshot (GLOSSARY, Coverage).
-func (s *decoded) measured() (from, to time.Time) {
-	return s.grid.Steps[0].From, s.grid.Steps[0].To
-}
+// details is what the snapshot says about its own make-up, which the answer
+// prints beside the age rather than inside the metrics. A trip that runs past
+// ValidTo is not dry out there, it is uncovered, and the Measured span is the
+// one the product fills with rain already fallen rather than rain to come
+// (knmi.StepInterval) — a different claim about those minutes, so the answer
+// names both spans instead of letting one describe the whole snapshot
+// (GLOSSARY "Coverage"). The predicted span starts at the reference time and
+// not at the first step for that same reason.
+func (s *decoded) details() forecast.ProductDetails { return s.grid.Details() }
 
 type tripCmd struct {
 	routeFlags
@@ -267,10 +258,9 @@ func (cmd *tripCmd) Run(host runContext) error {
 	}
 	fmt.Fprintf(stdout, "forecast reference=%s age=%s\n", formatTime(result.ReferenceTime), result.ForecastAge)
 	snap.printDigest(stdout)
-	validFrom, validTo := snap.validity()
-	measuredFrom, measuredTo := snap.measured()
-	fmt.Fprintf(stdout, "valid=%s..%s\n", formatTime(validFrom), formatTime(validTo))
-	fmt.Fprintf(stdout, "measured=%s..%s\n", formatTime(measuredFrom), formatTime(measuredTo))
+	details := snap.details()
+	fmt.Fprintf(stdout, "valid=%s..%s\n", formatTime(details.ValidFrom), formatTime(details.ValidTo))
+	fmt.Fprintf(stdout, "measured=%s..%s\n", formatTime(details.MeasuredFrom), formatTime(details.MeasuredTo))
 	for _, line := range result.Provenance {
 		fmt.Fprintf(stdout, "  %s\n", line)
 	}

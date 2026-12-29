@@ -309,7 +309,8 @@ The eventual API should include snapshot provenance and segment-level results. G
 2. Locate its grid cell and interpolate spatially (bilinear interpolation where supported).
 3. Select the corresponding forecast interval. KNMI values are accumulated over intervals, so use interval-aware piecewise-constant rates for the MVP rather than assuming instantaneous values. Verified: a step label names the end of the interval it describes, `[label - 5 min, label)`, which makes step 1 of a forecast the analysis of the five minutes before the forecast reference time and steps 2..25 the declared horizon.
 4. Integrate over the trip, splitting at forecast interval boundaries where practical. The sampled midpoint of each subinterval determines its precipitation rate.
-5. Treat out-of-grid, out-of-time and masked samples as unknown. Do not fill missing grid cells with zero. Use a documented conservative policy for interpolation near masks.
+5. When an answer is built from more than one product — the nowcast and a longer-range forecast — choose one product's rate per position and time, in the order current nowcast, current longer-range forecast, stale nowcast, stale longer-range forecast, and credit each minute to that product alone. A product that cannot speak for a minute hands it to the next rather than discarding the other's coverage, and nothing is averaged or counted twice (ADR 0014). Which product measured a minute rather than predicted it, and what interval, cell size and validity it speaks with, are that product's own statements, taken through a `Described` capability the grid and snapshot types implement: a product that states nothing is reported as stating nothing, never with figures inferred from its behaviour.
+6. Treat out-of-grid, out-of-time and masked samples as unknown. Do not fill missing grid cells with zero. Use a documented conservative policy for interpolation near masks.
 
    Apply the snapshot's domain mask to every step. An excluded cell contributes no covered time even when the nowcast stores a literal zero. A missing or unverifiable mask prevents installation of a new snapshot; it does not make the new forecast dry or change the prior snapshot.
 
@@ -330,7 +331,7 @@ An evaluation can also state the trip as a timeline: the maximal runs of sampled
 
 For each candidate departure in `[earliest, latest]`, run the same evaluation against one immutable weather snapshot. Proposed default spacing: five minutes, configurable down to one minute. Rank fully covered candidates by accumulated rain depth, then wet duration and delay. Expose a configurable delay penalty later, rather than hard-coding a trade-off between minutes and millimeters.
 
-Never rank incomplete forecasts as if unknown intervals were dry. If no candidate is fully covered, present the known portion and coverage, but do not claim a best full-trip departure. Offer a shorter window or wait for a new snapshot; later a validated longer-horizon provider can extend coverage.
+Never rank incomplete forecasts as if unknown intervals were dry. If no candidate is fully covered, present the known portion and coverage, but do not claim a best full-trip departure. Offer a shorter window or wait for a new snapshot; the verified longer-range product is what extends coverage past the nowcast horizon, at its own interval and resolution (ADR 0014).
 
 For example, a 50 km route at 28 km/h takes roughly 107 minutes. With a fresh two-hour forecast, only about 13 minutes of departure flexibility are fully covered; forecast age reduces that further. A 60-minute departure search does not create another hour of forecast data.
 

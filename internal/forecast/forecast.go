@@ -47,6 +47,12 @@ type Sample struct {
 	Available     bool
 	IntervalFrom  time.Time
 	IntervalTo    time.Time
+
+	// Product names which product of a combined forecast answered, so an
+	// answer can credit this minute to one product and not to two. It is
+	// empty for a single forecast, which has no sibling to distinguish
+	// itself from, and for a minute nobody answered.
+	Product string
 }
 
 // Forecast is the weather input of an evaluation. A sample that is not
@@ -103,6 +109,15 @@ type Result struct {
 	// about the list alone: the totals above counted every minute anyway.
 	Timeline          []Stretch
 	TimelineTruncated bool
+
+	// Products reports each product of a combined forecast: what it is, how
+	// old it was at the answer time, and how much of this trip it spoke for.
+	// Empty for a single forecast, which needs no report to distinguish itself
+	// from. For a combined one the three fields above still stand, but as
+	// aggregates — the newest reference, its age, and every product's
+	// attribution quoted in order — so the per-product detail is here rather
+	// than nowhere (issue #48 criterion 5).
+	Products []ProductReport
 }
 
 // A stretch is one run of travel time in one weather state. Splitting a trip
@@ -125,6 +140,13 @@ type Stretch struct {
 	// time also cannot say how much fell during it.
 	RainMM            float64
 	PeakRateMMPerHour float64
+
+	// Product names the product that answered these minutes, and is empty
+	// for a single forecast or for an unknown stretch. A run of dry minutes
+	// answered by the nowcast and the next run answered by the model are two
+	// stretches, because they are two different qualities of evidence even
+	// though the weather state is the same (issue #48 criterion 5).
+	Product string
 }
 
 // StretchState is what the forecast can say about a run of travel time.
@@ -167,6 +189,16 @@ const maxTimelineStretches = 512
 // maxWeatherLookups bounds the total number of weather lookups of one
 // evaluation, including all subdivisions, so pathological trips end in an
 // explicit refusal instead of a slow grind.
+//
+// One lookup is one question — this place at this instant — not one grid read.
+// A combined forecast asks several forecasts that question, at most once each, so
+// the reads behind one evaluation are bounded by this budget times
+// maxCombinedProducts rather than by this budget alone — and
+// Combined.validate refuses a set larger than that cap precisely so that the
+// product of the two stays a figure the code states instead of one the caller
+// discovers. Each product's own reads are bounded by their own cache and decode
+// limits (DEPENDENCIES.md), which is what keeps an added product from turning a
+// refusal into a long wait.
 const maxWeatherLookups = maxSampleSteps * 64
 
 // maxMoveMetres bounds how far the traveler may move inside one integration
@@ -197,9 +229,34 @@ func Evaluate(ctx context.Context, route TimedRoute, departure time.Time,
 	}
 	end := departure.Add(route.Duration())
 
+	// The instant an answer is given at is the instant its freshness is judged
+	// at. Options.Now states it; a combined forecast can state the same thing
+	// by being bound to one, which is how a thousand candidates are kept off a
+	// clock change (issue #48 criterion 6). The two spellings must agree, and
+	// what they agree on is what the age and every product report are measured
+	// from, so no part of an answer can age against a different instant than
+	// another part.
+	answerTime := opts.Now
+	var credited *productTally
+	if products, bound, combined := productsOf(weather); combined {
+		if err := products.validate(); err != nil {
+			return Result{}, err
+		}
+		switch {
+		case bound.IsZero():
+			return Result{}, errors.New("forecast: a combined forecast answers at the instant it was bound to; ForAnswer must name one, or no product's freshness can be judged")
+		case answerTime.IsZero():
+			answerTime = bound
+		case !answerTime.Equal(bound):
+			return Result{}, fmt.Errorf("forecast: the answer is given at %s, but these products were bound to %s; one answer cannot judge freshness at two instants",
+				answerTime.Format(time.RFC3339Nano), bound.Format(time.RFC3339Nano))
+		}
+		credited = newProductTally(products, answerTime)
+	}
+
 	result := Result{ReferenceTime: weather.ReferenceTime(), Provenance: weather.Provenance()}
-	if !opts.Now.IsZero() {
-		result.ForecastAge = opts.Now.Sub(result.ReferenceTime)
+	if !answerTime.IsZero() {
+		result.ForecastAge = answerTime.Sub(result.ReferenceTime)
 	}
 
 	sum, compensation, lookups := 0.0, 0.0, 0
@@ -222,6 +279,9 @@ func Evaluate(ctx context.Context, route TimedRoute, departure time.Time,
 		}
 		step := to.Sub(from)
 		result.CoveredDuration += step
+		if credited != nil {
+			credited.add(sample, from, to)
+		}
 		addend := sample.RateMMPerHour * step.Hours()
 		sum, compensation = accumulate(sum, compensation, addend)
 		if sample.RateMMPerHour >= opts.WetThresholdMMPerHour {
@@ -264,9 +324,16 @@ func Evaluate(ctx context.Context, route TimedRoute, departure time.Time,
 			}
 			return integrate(mid, to)
 		}
-		sample, err := weather.At(positionAt(route, mid.Sub(departure)), mid)
+		sample, failures, err := askPosition(weather, positionAt(route, mid.Sub(departure)), mid)
 		if err != nil {
 			return err
+		}
+		// A product that could not be read is kept by the per-product tally,
+		// which states one reason per product and no more; it is per evaluation,
+		// never per answer, so a comparison's next candidate reads the products
+		// again rather than inheriting this candidate's misfortune.
+		if credited != nil {
+			credited.fail(failures)
 		}
 		contains := !sample.IntervalFrom.After(mid) && mid.Before(sample.IntervalTo)
 		if !contains {
@@ -277,30 +344,37 @@ func Evaluate(ctx context.Context, route TimedRoute, departure time.Time,
 		if start.Before(from) {
 			start = from
 		}
-		// The piece inside the sampled interval belongs wholly to it: its
-		// rate needs no further time splits. Unclipped, it is the piece
-		// already sampled; clipped, it needs its own midpoint.
+		// The piece inside the sampled interval needs no further split of its
+		// own: its rate holds for all of it, and its midpoint was just asked.
 		pieceEnd := minOf(to, sample.IntervalTo)
 		if start.Equal(from) && pieceEnd.Equal(to) {
 			apply(from, to, sample)
-			return integrate(pieceEnd, to) // empty here, but keeps one shape
+			return nil
 		}
-		if err := integrate(from, start); err != nil {
-			return err
-		}
-		if start.Before(pieceEnd) {
-			lookups++
-			if lookups >= maxWeatherLookups {
-				return fmt.Errorf("forecast: this request needed more than %d weather lookups; coarsen the sampling interval deliberately", maxWeatherLookups)
-			}
-			pieceMid := start.Add(pieceEnd.Sub(start) / 2)
-			middle, err := weather.At(positionAt(route, pieceMid.Sub(departure)), pieceMid)
-			if err != nil {
+		// Every part of the piece the sampled interval does not cover is
+		// integrated on its own terms rather than given this sample's rate.
+		// A rate is only ever applied across the interval it was stated for, so
+		// a part that asks a different question — a moment before this step, a
+		// position on the other side of a product's mask — is put to whichever
+		// product answers *it*, which is also what credits such a part to the
+		// right product. Each part is smaller than the piece, so this recurses
+		// only as far as the forecasts' interval boundaries reach.
+		if from.Before(start) {
+			if err := integrate(from, start); err != nil {
 				return err
 			}
-			apply(start, pieceEnd, middle)
 		}
-		return integrate(pieceEnd, to)
+		if start.Before(pieceEnd) {
+			if err := integrate(start, pieceEnd); err != nil {
+				return err
+			}
+		}
+		if pieceEnd.Before(to) {
+			if err := integrate(pieceEnd, to); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	from := departure
@@ -324,6 +398,9 @@ func Evaluate(ctx context.Context, route TimedRoute, departure time.Time,
 	if timeline != nil {
 		result.Timeline = timeline.stretches
 		result.TimelineTruncated = timeline.truncated
+	}
+	if credited != nil {
+		result.Products = credited.reports()
 	}
 	return result, nil
 }
@@ -367,7 +444,12 @@ func (r *timelineRecorder) record(from, to time.Duration, sample Sample) {
 		rain = sample.RateMMPerHour * (to - from).Hours()
 		peak = sample.RateMMPerHour
 	}
-	if last := len(r.stretches) - 1; last >= 0 && r.stretches[last].State == state && r.stretches[last].To == from {
+	// The product is part of what makes two runs the same run: dry minutes the
+	// nowcast measured and dry minutes a model predicted are one dry spell to
+	// a traveller and two different claims in an answer, and the timeline is
+	// the answer.
+	if last := len(r.stretches) - 1; last >= 0 && r.stretches[last].State == state &&
+		r.stretches[last].Product == sample.Product && r.stretches[last].To == from {
 		stretch := &r.stretches[last]
 		stretch.To = to
 		stretch.ToMetres = r.metresAt(to)
@@ -385,6 +467,7 @@ func (r *timelineRecorder) record(from, to time.Duration, sample Sample) {
 		From: from, To: to,
 		FromMetres: r.metresAt(from), ToMetres: r.metresAt(to),
 		State: state, RainMM: rain, PeakRateMMPerHour: peak,
+		Product: sample.Product,
 	})
 }
 

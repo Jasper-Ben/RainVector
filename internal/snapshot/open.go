@@ -42,7 +42,10 @@ type Snapshot struct {
 	codes  [][]uint16
 }
 
-var _ forecast.Forecast = (*Snapshot)(nil)
+var (
+	_ forecast.Forecast  = (*Snapshot)(nil)
+	_ forecast.Described = (*Snapshot)(nil)
+)
 
 // Open reads a payload and proves it before promising anything about it: the
 // format it claims, the sizes it declares, the digest of its own samples, and a
@@ -234,6 +237,12 @@ func (s *Snapshot) Projection() *geo.PolarStereographic { return s.projection }
 func (s *Snapshot) Validity() (from, to time.Time) {
 	return s.metadata.ReferenceTime, s.metadata.Steps[len(s.metadata.Steps)-1].To
 }
+
+// Details is what the snapshot's grid states about itself — the interval,
+// resolution, validity and measured span the payload was decoded into — which is
+// the same account the provider pair gives, because they are the same forecast
+// (DESIGN.md 9).
+func (s *Snapshot) Details() forecast.ProductDetails { return s.grid.Details() }
 
 // Region names the fixed area this snapshot describes.
 func (s *Snapshot) Region() Region { return s.metadata.Region }
