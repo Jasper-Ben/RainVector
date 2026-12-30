@@ -63,7 +63,23 @@ same closure review covers them too: `gradle buildEnvironment` for plugin
 classpath artifacts, checked against this record.
 The review method is the closure `gradle app:dependencies` inspected against
 this list — every artifact reaching the APK must trace to a root above —
-repeated whenever any version changes. `gradle/verification-metadata.xml` pins every resolved artifact by SHA-256, so an unexpected or substituted binary fails the build even when its licence would have been acceptable. The lock covers every *file* a component publishes, so a module recorded by pom alone fails a build whose Gradle cache is empty — where the GMM sibling is fetched and has nothing to check against — while every build with a warm cache never notices. `org.junit:junit-bom` 5.9.2 and 5.9.3 were in that state; their `.module` digests are now recorded with `origin="Verified by repo1.maven.org"`, taken from the published files rather than from a cache or from `--write-verification-metadata`. No component entered the graph that way, only a second file of two components already in it.
+repeated whenever any version changes. `gradle/verification-metadata.xml` pins
+by SHA-256 the artifacts and the metadata the resolution fetches — each
+component's files, the metadata source Gradle selects for it, and the POMs of
+any parents it walks — so an unexpected
+or substituted binary fails the build even when its licence would have been
+acceptable. A file Gradle reads only to follow a metadata redirect to the
+Gradle-metadata sibling is not itself verified; the lock still has to name it
+when the resolution needs it as a file, which is how the harness cold-resolution
+run of issue #39 caught the one unpinned file in the graph, the `guava-parent`
+POM. Coverage is per fetched file, not per published file: a module recorded by
+pom alone fails a build whose Gradle cache is empty — where the GMM sibling is
+fetched and has nothing to check against — while every build with a warm cache
+never notices. `org.junit:junit-bom` 5.9.2 and 5.9.3 were in that state; their
+`.module` digests are now recorded with `origin="Verified by repo1.maven.org"`,
+taken from the published files rather than from a cache or from
+`--write-verification-metadata`. No component entered the graph that way, only
+a second file of two components already in it.
 
 ## The toolchain the build runs on
 

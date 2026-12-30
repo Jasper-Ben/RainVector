@@ -266,10 +266,10 @@ Two of the three shells still need something a shell cannot install:
   the shell is the operator's own acceptance of those terms, recorded as the
   licence files beside the SDK. Gradle then resolves the AndroidX and Kotlin
   artifacts `android/app/build.gradle.kts` names, so the app build needs network
-  as well — and it checks every file of every one of them, pom and Gradle Module
-  Metadata alike, against `android/gradle/verification-metadata.xml`, which is
-  why a resolved component the lock does not name stops a first build before any
-  compiler runs. That review is what
+  as well — and it checks the artifacts and the metadata its resolution fetches
+  of every one of them — jars, aars, poms, Gradle Module Metadata — against
+  `android/gradle/verification-metadata.xml`, which is why a resolved component
+  the lock does not name stops a first build before any compiler runs. That review is what
   [android/DEPENDENCIES.md](android/DEPENDENCIES.md) records.
   `nix build .#devShells.x86_64-linux.android.passthru.toolchainCheck`
   asks only whether the installed toolchain is the one the build pins, without
