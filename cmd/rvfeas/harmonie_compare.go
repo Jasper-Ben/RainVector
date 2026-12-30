@@ -133,17 +133,10 @@ func compareHarmonie(got, want *harmonieContract) []string {
 	// instants in a year of a different length.
 	exact("valid-time calendar", got.Axes.ValidTime.Calendar, want.Axes.ValidTime.Calendar)
 	exact("dimension order", fmt.Sprint(got.Variable.DimensionOrder), fmt.Sprint(want.Variable.DimensionOrder))
-	// The reference must be the side that read the field's own dimension links. The
-	// Go reader proves its ids line up with the shape and no more, so an agreement
-	// between two claims of the same weak kind would leave the placement of rows
-	// against axes unproven while looking like a result.
-	// The two sides are not expected to have the same proof: this reader reads
-	// netCDF-4's dimension ids and cannot follow the field's own links, so the claim
-	// that the rows sit on the axes they are read against rests on the reference
-	// having followed those links. A reference that did not leaves the placement
-	// unproven, which is a difference from a comparison that settled it.
+	// Keep the reference's independent proof even though the Go reader also
+	// checks the field's links: agreement with an inferred order proves less.
 	if want.Variable.DimensionOrderProof != dimensionProofLinks {
-		differences = append(differences, fmt.Sprintf("the reference states its dimension order as %q rather than by the field's own dimension links, so neither side has proven that the rows sit on the axes they are read against",
+		differences = append(differences, fmt.Sprintf("the reference states its dimension order as %q rather than by the field's own dimension links",
 			want.Variable.DimensionOrderProof))
 	}
 

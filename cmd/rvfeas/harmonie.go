@@ -548,13 +548,8 @@ func buildHarmonie(path, variable, provider, dataset, datasetVersion string, mea
 	// One level, at the ground: the reader refuses a field stored at any other count.
 	contract.Variable.Shape = []int{len(steps), 1, rows, columns}
 	contract.Variable.DimensionOrder = file.DimensionOrder()
-	// What that order is worth: the reader reads netCDF-4's `_Netcdf4Dimid` from each
-	// axis and requires the ids to line up with the shape, but it cannot follow the
-	// field's own `DIMENSION_LIST` references, so it does not claim to have seen which
-	// dataset each dimension points at. The reference reader does, and its contract
-	// says so; the comparison insists on that, so the placement of rows against axes
-	// is proven by the side that can prove it rather than by an agreement.
-	contract.Variable.DimensionOrderProof = "netcdf4-dimension-ids"
+	// The reader checks the field's own dimension links as well as the axis ids.
+	contract.Variable.DimensionOrderProof = dimensionProofLinks
 
 	latitudes, longitudes := file.Lats(), file.Lons()
 	contract.Grid.Rows, contract.Grid.Columns = rows, columns

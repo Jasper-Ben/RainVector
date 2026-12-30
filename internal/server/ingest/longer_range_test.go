@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,6 +89,40 @@ func TestTheLongerRangeFeedPublishesTheRunItLists(t *testing.T) {
 	}
 	if status.PublishedTotal != product.PublishedTotal {
 		t.Errorf("the aggregate says %d while the product's page says %d", status.PublishedTotal, product.PublishedTotal)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("Run: %v", err)
+	}
+}
+
+func TestSwappedSquareDimensionsAreNotPublished(t *testing.T) {
+	store := openStore(t, t.TempDir())
+	fake := newFakeKNMI()
+	name, feed := modelRunFixture(t, fake)
+	feed.Product.Domain.Grid.Columns = 5
+	body, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "knmi", "harmonie", "synthetic-20260405T06-square-swapped-links.nc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := mustTime(t, "2026-04-05T08:30:00Z")
+	fake.set(feed.Dataset, feed.Version, name, &fakeFile{body: body, created: published, lastModified: published})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ingest.Run(ctx, &ingest.Options{
+			Store: store, Provider: fake, Sources: []ingest.Source{feed},
+			PollInterval: time.Hour, TestPace: true,
+		})
+	}()
+	status := waitForFailure(t, ctx, store, snapshot.LongerRangeProduct.Key)
+	if failure := status.Products[snapshot.LongerRangeProduct.Key].LastFailure; !strings.Contains(failure, "DIMENSION_LIST dimension 2 does not reference latitude") {
+		t.Errorf("failure = %q, want the mismatched dimension reference", failure)
+	}
+	if _, _, err := store.Manifest(ctx, "knmi", "nl-model"); err == nil {
+		t.Error("published a run with swapped dimension references")
 	}
 	cancel()
 	if err := <-done; err != nil {

@@ -88,13 +88,12 @@ that width: labels that merely increase could still overlap or leave hours nobod
 covers.
 
 Each contract also names the reader that wrote it (`producer`) and the order the
-variable's dimensions run in. The Go reader reads that order from the `_Netcdf4Dimid`
-each axis carries; the reference reader additionally dereferences the field's own
-`DIMENSION_LIST`, so it can say which coordinate variable each dimension of the field is
-attached to rather than which order a set of names would imply — on a 390 by 390 grid a
-field whose rows were attached to longitude would keep every name intact and every number
-wrong. The comparison refuses two contracts from the same producer: agreement between two
-files written by one program is not a result.
+variable's dimensions run in. The Go reader checks both the `_Netcdf4Dimid` each
+axis carries and the field's `DIMENSION_LIST` references; the reference reader
+independently dereferences the same links. On a 390 by 390 grid a field whose rows
+were attached to longitude would otherwise keep every name intact and every number
+wrong. The comparison refuses two contracts from the same producer: agreement
+between two files written by one program is not a result.
 
 The two readers agree exactly, on both runs. Every step's value digest and the digest
 over all sixty are identical, so agreement is not an artefact of a coarse comparison, and
@@ -186,6 +185,21 @@ because a value that is not a number has to arrive as no value rather than as a
 depth. The run token in the file name, `20260405T06`, matches the `forecast_run`
 global and the reference-time scalar, as it does in a real file, so the
 cross-check between the three is exercised rather than stubbed.
+
+### Square dimension-reference fixtures
+
+`synthetic-20260405T06-square.nc` and
+`synthetic-20260405T06-square-swapped-links.nc` are synthetic five-by-five
+grids. Their axes and dimension ids agree; only the second file attaches its
+latitude and longitude dimensions to the opposite coordinate variables. A square
+shape cannot expose this disagreement. Generate the pair with:
+
+```bash
+python3 tools/knmi_harmonie/synthetic.py --square-links --out testdata/knmi/harmonie
+```
+
+`synthetic-20260405T06-square-length4.nc` is the matching square grid with
+eight-byte HDF5 addresses and four-byte lengths. These files are not KNMI data.
 
 ## The semantics record
 

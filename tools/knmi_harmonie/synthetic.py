@@ -167,13 +167,20 @@ def field():
     return out
 
 
-def write(path, defect=None):
+def write(path, defect=None, length_size=8):
     """Writes one fixture, optionally breaking exactly one thing about it."""
     valid = [REFERENCE + (index + 1) * INTERVAL for index in range(STEPS)]
     if defect == "duplicated-valid-time":
         valid[7] = valid[6]
 
-    with h5py.File(path, "w", track_order=False) as handle:
+    if length_size == 8:
+        file = h5py.File(path, "w", track_order=False)
+    else:
+        creation = h5py.h5p.create(h5py.h5p.FILE_CREATE)
+        creation.set_sizes(8, length_size)
+        file_id = h5py.h5f.create(os.fsencode(path), h5py.h5f.ACC_TRUNC, fcpl=creation)
+        file = h5py.File(file_id)
+    with file as handle:
         # The product's own globals, with the two that would mislead a reader of
         # this file — who made it, and what it is — stating what is true of a
         # fixture: nobody at KNMI made it, and it is a fixture.
@@ -260,7 +267,8 @@ def write(path, defect=None):
         parameter.attrs["level_dimension_name"] = "gl"
         parameter.attrs["grid_mapping"] = "latitude_longitude"
         parameter.attrs["_FillValue"] = np.float32("nan")
-        for position, axis in enumerate(AXES):
+        attached = ("time", "gl", "longitude", "latitude") if defect == "swapped-links" else AXES
+        for position, axis in enumerate(attached):
             parameter.dims[position].attach_scale(scales[axis])
         if defect == "swapped-axes":
             # Only the ids move: the shape stays (time, gl, 5 rows, 6 columns), which
@@ -365,6 +373,8 @@ def build(directory):
 
 
 def main():
+    global RUN, REFERENCE, FORECAST_RUN  # noqa: PLW0603 - the names above are the run.
+    global COLUMNS, LONGITUDES
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", default="testdata/knmi/harmonie",
                         help="Where to write the fixture, its variants and its sidecar.")
@@ -372,15 +382,26 @@ def main():
                         help="The model cycle to write, as an ISO instant. A second cycle buys a "
                              "fixture whose hours overlap another product's, which is what a test "
                              "that has both products answer the same trip needs.")
+    parser.add_argument("--square-links", action="store_true",
+                        help="Write a square pair with matching and swapped dimension references.")
     arguments = parser.parse_args()
 
     if arguments.reference is not None:
-        global RUN, REFERENCE, FORECAST_RUN  # noqa: PLW0603 - the names above are the run.
         REFERENCE = dt.datetime.fromisoformat(arguments.reference)
         if REFERENCE.tzinfo is None:
             REFERENCE = REFERENCE.replace(tzinfo=dt.timezone.utc)
         RUN = REFERENCE.strftime("%Y%m%dT%H")
         FORECAST_RUN = REFERENCE.strftime("%Y-%m-%dT%H")
+
+    if arguments.square_links:
+        COLUMNS = ROWS
+        LONGITUDES = LONGITUDES[:ROWS]
+        os.makedirs(arguments.out, exist_ok=True)
+        for suffix, defect, length_size in (("square", None, 8),
+                                            ("square-swapped-links", "swapped-links", 8),
+                                            ("square-length4", None, 4)):
+            write(os.path.join(arguments.out, f"synthetic-{RUN}-{suffix}.nc"), defect, length_size)
+        return
 
     # Two builds into two temporary directories. A fixture whose bytes differ
     # between runs cannot carry digests anyone can check later, so the choice is

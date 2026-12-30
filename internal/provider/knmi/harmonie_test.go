@@ -506,6 +506,36 @@ func TestHarmonieRefusesWhatItMustNotGuess(t *testing.T) {
 	}
 }
 
+// A square grid does not expose swapped attachments through its shape.
+func TestHarmonieChecksSquareGridDimensionReferences(t *testing.T) {
+	for _, tc := range []struct {
+		name, refusal string
+	}{
+		{"square", ""},
+		{"square-length4", ""},
+		{"square-swapped-links", "DIMENSION_LIST dimension 2 does not reference latitude"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(filepath.Dir(harmonieFixtureFile), "synthetic-20260405T06-"+tc.name+".nc")
+			file, err := OpenHarmonie(filepath.Base(path), harmonieBytes(t, path))
+			if tc.refusal == "" {
+				if err != nil {
+					t.Fatalf("open square grid: %v", err)
+				}
+				file.Close()
+				return
+			}
+			if err == nil {
+				file.Close()
+				t.Fatal("accepted a square grid with swapped dimension references")
+			}
+			if !strings.Contains(err.Error(), tc.refusal) {
+				t.Fatalf("refused for the wrong reason: %v", err)
+			}
+		})
+	}
+}
+
 // TestOpenHarmonieBoundsWhatItIsGiven: a cache hands the reader bytes it fetched,
 // and the bound on them has to be enforced by the reader rather than by whoever
 // fetched them. A file of this product measured 10.9 MB, so one far past 32 MiB is

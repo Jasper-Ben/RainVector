@@ -245,9 +245,23 @@ func OpenHarmonie(name string, raw []byte) (*Harmonie, error) {
 	if err != nil {
 		return nil, fmt.Errorf("knmi: open %s as NetCDF-4: %w", name, err)
 	}
+	// Metadata reads must not follow objects into bytes beyond the HDF5
+	// address space, even if the supplied buffer has trailing data.
+	eof := handle.Superblock().EOFAddress
+	if eof == 0 || eof > uint64(len(raw)) {
+		handle.Close()
+		return nil, fmt.Errorf("knmi: %s has an invalid HDF5 end-of-file address", name)
+	}
+	if eof < uint64(len(raw)) {
+		handle.Close()
+		handle, err = hdf5.OpenReader(bytes.NewReader(raw[:eof]), int64(eof))
+		if err != nil {
+			return nil, fmt.Errorf("knmi: open %s within its HDF5 address space: %w", name, err)
+		}
+	}
 	handle.SetReadLimit(maxHarmonieReadBytes)
 	file := &Harmonie{handle: handle, name: name, source: identify(name, raw), fill: math.NaN()}
-	if err := file.read(handle); err != nil {
+	if err := file.read(handle, raw); err != nil {
 		// A reader that refuses a file has to give the descriptor back: a cache that
 		// retries on a wrong file would otherwise leak one handle per wrong file.
 		handle.Close()
@@ -301,32 +315,9 @@ func (h *Harmonie) ForecastRun() string { return h.statement.ForecastRun }
 // `instant`, and carries no interval to accumulate over.
 func (h *Harmonie) Interval() time.Duration { return h.interval }
 
-// DimensionOrder states which axis each dimension of the field is, in the order
-// the shape runs, read from the `_Netcdf4Dimid` each axis carries. It is
-// `time, gl, latitude, longitude` or the file was refused.
-//
-// netCDF-4 stores a variable's dimensions as references rather than names, and the
-// HDF5 reader this module uses cannot decode them: asking a dataset for its
-// `DIMENSION_LIST` answers "variable-length non-string types not yet supported in
-// attributes". So what the ids prove is the numbering of the dimensions, not which
-// coordinate variable each one points at, and the honest statement of the gap is
-// this:
-//
-//   - A file whose attachments and ids agree, and whose grid is not square, is
-//     settled by the shape: the field would have to be 5 by 6 the other way round,
-//     and `readGrid` compares the shape against the lengths of the two axes it read
-//     by name.
-//   - A file whose coordinate variables had been swapped in content is settled two
-//     gates later, by `snapshot.Domain.checkGrid`: the degrees of a 390 by 390 grid
-//     from 48.991 N place the product's rectangle, and swapped axes move it.
-//   - A file whose `DIMENSION_LIST` was edited to disagree with its own ids, on a
-//     square grid, with the coordinate variables left alone, is not settled by
-//     anything this reader can read. The probe says which side of that line the real
-//     files sit on, by dereferencing the links in a reference reader
-//     (tools/knmi_harmonie/harmonie.py, `attached_dimensions`), and
-//     cmd/rvfeas's cross-reader comparison fails if the two readings ever disagree.
-//     Closing the gap inside the reader — following the links here rather than in a
-//     probe — is issue #53, and this comment is where its absence is written down.
+// DimensionOrder states which axis each dimension of the field is. Both the
+// axis ids and the field's DIMENSION_LIST references must agree with
+// `time, gl, latitude, longitude` or the file is refused.
 
 func (h *Harmonie) DimensionOrder() []string { return slices.Clone(h.order) }
 
@@ -466,7 +457,7 @@ func harmonieValues(name string, chosen any) ([]float64, error) {
 // read fills in everything this reader claims to know, and refuses the file if any
 // of it is not what the product was shown to be. Nothing here reads the field:
 // describing the file must not cost the memory that reading it in steps saves.
-func (h *Harmonie) read(handle *hdf5.File) error {
+func (h *Harmonie) read(handle *hdf5.File, raw []byte) error {
 	index := walkObjects(handle)
 	field, err := harmonieField(index, h.name)
 	if err != nil {
@@ -485,7 +476,7 @@ func (h *Harmonie) read(handle *hdf5.File) error {
 	if err := h.readLevel(index); err != nil {
 		return err
 	}
-	if err := h.readOrder(index); err != nil {
+	if err := h.readOrder(index, handle, raw); err != nil {
 		return err
 	}
 	// The interval is read before the labels, because the labels are checked against
@@ -712,12 +703,8 @@ func (h *Harmonie) readLevel(index *objectIndex) error {
 	return nil
 }
 
-// readOrder states which axis each dimension of the shape is, from the
-// `_Netcdf4Dimid` the file writes on each axis, and refuses a field wired any other
-// way round than this reader indexes it. What it cannot see is spelled out on
-// `DimensionOrder`: the ids say the order of the dimensions, and only the field's
-// own references — undecodable with this HDF5 reader — say the variables.
-func (h *Harmonie) readOrder(index *objectIndex) error {
+// readOrder checks both the axis ids and the field's own references.
+func (h *Harmonie) readOrder(index *objectIndex, handle *hdf5.File, raw []byte) error {
 	want := []string{longerRangeValidTimeAxis, h.statement.Level, "latitude", "longitude"}
 	type axis struct {
 		identifier int
@@ -748,6 +735,9 @@ func (h *Harmonie) readOrder(index *objectIndex) error {
 			return fmt.Errorf("knmi: %s attaches dimension %d to %s, while this reader reads its shape as %s at that place",
 				h.name, position, h.order[position], name)
 		}
+	}
+	if err := checkHarmonieDimensions(handle, raw, h.field, index, want); err != nil {
+		return fmt.Errorf("knmi: %s: %w", h.name, err)
 	}
 	return nil
 }
