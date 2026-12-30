@@ -2,7 +2,7 @@
 
 RainVector helps cyclists and commuters decide **when to leave on a route they already plan to take**. It compares predicted rain along the route at different departure times. The initial focus is the Netherlands, using KNMI radar forecasts.
 
-**Status: first buildable slice.** The offline CLI works: point it at a GPX route and the weather a `rainvector refresh` installed — immutable payload files, delivered by a cache, one per forecast product — and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one from a RainVector cache, hosted or self-hosted, with no key of yours and nothing about your trip in the request ([ADR 0013](docs/adr/0013-reach-the-weather-only-through-a-cache.md)). An Android cache-only preview now builds from this repository (see [Development](#development)); the public hosted cache is live, and a cache is also something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
+**Status: first buildable slice.** The offline CLI works: point it at a GPX route and the weather a `rainvector refresh` installed — immutable payload files, delivered by a cache, one per forecast product — and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one from a RainVector cache, hosted or self-hosted, with no key of yours and nothing about your trip in the request ([ADR 0013](docs/adr/0013-reach-the-weather-only-through-a-cache.md)). An Android preview now builds from this repository (see [Development](#development)); the public hosted cache is live, and a cache is also something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
@@ -287,7 +287,7 @@ Two of the three shells still need something a shell cannot install:
   unusable path there fails the resource tasks by name rather than falling back
   to the Maven download.
 
-### Android (cache-only preview)
+### Android preview
 
 The Android app evaluates trips with the same Go module the CLI uses: the
 bindings in [`mobile/`](mobile/) are generated into an AAR by `gomobile` from
