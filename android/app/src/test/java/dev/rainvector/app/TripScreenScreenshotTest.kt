@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MIT
+package dev.rainvector.app
+
+import android.app.Application
+import android.content.ComponentName
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.activity.ComponentActivity
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import org.junit.After
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import kotlin.io.path.createTempDirectory
+import org.junit.Assert.assertTrue
+
+/**
+ * The screenshot harness (issue #39): compose the app's real screen on a
+ * development machine with no emulator and no device, drive a tap through
+ * it, and write a picture of the resulting frame where a reviewer can open
+ * it. The seam is the highest one available — the screen composable itself,
+ * driven through the same view-model and binding seam the whole Android
+ * suite uses (a fake [RainvectorBackend] answers, so the screen renders the
+ * app's own words and the harness renders nothing of its own).
+ *
+ * The assertion an image cannot make is made here: the frame that a tap
+ * produced is the screen with its weather card, stated in the screen's own
+ * words. The picture is for the human verdict; the pixel check below only
+ * proves the harness drew a frame at all — a uniform image means nothing
+ * rendered, which is the failure mode this prototype exists to catch.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp-xhdpi", application = TripScreenScreenshotTest.HarnessApplication::class)
+class TripScreenScreenshotTest {
+    /**
+     * The application the harness runs the screen in. Compose's test rule
+     * launches its host activity by intent, and that intent resolves
+     * against the manifest Robolectric reads — the app's merged manifest,
+     * because AGP merges no test-only dependency's manifest
+     * (robolectric/robolectric#4736). So instead of shipping
+     * `ui-test-manifest`'s activity into a debug build, the harness
+     * registers the host with the package manager when the application
+     * starts, and no APK ever carries it.
+     */
+    class HarnessApplication : Application() {
+        override fun onCreate() {
+            super.onCreate()
+            Shadows.shadowOf(packageManager)
+                .addActivityIfNotPresent(ComponentName(packageName, ComponentActivity::class.java.name))
+        }
+    }
+
+    @get:Rule
+    val compose = createAndroidComposeRule<ComponentActivity>()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    @After
+    fun tearDown() {
+        scope.cancel()
+    }
+
+    @Test
+    fun `the real screen renders a tapped frame and leaves a picture on disk`() {
+        val fake = TripViewModelTest.Fake()
+        // Weather that reads as just refreshed: one installed nowcast,
+        // aged against its own fifteen-minute limit, and a cache that
+        // publishes no longer-range model at all.
+        val reference = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(60)
+        fake.status = """
+            {"installed":true,"products":[
+                {"product":"nowcast","installed":true,"usable":true,
+                 "reference":"${reference}",
+                 "ageSeconds":60,"staleAfterSeconds":900,"stale":false,
+                 "validFrom":"${reference}",
+                 "validTo":"${reference.plusSeconds(7200)}",
+                 "measuredFrom":"${reference.minusSeconds(300)}",
+                 "measuredTo":"${reference}",
+                 "intervalSeconds":300,"cellSize":[1,1],"cellUnits":"KM,KM",
+                 "digest":"aaaa","base":"https://cache.example/",
+                 "provenance":["forecast: KNMI"]},
+                {"product":"longer-range","installed":false}]}
+        """.trimIndent()
+        val dirs = createTempDirectory("rainvector-screenshot-harness").toFile()
+        val model = TripViewModel(
+            backend = fake,
+            gate = TripViewModelTest.Gate(hostedConfirmed = false),
+            secrets = TripViewModelTest.Secrets(),
+            weatherDir = File(dirs, "weather/knmi").also { it.mkdirs() }.absolutePath,
+            routesDir = File(dirs, "saved-routes").also { it.mkdirs() }.absolutePath,
+            scope = scope,
+            io = Dispatchers.Unconfined,
+        )
+
+        lateinit var scene: View
+        compose.setContent {
+            MaterialTheme {
+                TripScreen(model) { }
+                val view = LocalView.current
+                LaunchedEffect(view) { scene = view }
+            }
+        }
+        compose.waitForIdle()
+
+        // The screen as it stands today, on a machine that has never chosen
+        // a source: first launch asks for the weather source.
+        compose.onNodeWithText("Choose the weather source").assertIsDisplayed()
+
+        // One interaction: confirm the hosted cache, which lands on the
+        // main screen the traveler lives on.
+        compose.onNodeWithText("Use the hosted cache").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Choose the weather source").assertDoesNotExist()
+        compose.onNodeWithText("Nowcast").assertExists()
+        // The cell sizes render as the binding carries them — decimal
+        // doubles — which is exactly the wording on screen today.
+        compose.onNodeWithText("Answers every 5 min · cells 1.0×1.0 KM,KM").assertExists()
+
+        // A second interaction: a refresh through the fake binding, so the
+        // frame captured is a frame after an acted-on answer, not just
+        // after a state switch.
+        compose.onNodeWithText("Refresh weather").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNode(hasText("Refresh finished.", substring = true)).assertIsDisplayed()
+
+        val picture = File(
+            System.getProperty("rainvector.screenshot.dir", "build/reports/screenshots"),
+            "trip-screen.png",
+        ).apply { parentFile?.mkdirs() }
+        val bitmap = capturedFrame(scene)
+        writePng(bitmap, picture)
+        bitmap.recycle()
+        assertTrue("the harness wrote no picture to $picture", picture.isFile && picture.length() > 0)
+        println("screenshot: ${picture.absolutePath}")
+    }
+
+    /**
+     * The frame the window holds after every recomposition has landed:
+     * draw the decor view into a software bitmap on the UI thread. (The
+     * ui-test `captureToImage()` route waits on a hardware frame callback
+     * that a JVM test never commits, so this is the Robolectric capture
+     * that works without an emulator: recompose first, then draw.)
+     */
+    private fun capturedFrame(scene: View): Bitmap {
+        // A Robolectric test body runs on the main looper's thread, so this
+        // draws where a device would draw — after waitForIdle settled the
+        // composition, on the UI thread, into a software canvas.
+        var view: View = scene
+        while (view.parent is View) {
+            view = view.parent as View
+        }
+        val frame = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(frame))
+        return frame
+    }
+
+    private fun writePng(frame: Bitmap, picture: File) {
+        // Non-uniform pixels are the only thing a harness can assert about
+        // a picture without a human: an unrendered frame is one flat colour.
+        val argb = IntArray(frame.width * frame.height)
+        frame.getPixels(argb, 0, frame.width, 0, 0, frame.width, frame.height)
+        val first = argb[0]
+        val sawSomethingElse = argb.any { it != first }
+        assertTrue("every pixel of the captured frame is the same colour — nothing rendered", sawSomethingElse)
+        // Android's own PNG encoder, as the app would use it on a device.
+        picture.outputStream().use { out ->
+            frame.compress(Bitmap.CompressFormat.PNG, 0, out)
+        }
+    }
+}

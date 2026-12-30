@@ -18,8 +18,28 @@ artifacts by hash so a substituted binary fails the build.
 | junit (test only) | 4.13.2 | EPL-1.0 ([source](https://github.com/junit-team/junit4/blob/r4.13.2/pom.xml)) | test framework |
 | kotlinx-coroutines-test (test only) | 1.9.0 | Apache-2.0 | deterministic test clock |
 | hamcrest-core (test only, via junit) | 1.3 | BSD-3-Clause ("New BSD License"; [source](https://github.com/hamcrest/JavaHamcrest/blob/v1.3/LICENSE.txt)) | matcher library in test assertions |
+| androidx.compose.ui:ui-test, ui-test-junit4 (BOM) (test only) | 1.7.6 | Apache-2.0 | drives the real screen from the screenshot harness (issue #39); the host activity is registered at runtime by the harness, so `ui-test-manifest` — whose manifest would ride a debug APK — is deliberately not used |
+| org.robolectric:robolectric (test only) | 4.14.1 | MIT ([source](https://github.com/robolectric/robolectric/blob/robolectric-4.14.1/LICENSE.txt)) | runs the screen-level tests on the JVM, no emulator (issue #39) |
+| org.robolectric:android-all-instrumented (test only, resolved by Gradle, never by the test) | 15-robolectric-12650502-i7 | Apache-2.0 (AOSP framework code plus Robolectric's instrumentation; [build recipe](https://github.com/robolectric/android-all)) | the Android 15 platform the harness renders against (issue #39) |
 | Go module `golang.org/x/mobile` (tool) | v0.0.0-20261210021432-8278c22f72ca | BSD-3-Clause | gomobile/gobind; `bind/` runtime linked into the AAR |
 | `app/libs/rainvector.aar` | built, never downloaded | MIT + BSD-3-Clause (Go runtime) | this repository's `mobile` package |
+
+The screenshot harness (issue #39) reaches the test JVM through those three
+roots and nothing else, and its transitive closure is test-runtime code
+reviewed against this list, pinned in the same lock, and never packaged:
+the androidx.test, espresso, tracing, lifecycle and compose-ui families
+(AOSP, Apache-2.0 throughout); the remaining Robolectric modules including
+`nativeruntime` and `nativeruntime-dist-compat` (MIT); ASM (BSD-3-Clause);
+hamcrest-library and hamcrest-integration (BSD-3-Clause);
+`com.ibm.icu:icu4j` (Unicode-3.0); Bouncy Castle `bcprov-jdk18on` (the
+Bouncy Castle Licence, MIT-equivalent); conscrypt, Guava and its
+annotations, error-prone, j2objc, auto-value, javawriter, snakeyaml,
+sqlite4java and test-parameter-injector (Apache-2.0); checker-qual (MIT).
+The instrumented platform jar is deliberately resolved by a Gradle
+configuration and handed to the test JVM through `robolectric.dependency.dir`
+with `robolectric.offline=true`, because Robolectric's own runtime downloader
+would fetch it outside the lock; the coordinates must be revisited whenever
+Robolectric is bumped, as its `DefaultSdkProvider` pins them per SDK.
 
 Release lint also resolves AGP's lint, IntelliJ and UAST tools and their
 build-time dependencies, including Groovy, Apache HttpClient, Commons Codec

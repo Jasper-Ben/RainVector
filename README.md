@@ -319,6 +319,20 @@ possible at all; before that the app contacts nothing.
 nix develop .#android --command bash tools/android-build.sh debug
 ```
 
+The screen itself can be rendered, tapped and photographed on a development
+machine — no emulator, no device, no network at test time:
+
+```sh
+nix develop .#android --command bash tools/android-build.sh screenshots
+```
+
+The picture lands at
+`android/app/build/reports/screenshots/trip-screen.png`
+(issue #39's harness: a Robolectric test that composes the real screen, taps
+the hosted-cache confirmation and the refresh button, and writes the frame;
+its dependencies are test-only and recorded in
+[`android/DEPENDENCIES.md`](android/DEPENDENCIES.md)).
+
 The script names the exact toolchain it accepts — Go, Gradle, NDK, and the
 `gomobile` revision are pinned in its header, and a build with any other
 version says so instead of quietly producing something different. The shell

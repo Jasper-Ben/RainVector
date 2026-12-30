@@ -115,7 +115,22 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        // The screenshot harness (issue #39) is a Robolectric test: it needs
+        // the merged manifest and binary resources, not just stubbed classes.
+        unitTests.isIncludeAndroidResources = true
     }
+}
+
+// The Android platform jar Robolectric runs the harness against (issue #39),
+// resolved by Gradle at build time instead of by Robolectric at test time:
+// the hash lock below covers it, and `robolectric.offline` below makes the
+// test JVM refuse to fetch anything itself. The coordinates are exactly the
+// ones Robolectric 4.14.1's DefaultSdkProvider names for SDK 35 (targetSdk);
+// a Robolectric bump must revisit them, and the test fails loudly — not
+// silently online — if they drift.
+val robolectricAndroidAll = configurations.create("robolectricAndroidAll") {
+    isCanBeConsumed = false
+    isVisible = false
 }
 
 dependencies {
@@ -137,4 +152,39 @@ dependencies {
     // only has a stubbed android.jar, so the reference implementation stands
     // in for the platform's — the binding's JSON contract is the same file.
     testImplementation("org.json:json:20240303")
+    // The screenshot harness (issue #39). Test-only: none of this reaches
+    // any APK — the compose rule's host activity is registered at runtime by
+    // the harness's own application class, not merged in from
+    // ui-test-manifest. android/DEPENDENCIES.md records the licences.
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    robolectricAndroidAll("org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
+}
+
+val robolectricDeps = tasks.register<Copy>("syncRobolectricAndroidAll") {
+    from(robolectricAndroidAll)
+    into(layout.buildDirectory.dir("robolectric-deps"))
+}
+
+// Every test JVM, both variants: no unit test may fetch at run time, whatever
+// it is. The platform jar is staged by Gradle; `robolectric.offline=true`
+// makes a Robolectric test that was not staged fail instead of phone home.
+tasks.withType<Test>().configureEach {
+    dependsOn(robolectricDeps)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", layout.buildDirectory.get().dir("robolectric-deps").asFile.absolutePath)
+}
+tasks.matching { it.name == "testDebugUnitTest" }.withType(Test::class.java).configureEach {
+    val picture = layout.buildDirectory.file("reports/screenshots/trip-screen.png").get().asFile
+    systemProperty("rainvector.screenshot.dir", picture.parentFile.absolutePath)
+    // The picture is the task's deliverable: delete it and the task is stale
+    // again, so the command can never print a path it did not just write.
+    outputs.file(picture)
+    testLogging { showStandardStreams = true }
+}
+
+// The harness writes one picture to one path, so it runs exactly once — on
+// the debug variant; the release variant keeps the rest of the suite.
+tasks.matching { it.name == "testReleaseUnitTest" }.withType(Test::class.java).configureEach {
+    filter.excludeTestsMatching("dev.rainvector.app.TripScreenScreenshotTest")
 }

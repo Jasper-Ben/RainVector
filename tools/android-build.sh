@@ -63,8 +63,8 @@ printf 'toolchain: sdk=%s ndk=%s go=%s gradle=%s (pins: go=%s gradle=%s ndk=%s g
 
 target=${1:-debug}
 case $target in
-    debug|release|aar) ;;
-    *) fail "unknown target '$target' (want debug, release, or aar)" ;;
+    debug|release|aar|screenshots) ;;
+    *) fail "unknown target '$target' (want debug, release, aar, or screenshots)" ;;
 esac
 
 if [[ $target == release ]]; then
@@ -115,8 +115,22 @@ gradle_version=$("$gradle_bin" --version 2>/dev/null | sed -nE 's/^Gradle ([0-9.
 [[ $gradle_version == "$gradle_pin" ]] \
     || fail "the build pins Gradle ${gradle_pin} (found ${gradle_version:-none})"
 printf '\n== Android app: %s (gradle %s) ==\n' "$target" "$gradle_version"
+# The screenshot harness of issue #39: compose the app's real screen in a
+# JVM, tap through it, and write a picture of the resulting frame. No
+# emulator, no device, and no network at test time — the platform jar
+# Robolectric runs against arrives through the Gradle hash lock, and the
+# test JVM refuses to fetch anything (android/app/build.gradle.kts).
+if [[ $target == screenshots ]]; then
+    gradle_task=( :app:testDebugUnitTest --tests dev.rainvector.app.TripScreenScreenshotTest )
+else
+    gradle_task=( ":app:assemble${target^}" )
+fi
 (
     cd "$checkout/android"
-    "${GRADLE_BIN:-gradle}" --no-daemon --console=plain ":app:assemble${target^}"
+    "${GRADLE_BIN:-gradle}" --no-daemon --console=plain "${gradle_task[@]}"
 )
+if [[ $target == screenshots ]]; then
+    printf '\npicture: android/app/build/reports/screenshots/trip-screen.png\n'
+    exit 0
+fi
 printf '\nAPK: android/app/build/outputs/apk/%s/app-%s.apk\n' "$target" "$target"
