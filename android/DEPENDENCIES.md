@@ -28,18 +28,21 @@ The screenshot harness (issue #39) reaches the test JVM through those three
 roots and nothing else, and its transitive closure is test-runtime code
 reviewed against this list, pinned in the same lock, and never packaged:
 the androidx.test, espresso, tracing, lifecycle and compose-ui families
-(AOSP, Apache-2.0 throughout); the remaining Robolectric modules including
-`nativeruntime` and `nativeruntime-dist-compat` (MIT); ASM (BSD-3-Clause);
-hamcrest-library and hamcrest-integration (BSD-3-Clause);
-`com.ibm.icu:icu4j` (Unicode-3.0); Bouncy Castle `bcprov-jdk18on` (the
-Bouncy Castle Licence, MIT-equivalent); conscrypt, Guava and its
+(AOSP, Apache-2.0 throughout); ASM (BSD-3-Clause); hamcrest-library and
+hamcrest-integration (BSD-3-Clause); `com.ibm.icu:icu4j` (Unicode-3.0);
+Bouncy Castle `bcprov-jdk18on` (MIT); conscrypt, Guava and its
 annotations, error-prone, j2objc, auto-value, javawriter, snakeyaml,
-sqlite4java and test-parameter-injector (Apache-2.0); checker-qual (MIT).
+sqlite4java and test-parameter-injector (Apache-2.0); checker-qual (MIT);
+Robolectric's own modules and `nativeruntime` (MIT); and
+`nativeruntime-dist-compat`, whose AOSP-derived native libraries are
+Apache-2.0. The Maven parents the resolution pulls in beside them —
+`icu4j-root`, the error-prone and auto-value parents, the injector parent,
+and `org.sonatype.oss:oss-parent` — carry build metadata, no code.
 The instrumented platform jar is deliberately resolved by a Gradle
 configuration and handed to the test JVM through `robolectric.dependency.dir`
 with `robolectric.offline=true`, because Robolectric's own runtime downloader
-would fetch it outside the lock; the coordinates must be revisited whenever
-Robolectric is bumped, as its `DefaultSdkProvider` pins them per SDK.
+would fetch it outside the lock — and the coordinates must be revisited
+whenever Robolectric is bumped, as its `DefaultSdkProvider` pins them per SDK.
 
 Release lint also resolves AGP's lint, IntelliJ and UAST tools and their
 build-time dependencies, including Groovy, Apache HttpClient, Commons Codec
