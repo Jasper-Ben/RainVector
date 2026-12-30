@@ -872,9 +872,9 @@ func forecastRecord(opened *snapshot.Snapshot) snapshot.Source {
 
 func installedRecord(t *testing.T, dir string) cacheclient.State {
 	t.Helper()
-	book, note := cacheclient.ReadBook(dir)
-	if note != "" {
-		t.Fatalf("%s: %s", cacheclient.StateName, note)
+	book, err := cacheclient.ReadBook(dir)
+	if err != nil {
+		t.Fatalf("%v", err)
 	}
 	state := book.Answer(snapshot.NowcastProduct)
 	if state.File == "" {

@@ -373,11 +373,11 @@ func TestOneProductsTroubleLeavesTheOtherInstalled(t *testing.T) {
 // string when this directory holds no usable record for that product.
 func installedPayloadFor(t *testing.T, dir string, product snapshot.Product) string {
 	t.Helper()
-	book, note := cacheclient.ReadBook(dir)
-	if note != "" {
-		t.Fatalf("%s: %s", cacheclient.StateName, note)
+	book, err := cacheclient.ReadBook(dir)
+	if err != nil {
+		t.Fatalf("%v", err)
 	}
-	state, ok := book.NewestUsable(dir, product)
+	state, _, ok := book.NewestUsable(dir, product)
 	if !ok {
 		return ""
 	}
@@ -774,9 +774,9 @@ func TestTwoCachesHoldingTheSameRun(t *testing.T) {
 		t.Fatalf("refresh: %v\n%s", err, out.String())
 	}
 
-	book, note := cacheclient.ReadBook(dir)
-	if note != "" {
-		t.Fatalf("%s: %s", cacheclient.StateName, note)
+	book, err := cacheclient.ReadBook(dir)
+	if err != nil {
+		t.Fatalf("%v", err)
 	}
 	chosen := book.Products[book.Active][snapshot.LongerRangeProduct.Key]
 	// A second address whose name sorts ahead of the local test cache's so that

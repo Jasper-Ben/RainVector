@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
@@ -35,11 +34,11 @@ type refreshCmd struct {
 func (cmd *refreshCmd) Run(host runContext) error {
 	dir := cmd.Dir
 	if dir == "" {
-		cache, err := os.UserCacheDir()
+		var err error
+		dir, err = defaultWeatherDir()
 		if err != nil {
-			return fmt.Errorf("no default directory for refreshed weather: pass --dir (%w)", err)
+			return err
 		}
-		dir = filepath.Join(cache, "rainvector", "knmi")
 	}
 	// A cache is selected now, or remembered from an earlier refresh. A machine
 	// that has never been pointed at one is not sent to the hosted service

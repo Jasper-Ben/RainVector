@@ -45,10 +45,10 @@ type installedSet []installedProduct
 // still give — the same independence a refresh reports, on the reading side
 // of the same book (issue #48 criterion 1, issue #49 criterion 3).
 func installedForSource(dir, base string) (installedSet, []string) {
-	book, note := cacheclient.ReadBook(dir)
+	book, bookErr := cacheclient.ReadBook(dir)
 	var notes []string
-	if note != "" {
-		notes = append(notes, note)
+	if bookErr != nil {
+		notes = append(notes, bookErr.Error())
 	}
 	products := make(installedSet, 0, len(snapshot.Products))
 	for _, product := range snapshot.Products {

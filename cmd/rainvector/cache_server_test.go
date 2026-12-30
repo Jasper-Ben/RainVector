@@ -884,9 +884,9 @@ func recordFor(t *testing.T, dir, base string) cacheclient.State {
 	if err != nil {
 		t.Fatalf("the test named a cache by an address the client would refuse (%q): %v", base, err)
 	}
-	book, note := cacheclient.ReadBook(dir)
-	if note != "" {
-		t.Fatalf("the cache record is itself unreadable: %s", note)
+	book, err := cacheclient.ReadBook(dir)
+	if err != nil {
+		t.Fatalf("the cache record is itself unreadable: %v", err)
 	}
 	return book.Sources[address.String()]
 }

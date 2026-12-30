@@ -212,8 +212,12 @@ func (book Book) putRecord(base string, product snapshot.Product, state State) {
 // still be read: the one that makes an answer honest. A record whose file has gone
 // bad is not something this machine is keeping, whatever the record says, and
 // "keeping" a file that will not decode would be the same lie the rollback guard
-// exists to prevent.
-func (book Book) NewestUsable(dir string, product snapshot.Product) (State, bool) {
+// exists to prevent. It names the address whose record won, because that record,
+// not the file alone, is the provenance an answer prints: a search that chose
+// between records has to say which one it stood on, and an answer that looked the
+// address up afterwards could credit a record this search had just rejected
+// (issue #40 criterion 2).
+func (book Book) NewestUsable(dir string, product snapshot.Product) (State, string, bool) {
 	records := book.recordsFor(product)
 	bases := make([]string, 0, len(records))
 	for base := range records {
@@ -222,6 +226,7 @@ func (book Book) NewestUsable(dir string, product snapshot.Product) (State, bool
 	sort.Strings(bases)
 	var best State
 	bestFromActive := false
+	bestBase := ""
 	for _, base := range bases {
 		one := records[base]
 		if one.File == "" || !usable(dir, one) {
@@ -235,36 +240,10 @@ func (book Book) NewestUsable(dir string, product snapshot.Product) (State, bool
 		// can still make (issue #49 criterion 5).
 		fromActive := base == book.Active
 		if one.Reference.After(best.Reference) || (one.Reference.Equal(best.Reference) && fromActive && !bestFromActive) {
-			best, bestFromActive = one, fromActive
+			best, bestBase, bestFromActive = one, base, fromActive
 		}
 	}
-	return best, best.File != ""
-}
-
-// SourceOf is the cache address one product's installed file was refreshed from. An
-// answer built from two products can be built from two caches, because switching
-// caches leaves the weather the old one sent standing, and the address printed on an
-// answer vouches for one of them at most (issue #49 criterion 5).
-func (book Book) SourceOf(product snapshot.Product, file string) (string, bool) {
-	if file == "" {
-		return "", false
-	}
-	found := ""
-	for base, one := range book.recordsFor(product) {
-		if one.File != file {
-			continue
-		}
-		if base == book.Active {
-			// Two caches can hold the same bytes, and then the one this machine
-			// selected is the answer: the other is where the file also happens to
-			// have come from, which is not a claim about where the answer came from.
-			return base, true
-		}
-		if found == "" {
-			found = base
-		}
-	}
-	return found, found != ""
+	return best, bestBase, best.File != ""
 }
 
 // NewestReference is the freshest weather of one product anywhere in this
@@ -324,10 +303,10 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, product s
 	defer unlock()
 
 	base := client.Base.String()
-	book, note := ReadBook(dir)
+	book, bookErr := ReadBook(dir)
 	var notes []string
-	if note != "" {
-		notes = append(notes, note)
+	if bookErr != nil {
+		notes = append(notes, fmt.Sprintf("%v; the cache will be asked as though nothing were installed", bookErr))
 	}
 	// The record this refresh reports with is this cache's own. Another
 	// cache's snapshot may still be in this directory, and its age is this
@@ -378,7 +357,7 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, product s
 		offered, revision = manifest.Snapshot.UpdatedFrom, manifest.Source.Revision
 	}
 	if newest := book.NewestReference(product); (err == nil || errors.Is(err, protocol.ErrNotModified)) && !newest.IsZero() && offered.Before(newest) {
-		kept, found := book.NewestUsable(dir, product)
+		kept, _, found := book.NewestUsable(dir, product)
 		if !found {
 			return Result{Notes: notes}, fmt.Errorf("%s: the cache offers a forecast measured at %s, before the freshest one this directory remembers (%s), and none of the snapshots recorded here can still be read",
 				revision, formatTime(offered), formatTime(newest))
@@ -784,16 +763,20 @@ func verifyPayload(path string, written int64, manifest *protocol.Manifest, prod
 	return opened, nil
 }
 
-// ReadBook loads what a directory remembers, and says what it could not make
-// of while trying.
-func ReadBook(dir string) (Book, string) {
+// ReadBook loads what a directory remembers. A non-nil error says the record
+// could not be read or parsed at all — a directory with broken memory, which
+// is not a directory where nothing is installed. What to do about that is the
+// caller's: a refresh asks the cache as though nothing were installed, while
+// an offline evaluation has no cache to ask and refuses with the refresh that
+// would rewrite the record (issue #40 criterion 6).
+func ReadBook(dir string) (Book, error) {
 	empty := Book{Sources: map[string]State{}, Products: map[string]map[string]State{}}
 	raw, err := fsutil.ReadLimited(filepath.Join(dir, StateName), maxCacheStateByte)
 	if os.IsNotExist(err) {
-		return empty, ""
+		return empty, nil
 	}
 	if err != nil {
-		return empty, fmt.Sprintf("%s could not be read (%v); the cache will be asked as though nothing were installed", StateName, err)
+		return empty, fmt.Errorf("%s could not be read (%v)", StateName, err)
 	}
 	// Both shelves are made before the file is read into them, and that is not
 	// tidiness: the record-writing methods take the Book by value, which is only
@@ -803,7 +786,7 @@ func ReadBook(dir string) (Book, string) {
 	// recorded (#49 criterion 4).
 	book := Book{Sources: map[string]State{}, Products: map[string]map[string]State{}}
 	if err := json.Unmarshal(raw, &book); err != nil {
-		return empty, fmt.Sprintf("%s could not be parsed (%v); the cache will be asked as though nothing were installed", StateName, err)
+		return empty, fmt.Errorf("%s could not be parsed (%v)", StateName, err)
 	}
 	// A record that names no file or no digest cannot be checked, so it is no
 	// record at all: the cache gets asked as though nothing were installed for
@@ -829,7 +812,7 @@ func ReadBook(dir string) (Book, string) {
 	if !book.holds(book.Active) {
 		book.Active = ""
 	}
-	return book, ""
+	return book, nil
 }
 
 // holds says whether any record of any product names this address, which is what

@@ -48,7 +48,7 @@ To explicitly select RainVector's hosted cache instead, use `rainvector refresh 
 `rainvector cache test --hosted` checks it without selecting or installing anything.
 `--hosted` and `--cache` are mutually exclusive.
 
-`refresh` prints the selected cache, the cache whose record describes each snapshot, and the exact files it installed. `trip` and `compare` then read that directory's records and evaluate the whole installed set, which is what a combined answer is made of; `--snapshot <file>` names payloads directly instead — repeat it for each product, and a payload says which product it is, so nothing has to be labelled twice:
+`refresh` prints the selected cache, the cache whose record describes each snapshot, and the exact files it installed. `trip` and `compare` then read that directory's records and evaluate the whole installed set, which is what a combined answer is made of; an answer built this way names, beside each product's payload and digest, the cache whose install record it stands on (`snapshot-record-cache=`). `--snapshot <file>` names payloads directly instead — repeat it for each product, and a payload says which product it is, so nothing has to be labelled twice:
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --speed 28

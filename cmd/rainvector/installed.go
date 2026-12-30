@@ -44,7 +44,12 @@ type installedFlags struct {
 type installed struct {
 	products forecast.Combined
 	weather  map[string]*decoded
-	notes    []string
+	// record names, per product, the cache whose install record vouched for
+	// the payload that answers. An answer built by a refresh has to be able
+	// to say which record it stands on; a set named payload by payload has no
+	// records to name and says nothing (issue #40 criterion 2).
+	record map[string]string
+	notes  []string
 }
 
 // open reads the installed set the flags name.
@@ -100,27 +105,41 @@ func (flags installedFlags) fromBook() (*installed, error) {
 	if err != nil {
 		return nil, err
 	}
-	book, note := cacheclient.ReadBook(dir)
-	set := &installed{weather: map[string]*decoded{}}
-	var notes []string
-	if note != "" {
-		notes = append(notes, note)
+	book, err := cacheclient.ReadBook(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%w, so what stands installed in %s cannot be resolved: the broken record is what remembered the cache, so the rewrite has to name it, run `rainvector refresh --dir %s` naming a cache with --cache <https-address> or --hosted, or name a payload already on this machine with --snapshot", err, dir, shellQuote(dir))
 	}
+	set := &installed{weather: map[string]*decoded{}, record: map[string]string{}}
+	var notes []string
 	for _, product := range snapshot.Products {
-		state, installed := book.NewestUsable(dir, product)
+		state, base, installed := book.NewestUsable(dir, product)
 		if !installed {
+			if held := book.Answer(product); held.File != "" {
+				// The directory remembers installing this product, and what it
+				// remembers installing is no longer those bytes. That is a state
+				// between "never installed" and "unreadable": the answer says which
+				// it is standing in, and reaching for a different file is not among
+				// the ways out of it (issue #40 criterion 6).
+				notes = append(notes, fmt.Sprintf("the %s payload %s that %s describes is missing, unreadable, or no longer the bytes it records",
+					product.Key, held.File, cacheclient.StateName))
+			}
 			set.products = append(set.products, forecast.Product{
 				Name: product.Key, StaleAfter: product.StaleAfter,
 			})
 			continue
 		}
-		if source, ok := book.SourceOf(product, state.File); ok && book.Active != "" && source != book.Active {
-			// Two caches, one answer. The address the command prints is the one
-			// selected; this product's weather came from somewhere else, and the
-			// answer says so rather than letting that address vouch for weather it
-			// never sent (issue #49 criterion 5).
+		// The address is the one the search itself chose, not one looked up
+		// afterwards by file name: a record the search rejected for failing its
+		// payload must never be the one the answer credits (issue #40
+		// criterion 2).
+		set.record[product.Key] = base
+		// Two caches, one answer. The address the command prints is the one
+		// selected; this product's weather came from somewhere else, and the
+		// answer says so rather than letting that address vouch for weather it
+		// never sent (issue #49 criterion 5).
+		if book.Active != "" && base != book.Active {
 			notes = append(notes, fmt.Sprintf("%s comes from %s, which this answer did not ask; the selected cache is %s",
-				product.Key, source, book.Active))
+				product.Key, base, book.Active))
 		}
 		path := filepath.Join(dir, state.File)
 		item, err := decodePayload(path)
@@ -142,7 +161,7 @@ func (flags installedFlags) fromBook() (*installed, error) {
 		set.weather[product.Key] = item
 	}
 	if len(set.weather) == 0 {
-		return nil, nothingInstalled(dir, notes)
+		return nil, nothingInstalled(dir, book.Active, notes)
 	}
 	set.notes = notes
 	return set, nil
@@ -157,12 +176,27 @@ func (i *installed) printNotes(out io.Writer) {
 }
 
 // directory is where this machine's refreshed forecasts live, the same default a
-// refresh writes to: two commands reading and writing different defaults would
-// leave a refresh installing weather the trip never sees.
+// refresh writes to.
 func (flags installedFlags) directory() (string, error) {
 	if flags.Dir != "" {
 		return flags.Dir, nil
 	}
+	return defaultWeatherDir()
+}
+
+// shellQuote wraps a path for a printed command line in POSIX single quotes,
+// which hold every character a path can hold, and splices the odd apostrophe
+// through as a double-quoted literal. The command printed in a refusal has to
+// work when pasted back, including at a directory named like someone's.
+func shellQuote(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", `'"'"'`) + "'"
+}
+
+// defaultWeatherDir is where refresh installs and the evaluation reads from
+// when no --dir names one. One function answers for both ends because two
+// copies of a default would let a refresh install weather the trip never
+// looks for (issue #40 criterion 4).
+func defaultWeatherDir() (string, error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return "", fmt.Errorf("no default directory for refreshed weather: pass --dir (%w)", err)
@@ -171,8 +205,22 @@ func (flags installedFlags) directory() (string, error) {
 }
 
 // nothingInstalled is the refusal, with both ways out of it spelled out.
-func nothingInstalled(dir string, notes []string) error {
-	message := fmt.Sprintf("nothing is installed in %s, so there is no forecast to evaluate: run `rainvector refresh` for a cache's weather, or name a payload already on this machine with --snapshot.", dir)
+// Nothing usable covers a payload that is present but no longer proves itself
+// — installed and unusable is a state, and this is the sentence that says it.
+func nothingInstalled(dir, active string, notes []string) error {
+	command := "rainvector refresh"
+	if def, err := defaultWeatherDir(); err != nil || def != dir {
+		// The refresh has to install into the directory this answer looked in.
+		command = fmt.Sprintf("rainvector refresh --dir %s", shellQuote(dir))
+	}
+	naming := ""
+	if active == "" {
+		// Nothing remembered a cache from this directory, and a machine that
+		// has never been pointed at one is not sent anywhere without naming
+		// it (issue #52), so the named action has to carry the choice.
+		naming = ", choosing the cache with --cache <https-address> or --hosted,"
+	}
+	message := fmt.Sprintf("nothing usable is installed in %s, so there is no forecast to evaluate: run `%s`%s for a cache's weather, or name a payload already on this machine with --snapshot.", dir, command, naming)
 	for _, note := range notes {
 		message += " " + note
 	}
@@ -302,6 +350,9 @@ func printProducts(out io.Writer, reports []forecast.ProductReport, set *install
 		if item != nil {
 			fmt.Fprintf(out, "  snapshot=%s\n", item.path)
 			fmt.Fprintf(out, "  digest=%s\n", item.digest)
+			if base := set.record[report.Product]; base != "" {
+				fmt.Fprintf(out, "  snapshot-record-cache=%s\n", base)
+			}
 		}
 		for _, line := range report.Provenance {
 			fmt.Fprintf(out, "  %s\n", line)
