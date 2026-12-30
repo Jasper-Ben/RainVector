@@ -128,14 +128,15 @@ func TestCompareDeparturesRanksOneSnapshotForOneWindow(t *testing.T) {
 	if answer["reference"] != "2026-12-13T06:00:00Z" || answer["ageSeconds"] != float64(0) {
 		t.Errorf("the comparison is aged from %v at %v s", answer["reference"], answer["ageSeconds"])
 	}
-	if answer["stale"] != false || answer["staleAfterSeconds"] != float64(900) {
-		t.Errorf("a fresh snapshot says stale=%v against %v s", answer["stale"], answer["staleAfterSeconds"])
+	held := productOf(t, answer, "nowcast")
+	if held["stale"] != false || held["staleAfterSeconds"] != float64(900) {
+		t.Errorf("a fresh nowcast says stale=%v against its own %v s limit", held["stale"], held["staleAfterSeconds"])
 	}
-	if answer["validFrom"] != "2026-12-13T06:00:00Z" || answer["validTo"] != "2026-12-13T08:00:00Z" {
-		t.Errorf("the predicted span came back as %v..%v", answer["validFrom"], answer["validTo"])
+	if held["validFrom"] != "2026-12-13T06:00:00Z" || held["validTo"] != "2026-12-13T08:00:00Z" {
+		t.Errorf("the predicted span came back as %v..%v", held["validFrom"], held["validTo"])
 	}
-	if answer["measuredFrom"] != "2026-12-13T05:55:00Z" || answer["measuredTo"] != "2026-12-13T06:00:00Z" {
-		t.Errorf("the measured span came back as %v..%v", answer["measuredFrom"], answer["measuredTo"])
+	if held["measuredFrom"] != "2026-12-13T05:55:00Z" || held["measuredTo"] != "2026-12-13T06:00:00Z" {
+		t.Errorf("the measured span came back as %v..%v", held["measuredFrom"], held["measuredTo"])
 	}
 	if provenance, ok := answer["provenance"].([]any); !ok || len(provenance) == 0 {
 		t.Errorf("the comparison names no provenance: %v", answer["provenance"])
@@ -290,18 +291,18 @@ func TestCompareDeparturesStaleButCoveringKeepsItsRecommendation(t *testing.T) {
 		"now":            "2026-12-13T08:00:00Z",
 	}
 
-	stale := compareOf(t, withField(window, "staleAfterSeconds", float64(3600)))
+	stale := compareOf(t, window)
 	if stale["stale"] != true || stale["ageSeconds"] != float64(7200) {
-		t.Errorf("a two-hour-old snapshot against a one-hour limit says stale=%v age=%v",
+		t.Errorf("a two-hour-old nowcast against its own fifteen-minute limit says stale=%v age=%v",
 			stale["stale"], stale["ageSeconds"])
 	}
 	if _, there := stale["recommendation"]; !there {
 		t.Errorf("a stale snapshot that covers every candidate withdrew its recommendation: %v", stale)
 	}
 
-	current := compareOf(t, withField(window, "staleAfterSeconds", float64(7200)))
+	current := compareOf(t, withField(window, "now", "2026-12-13T06:00:00Z"))
 	if current["stale"] != false {
-		t.Errorf("the same age inside its limit is still called stale: %v", current["stale"])
+		t.Errorf("a zero-age snapshot inside its limit is still called stale: %v", current["stale"])
 	}
 }
 

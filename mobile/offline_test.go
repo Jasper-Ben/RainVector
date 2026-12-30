@@ -31,6 +31,10 @@ const (
 // off (#21), verified here where no device can be blamed for a failure.
 func TestImportEvaluateAndCompareMakeNoRequests(t *testing.T) {
 	if dir := os.Getenv(offlineDirectoryEnv); dir != "" {
+		// The child reads an installed longer-range payload whose grid is
+		// the synthetic stand-in's, so it narrows the pin exactly as the
+		// parent did when it installed it.
+		narrowerLongerRangeGrid(t)
 		workWithoutANetwork(t, dir, os.Getenv(offlineGPXEnv), os.Getenv(offlineAddressEnv))
 		return
 	}
@@ -42,10 +46,20 @@ func TestImportEvaluateAndCompareMakeNoRequests(t *testing.T) {
 	// Everything the child will do, the parent first does with the network
 	// available, so the child is met with exactly the state a traveler is in:
 	// a picked file and a snapshot somebody already refreshed.
-	cache := servePublished(t, published(t), time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC))
+	// Both products, so the child proves the offline claim for the
+	// combined forecast and not just the radar: an answer with no route
+	// to anywhere is assembled from both installed payloads (issue #50
+	// criterion 1).
+	narrowerLongerRangeGrid(t)
+	cache := serveProducts(t,
+		servedPublication{payload: published(t), at: time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC)},
+		servedPublication{payload: decemberModelPayload(t), at: time.Date(2026, 12, 13, 6, 30, 0, 0, time.UTC)},
+	)
 	dir := t.TempDir()
-	if answer := refresh(t, cache.address(), dir); answer["status"] != "refreshed" {
+	if answer := refresh(t, cache.address(), dir); !installedNowcast(t, answer) {
 		t.Fatalf("installing the fixture: %v", answer)
+	} else if productOf(t, answer, "longer-range")["status"] != "refreshed" {
+		t.Fatalf("the offline fixture installed without the model: %v", answer)
 	}
 	gpx := filepath.Join(t.TempDir(), "route.gpx")
 	if err := os.WriteFile(gpx, []byte(straightGPX), 0o600); err != nil {
@@ -77,7 +91,11 @@ func workWithoutANetwork(t *testing.T, dir, gpxPath, address string) {
 	if report, err := InspectGPX(gpx); err != nil || !strings.Contains(report, `"index":1`) {
 		t.Fatalf("importing a GPX with no network: %v\n%s", err, report)
 	}
-	route, err := BuildTimedRoute(gpx, 1, 15, false)
+	// The slow walk's pace, so this offline trip reaches past the nowcast's
+	// two-hour horizon: the answer is only the combined forecast's offline
+	// proof if the installed model really contributed its tail (issue #50
+	// criterion 1).
+	route, err := BuildTimedRoute(gpx, 1, 1, false)
 	if err != nil {
 		t.Fatalf("timing the segment with no network: %v", err)
 	}
@@ -91,9 +109,12 @@ func workWithoutANetwork(t *testing.T, dir, gpxPath, address string) {
 	if err != nil {
 		t.Fatalf("evaluating the trip with no network: %v\n%s", err, out)
 	}
-	if answer := answerJSON(t, out); answer["estimate"] != true || answer["complete"] != true {
-		t.Fatalf("the offline answer is not the online answer: %v", answer)
+	trip := answerJSON(t, out)
+	if trip["estimate"] != true || trip["complete"] != true {
+		t.Fatalf("the offline answer is not the online answer: %v", trip)
 	}
+	spokeNames(t, trip, "nowcast")
+	spokeNames(t, trip, "longer-range")
 	// A comparison is the same claim times many: every candidate of a window
 	// is answered from the bytes already on the disk, and the ranking is
 	// computed, not fetched.

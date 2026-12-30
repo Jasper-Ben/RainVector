@@ -37,7 +37,7 @@ func installFixture(t *testing.T) string {
 	dir := t.TempDir()
 	cache := servePublished(t, published(t), time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC))
 	answer := refresh(t, cache.address(), dir)
-	if answer["status"] != "refreshed" {
+	if answer["status"] != "ok" || productOf(t, answer, "nowcast")["status"] != "refreshed" {
 		t.Fatalf("installing the fixture: %v", answer)
 	}
 	fixtureBase = cache.address()
@@ -100,11 +100,12 @@ func TestEvaluateTripAnswersFromTheInstalledSnapshotAlone(t *testing.T) {
 	if answer["stale"] != false {
 		t.Errorf("a zero-age forecast is stale: %v", answer)
 	}
-	if answer["validFrom"] != "2026-12-13T06:00:00Z" || answer["validTo"] != "2026-12-13T08:00:00Z" {
-		t.Errorf("the predicted span is misstated: %v..%v", answer["validFrom"], answer["validTo"])
+	held := productOf(t, answer, "nowcast")
+	if held["validFrom"] != "2026-12-13T06:00:00Z" || held["validTo"] != "2026-12-13T08:00:00Z" {
+		t.Errorf("the predicted span is misstated: %v..%v", held["validFrom"], held["validTo"])
 	}
-	if answer["measuredFrom"] != "2026-12-13T05:55:00Z" {
-		t.Errorf("the measured span is misstated: %v", answer["measuredFrom"])
+	if held["measuredFrom"] != "2026-12-13T05:55:00Z" {
+		t.Errorf("the measured span is misstated: %v", held["measuredFrom"])
 	}
 	provenance, _ := answer["provenance"].([]any)
 	joined := ""
@@ -159,10 +160,9 @@ func TestEvaluateTripSaysThereIsNoEstimateAndWhy(t *testing.T) {
 func TestEvaluateTripStaleButCoveredStillAnswers(t *testing.T) {
 	dir := installFixture(t)
 	answer := evaluate(t, map[string]any{
-		"dir":               dir,
-		"departure":         "2026-12-13T06:30:00Z",
-		"now":               "2026-12-13T06:40:00Z",
-		"staleAfterSeconds": int64(15 * time.Minute / time.Second),
+		"dir":       dir,
+		"departure": "2026-12-13T06:30:00Z",
+		"now":       "2026-12-13T06:40:00Z",
 	})
 	if answer["stale"] != true {
 		t.Errorf("40 minutes past the reference against a 15 minute limit is stale: %v", answer)

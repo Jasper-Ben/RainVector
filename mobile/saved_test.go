@@ -178,7 +178,7 @@ func TestSavedRoutesMakeNoRequests(t *testing.T) {
 	// and a file the picker just handed over.
 	cache := servePublished(t, published(t), time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC))
 	weather := t.TempDir()
-	if answer := refresh(t, cache.address(), weather); answer["status"] != "refreshed" {
+	if answer := refresh(t, cache.address(), weather); !installedNowcast(t, answer) {
 		t.Fatalf("installing the fixture: %v", answer)
 	}
 	gpx := filepath.Join(t.TempDir(), "route.gpx")
@@ -290,7 +290,7 @@ func TestSavedRoutesSweepInterruptedSaves(t *testing.T) {
 func TestSavedRoutesAreIndependentOfTheWeatherSource(t *testing.T) {
 	cache := servePublished(t, published(t), time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC))
 	weather := t.TempDir()
-	if answer := refresh(t, cache.address(), weather); answer["status"] != "refreshed" {
+	if answer := refresh(t, cache.address(), weather); !installedNowcast(t, answer) {
 		t.Fatalf("installing the fixture: %v", answer)
 	}
 	routes := t.TempDir()
@@ -324,7 +324,7 @@ func TestSavedRoutesAreIndependentOfTheWeatherSource(t *testing.T) {
 
 	// Deleting a saved route, with the weather installed again: the cache
 	// must read the same before and after, byte for byte.
-	if answer := refresh(t, cache.address(), weather); answer["status"] != "refreshed" {
+	if answer := refresh(t, cache.address(), weather); !installedNowcast(t, answer) {
 		t.Fatalf("reinstalling the fixture: %v", answer)
 	}
 	before := directoryDigest(t, weather)

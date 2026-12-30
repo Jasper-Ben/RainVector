@@ -18,27 +18,43 @@ import org.junit.Test
 private val comparisonAnswer = """
     {"installed":true,"earliest":"2026-12-13T06:00:00Z","latest":"2026-12-13T06:20:00Z",
      "spacingSeconds":300,"travelSeconds":655,"travel":"speed","covered":2,
-     "reference":"2026-12-13T06:00:00Z","ageSeconds":0,"stale":false,"staleAfterSeconds":900,
-     "validFrom":"2026-12-13T06:00:00Z","validTo":"2026-12-13T08:00:00Z",
-     "measuredFrom":"2026-12-13T05:55:00Z","measuredTo":"2026-12-13T06:00:00Z",
+     "reference":"2026-12-13T06:00:00Z","ageSeconds":0,"stale":false,
+     "products":[
+        {"product":"nowcast","installed":true,"usable":true,
+         "reference":"2026-12-13T06:00:00Z","ageSeconds":0,"staleAfterSeconds":900,"stale":false,
+         "validFrom":"2026-12-13T06:00:00Z","validTo":"2026-12-13T08:00:00Z",
+         "measuredFrom":"2026-12-13T05:55:00Z","measuredTo":"2026-12-13T06:00:00Z",
+         "intervalSeconds":300,"cellSize":[1,1],"cellUnits":"KM,KM",
+         "digest":"aaaa","base":"https://cache.example/","provenance":["forecast: KNMI"]},
+        {"product":"longer-range","installed":false}],
      "provenance":["forecast: KNMI"],
      "candidates":[
         {"departure":"2026-12-13T06:00:00Z","estimate":true,"complete":true,"rainMM":0.4,
-         "wetSeconds":120,"peakMMPerHour":2.5,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0},
+         "wetSeconds":120,"peakMMPerHour":2.5,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0,
+         "products":[{"product":"nowcast","installed":true,"usable":true,"stale":false,"ageSeconds":0,
+                      "coveredSeconds":655},{"product":"longer-range","installed":false}]},
         {"departure":"2026-12-13T06:05:00Z","estimate":true,"complete":true,"rainMM":0.1,
-         "wetSeconds":60,"peakMMPerHour":1.0,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0},
+         "wetSeconds":60,"peakMMPerHour":1.0,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0,
+         "products":[{"product":"nowcast","installed":true,"usable":true,"stale":false,"ageSeconds":0,
+                      "coveredSeconds":655},{"product":"longer-range","installed":false}]},
         {"departure":"2026-12-13T06:10:00Z","estimate":true,"complete":false,"rainMM":0.2,
-         "wetSeconds":30,"peakMMPerHour":0.8,"coveredSeconds":300,"totalSeconds":655,"coveragePercent":45.8},
+         "wetSeconds":30,"peakMMPerHour":0.8,"coveredSeconds":300,"totalSeconds":655,"coveragePercent":45.8,
+         "products":[{"product":"nowcast","installed":true,"usable":true,"stale":false,"ageSeconds":0,
+                      "coveredSeconds":300},{"product":"longer-range","installed":false}]},
         {"departure":"2026-12-13T06:15:00Z","estimate":false,"complete":false,
          "coveredSeconds":0,"totalSeconds":655,"coveragePercent":0.0,
-         "noEstimateReason":"the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride"}],
+         "noEstimateReason":"the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride",
+         "products":[{"product":"nowcast","installed":true,"usable":true,"stale":false,"ageSeconds":0,
+                      "coveredSeconds":0},{"product":"longer-range","installed":false}]}],
      "recommendation":{"departure":"2026-12-13T06:05:00Z","estimate":true,"complete":true,"rainMM":0.1,
          "wetSeconds":60,"peakMMPerHour":1.0,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0,
+         "products":[{"product":"nowcast","installed":true,"usable":true,"stale":false,"ageSeconds":0,
+                      "coveredSeconds":655},{"product":"longer-range","installed":false}],
          "timeline":[
             {"fromNanos":0,"toNanos":600000000000,"fromMetres":0.0,"toMetres":2500.0,
-             "state":"dry","rainMM":0.0,"peakMMPerHour":0.0},
+             "state":"dry","rainMM":0.0,"peakMMPerHour":0.0,"product":"nowcast"},
             {"fromNanos":600000000000,"toNanos":655000000000,"fromMetres":2500.0,"toMetres":2732.0,
-             "state":"wet","rainMM":0.1,"peakMMPerHour":1.0}]}}
+             "state":"wet","rainMM":0.1,"peakMMPerHour":1.0,"product":"nowcast"}]}}
 """.trimIndent()
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -52,10 +68,17 @@ class TripViewModelTest {
         var evaluate = """{"installed":true,"estimate":true,"complete":true,"rainMM":0.25,"wetSeconds":60,
             "peakMMPerHour":1.5,"coveredSeconds":655,"totalSeconds":655,"coveragePercent":100.0,
             "departure":"2026-12-13T06:00:00Z","travel":"speed","reference":"2026-12-13T06:00:00Z","ageSeconds":0,
-            "stale":false,"validFrom":"2026-12-13T06:00:00Z","validTo":"2026-12-13T08:00:00Z",
-            "measuredFrom":"2026-12-13T05:55:00Z","measuredTo":"2026-12-13T06:00:00Z","provenance":["forecast: KNMI"]}"""
+            "stale":false,
+            "products":[{"product":"nowcast","installed":true,"usable":true,
+                "reference":"2026-12-13T06:00:00Z","ageSeconds":0,"staleAfterSeconds":900,"stale":false,
+                "validFrom":"2026-12-13T06:00:00Z","validTo":"2026-12-13T08:00:00Z",
+                "measuredFrom":"2026-12-13T05:55:00Z","measuredTo":"2026-12-13T06:00:00Z",
+                "intervalSeconds":300,"coveredSeconds":655,"provenance":["forecast: KNMI"]},
+                {"product":"longer-range","installed":false}],
+            "provenance":["forecast: KNMI"]}"""
         var status = """{"installed":false}"""
-        var refresh = """{"status":"refreshed"}"""
+        var refresh = """{"status":"ok","products":[{"product":"nowcast","status":"current"},
+            {"product":"longer-range","status":"absent"}]}"""
         // The address-validation and connection-test answers, swapped per
         // test; the fake validates nothing itself, because the rule under
         // test is what the ViewModel does with the answer (issue #17).
@@ -70,6 +93,7 @@ class TripViewModelTest {
         // bytes an import would have carried ("gpx", base64'd). The hooks
         // fire while a call is on its way, which is how the shelf races the
         // screen: the store changes after the read, before the publication.
+        var afterRefresh: ((String) -> Unit)? = null
         var onList: (() -> Unit)? = null
         var onSave: (() -> Unit)? = null
         var savedList = """{"routes":[]}"""
@@ -87,8 +111,27 @@ class TripViewModelTest {
             if (failCompare) throw IllegalStateException("the cache was replaced while the answer was on its way")
             return compare
         }
-        override fun snapshotStatus(request: String): String { calls += "status($request)"; return status }
-        override fun refreshFromCache(request: String): String { calls += "refresh($request)"; return refresh }
+        override fun snapshotStatus(request: String): String {
+            calls += "status($request)"
+            // The binding's real status call fails loudly on fields it
+            // never learned; the fake refuses them too, so a test cannot
+            // bless a request the binding would reject (issue #50).
+            val keys = JSONObject(request).keys().asSequence().toSet()
+            if (!keys.all { it in setOf("dir", "base", "now") }) {
+                throw IllegalArgumentException("a status request names a directory and a source only: $keys")
+            }
+            return status
+        }
+        override fun refreshFromCache(request: String): String {
+            calls += "refresh($request)"
+            val answer = refresh
+            // Fires after this call has returned but before the ViewModel
+            // decides whether another request may still be made: the screen
+            // races the refresh, which is how a switch between the two
+            // product calls is staged (issue #50 criterion 1).
+            afterRefresh?.invoke(request)
+            return answer
+        }
         override fun testCache(request: String): String { calls += "test($request)"; return test }
         override fun validateCacheAddress(request: String): String {
             calls += "validate($request)"; return validate
@@ -287,13 +330,201 @@ class TripViewModelTest {
         val fake = Fake()
         viewModel(fake, Gate()) { model, _ ->
             model.confirmHosted()
-            fake.refresh = """{"status":"failed","kind":"unavailable","message":"x","notes":["keeping y"]}"""
+            fake.refresh = """{"status":"failed","products":[
+                {"product":"nowcast","status":"failed","kind":"unavailable","message":"x","notes":["keeping y"]},
+                {"product":"longer-range","status":"failed","kind":"unavailable","message":"x"}]}"""
             model.refresh()
             runCurrent()
             val done = model.state.value.refresh as RefreshState.Done
             assertEquals("failed", done.status)
             assertTrue(refreshLine(done).contains("nothing answered"))
             assertTrue(fake.calls.any { it.startsWith("refresh") && it.contains("https://cache.rainvector.fancydomain.eu") })
+        }
+    }
+
+    // Issue #50 criterion 2: one refresh answers for two products, and the
+    // answer says what each of them did — a cache that delivers only the
+    // radar is not a failed refresh, and its absence must be stated where a
+    // traveler will read it.
+    @Test
+    fun `a refresh states what each product did`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.confirmHosted()
+            fake.refresh = """{"status":"ok","products":[
+                {"product":"nowcast","status":"refreshed"},
+                {"product":"longer-range","status":"absent","notes":["the cache publishes no longer-range"]}]}"""
+            model.refresh()
+            runCurrent()
+            val done = model.state.value.refresh as RefreshState.Done
+            assertEquals("ok", done.status)
+            assertEquals(listOf("nowcast", "longer-range"), done.products.map { it.product })
+            assertEquals("refreshed", done.products[0].status)
+            assertEquals("absent", done.products[1].status)
+            val line = refreshLine(done)
+            assertTrue(line, line.contains("nowcast: newer forecast installed"))
+            assertTrue("an absence must be said as an absence: $line",
+                line.contains("longer-range model: this cache publishes nothing of it"))
+        }
+    }
+
+    @Test
+    fun `a refresh that brings only the nowcast still retires the comparison`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            assertNotNull(model.state.value.comparison)
+            model.confirmHosted()
+            // The model was absent and stays absent; the radar got newer.
+            fake.refresh = """{"status":"ok","products":[
+                {"product":"nowcast","status":"refreshed"},
+                {"product":"longer-range","status":"absent"}]}"""
+            model.refresh()
+            runCurrent()
+            assertNull("a window compared against the older radar cannot answer rows from the newer one",
+                model.state.value.comparison)
+        }
+    }
+
+    // Issue #50 criterion 1: a gomobile call already under way cannot be
+    // recalled, but the request after it can still be refused — which is why
+    // the refresh asks one product at a time and re-reads the guard in
+    // between.
+    @Test
+    fun `a source switch between the two product calls stops the second request`() {
+        val (gate, secrets) = privateGate("rain-gates")
+        val fake = Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            fake.afterRefresh = { model.confirmHosted() }
+            model.refresh()
+            runCurrent()
+            val asked = fake.calls.filter { it.startsWith("refresh(") }
+            assertEquals("the second product was never asked of the abandoned source", 1, asked.size)
+            assertTrue("the abandoned call named the private address", asked[0].contains(privateCanonical))
+            assertTrue("the stopped request was the one after the first product's answer",
+                asked[0].contains("\"product\":\"nowcast\""))
+            assertFalse("the hosted address answered no part of a refresh made against the private cache",
+                asked.any { it.contains(SettingsStore.HOSTED_BASE) })
+        }
+    }
+
+    @Test
+    fun `a refresh that quietly completes the installed set retires the comparison`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            // Confirmed first: confirming re-reads the status, and that read
+            // must happen while the shelf still shows the before state.
+            model.confirmHosted()
+            fake.status = """{"installed":true,"products":[
+                {"product":"nowcast","installed":true,"usable":true,"digest":"aaa"},
+                {"product":"longer-range","installed":false}]}"""
+            model.refreshStatus()
+            runCurrent()
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            assertNotNull(model.state.value.comparison)
+            // The bytes were already here, installed once from elsewhere, and
+            // this cache calls them "current": nothing was refreshed, yet
+            // the model that answered nothing now answers — and a window
+            // ranked without it speaks about weather that no longer stands
+            // (issue #50 criterion 5). The shelf appears in its new shape
+            // mid-action, which is the shape of a real install.
+            fake.refresh = """{"status":"ok","products":[
+                {"product":"nowcast","status":"current"},
+                {"product":"longer-range","status":"current"}]}"""
+            fake.afterRefresh = {
+                fake.status = """{"installed":true,"products":[
+                    {"product":"nowcast","installed":true,"usable":true,"digest":"aaa"},
+                    {"product":"longer-range","installed":true,"usable":true,"digest":"bbb"}]}"""
+            }
+            val before = model.state.value.snapshotGeneration
+            model.refresh()
+            runCurrent()
+            assertNull("the window was ranked without the model that now answers",
+                model.state.value.comparison)
+            assertTrue("the weather counts as changed, so a comparison in flight cannot publish onto it",
+                model.state.value.snapshotGeneration > before)
+        }
+    }
+
+    @Test
+    fun `a refresh retires quietly-changed weather even on a panel that never read its status`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            // Nothing has loaded the weather panel: the state knows no
+            // snapshot at all. The comparison is made straight from disk,
+            // so the baseline cannot be left unknown (issue #50 criterion 5).
+            fake.status = """{"installed":false,"products":[
+                {"product":"nowcast","installed":false},
+                {"product":"longer-range","installed":false}]}"""
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            assertNotNull(model.state.value.comparison)
+            fake.refresh = """{"status":"ok","products":[
+                {"product":"nowcast","status":"current"},
+                {"product":"longer-range","status":"current"}]}"""
+            fake.afterRefresh = {
+                fake.status = """{"installed":true,"products":[
+                    {"product":"nowcast","installed":true,"usable":true,"digest":"aaa"},
+                    {"product":"longer-range","installed":true,"usable":true,"digest":"bbb"}]}"""
+            }
+            model.confirmHosted()
+            runCurrent()
+            model.refresh()
+            runCurrent()
+            assertNull("the panel's silence cannot be a reason to keep a stale ranking",
+                model.state.value.comparison)
+        }
+    }
+
+    @Test
+    fun `inspecting a candidate answers at the comparison's own instant`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            val comparison = model.state.value.comparison!!
+            assertNotNull("the comparison states the instant it answered at", comparison.answerTime)
+            val listed = fake.calls.last { it.startsWith("compare(") }
+            assertTrue("the ranking was asked at the instant the comparison stands for",
+                listed.contains("\"now\":\"${comparison.answerTime}\""))
+            model.inspectCandidate(comparison.candidates.first().departure, comparison.stamp)
+            runCurrent()
+            val asked = fake.calls.last { it.startsWith("evaluate(") }
+            assertTrue("the row is answered at the comparison's answer time, not at tapping time",
+                asked.contains("\"now\":\"${comparison.answerTime}\""))
+        }
+    }
+
+    @Test
+    fun `the weather status lists each product with its own verdict`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            fake.status = """{"installed":true,"products":[
+                {"product":"nowcast","installed":true,"usable":true,"reference":"2026-12-13T06:00:00Z",
+                 "ageSeconds":60,"staleAfterSeconds":900,"stale":false,"intervalSeconds":300,
+                 "validFrom":"2026-12-13T06:00:00Z","validTo":"2026-12-13T08:00:00Z"},
+                {"product":"longer-range","installed":true,"usable":false,
+                 "failure":"the file could not be read"}]}"""
+            model.refreshStatus()
+            runCurrent()
+            val snapshot = model.state.value.snapshot!!
+            assertTrue(snapshot.installed)
+            assertFalse("an unreadable product makes the machine's forecast partly broken", snapshot.usable)
+            assertEquals(2, snapshot.products.size)
+            val nowcast = snapshot.products[0]
+            assertEquals("nowcast", nowcast.product)
+            assertEquals(900L, nowcast.staleAfterSeconds)
+            assertEquals(300L, nowcast.intervalSeconds)
+            val held = snapshot.products[1]
+            assertEquals("longer-range", held.product)
+            assertFalse(held.usable)
+            assertTrue(held.failure!!.contains("could not be read"))
         }
     }
 
@@ -360,6 +591,13 @@ class TripViewModelTest {
             val comparison = model.state.value.comparison!!
             assertEquals(4, comparison.candidates.size)
             assertEquals(2, comparison.covered)
+            // Each row credits its minutes to a product, and the machine
+            // that holds no model says so as an absence (issue #50
+            // criterion 4).
+            assertEquals(listOf("nowcast", "longer-range"), comparison.candidates[0].products.map { it.product })
+            assertTrue(comparison.candidates[0].products[0].spoke)
+            assertFalse("a cache that publishes no model holds no model",
+                comparison.candidates[0].products[1].installed)
             assertEquals("2026-12-13T06:05:00Z", comparison.recommendation?.departure)
             assertTrue(comparison.candidates[0].metrics.complete)
             assertFalse("a candidate whose trip outlived the forecast is not fully covered",
@@ -417,8 +655,8 @@ class TripViewModelTest {
             model.compare()
             runCurrent()
             val comparison = model.state.value.comparison!!
-            assertEquals(7200L, comparison.snapshot!!.ageSeconds)
-            assertTrue(comparison.snapshot!!.stale == true)
+            assertEquals(7200L, comparison.weather.ageSeconds)
+            assertTrue(comparison.weather.stale)
             assertNotNull("a stale snapshot that covers the trip keeps its recommendation",
                 comparison.recommendation)
         }
@@ -502,13 +740,15 @@ class TripViewModelTest {
             runCurrent()
             assertNotNull(model.state.value.comparison)
             model.confirmHosted()
-            fake.refresh = """{"status":"current"}"""
+            fake.refresh = """{"status":"ok","products":[{"product":"nowcast","status":"current"},
+                {"product":"longer-range","status":"current"}]}"""
             model.refresh()
             runCurrent()
             assertNotNull("a refresh that installed nothing new changes no answer",
                 model.state.value.comparison)
             val weather = model.state.value.snapshotGeneration
-            fake.refresh = """{"status":"refreshed"}"""
+            fake.refresh = """{"status":"ok","products":[{"product":"nowcast","status":"current"},
+                {"product":"longer-range","status":"refreshed"}]}"""
             model.refresh()
             runCurrent()
             assertNull("a row of that comparison would be answered from the newer forecast",
@@ -530,7 +770,8 @@ class TripViewModelTest {
             // The picker named a file; its bytes have not been read yet.
             val token = model.importStarted()
             model.confirmHosted()
-            fake.refresh = """{"status":"refreshed"}"""
+            fake.refresh = """{"status":"ok","products":[{"product":"nowcast","status":"refreshed"},
+                {"product":"longer-range","status":"current"}]}"""
             model.refresh()
             runCurrent()
             assertNull(model.state.value.comparison)
@@ -572,7 +813,8 @@ class TripViewModelTest {
             runCurrent()
             val rendered = model.state.value.comparison!!.stamp
             model.confirmHosted()
-            fake.refresh = """{"status":"refreshed"}"""
+            fake.refresh = """{"status":"ok","products":[{"product":"nowcast","status":"refreshed"},
+                {"product":"longer-range","status":"current"}]}"""
             model.refresh()
             runCurrent()
             assertNull(model.state.value.comparison)
@@ -624,7 +866,8 @@ class TripViewModelTest {
         viewModel(fake, Gate()) { model, _ ->
             withWindow(model)
             model.confirmHosted()
-            fake.refresh = """{"status":"refreshed"}"""
+            fake.refresh = """{"status":"ok","products":[{"product":"nowcast","status":"refreshed"},
+                {"product":"longer-range","status":"current"}]}"""
             model.refresh()
             fake.compare = """{"installed":false}"""
             model.compare()
@@ -879,10 +1122,14 @@ class TripViewModelTest {
             model.refresh()
             runCurrent()
             val asked = fake.calls.filter { it.startsWith("refresh(") }
-            assertEquals(1, asked.size)
-            assertTrue("the refresh goes to the saved address", asked[0].contains(privateCanonical))
-            assertTrue("the vault credential is offered with it",
-                asked[0].contains("\"user\":\"cyclist\"") && asked[0].contains("\"password\":\"rain-gates\""))
+            assertEquals("one call per product", 2, asked.size)
+            assertTrue("the refresh goes to the saved address",
+                asked.all { it.contains(privateCanonical) })
+            assertTrue("the vault credential is offered with every call",
+                asked.all { it.contains("\"user\":\"cyclist\"") && it.contains("\"password\":\"rain-gates\"") })
+            assertTrue("each product is asked in its own call",
+                asked.map { Regex("\"product\":\"([a-z-]+)\"").find(it)!!.groupValues[1] }.sorted() ==
+                    listOf("longer-range", "nowcast"))
             assertFalse("the hosted address appears in no call of a self-hosted session",
                 fake.calls.any { it.contains(SettingsStore.HOSTED_BASE) })
         }
@@ -892,13 +1139,15 @@ class TripViewModelTest {
     fun `a failing self-hosted refresh changes neither source nor status`() {
         val (gate, secrets) = privateGate("rain-gates")
         val fake = Fake()
-        fake.refresh = """{"status":"failed","kind":"unavailable","message":"nothing listening"}"""
+        fake.refresh = """{"status":"failed","products":[
+            {"product":"nowcast","status":"failed","kind":"unavailable","message":"nothing listening"},
+            {"product":"longer-range","status":"failed","kind":"unavailable","message":"nothing listening"}]}"""
         viewModel(fake, gate, secrets) { model, _ ->
             model.refresh()
             runCurrent()
             val done = model.state.value.refresh as RefreshState.Done
             assertEquals("failed", done.status)
-            assertEquals("unavailable", done.kind)
+            assertEquals("unavailable", done.products.first().kind)
             assertTrue("the source of the failure stands unchanged",
                 model.state.value.source == WeatherSource.SelfHosted(privateCanonical))
             assertTrue("the status after the failure asks the same source",
@@ -1012,7 +1261,8 @@ class TripViewModelTest {
     fun `switching back to the hosted source retires the private source's weather`() {
         val (gate, secrets) = privateGate("rain-gates")
         val fake = Fake()
-        fake.status = """{"installed":true,"usable":true,"ageSeconds":60,"base":"$privateCanonical"}"""
+        fake.status = """{"installed":true,"products":[{"product":"nowcast","installed":true,"usable":true,
+            "ageSeconds":60,"base":"$privateCanonical"}]}"""
         viewModel(fake, gate, secrets) { model, _ ->
             runCurrent()
             assertNotNull("the saved source reports its own snapshot", model.state.value.snapshot)

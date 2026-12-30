@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
@@ -19,13 +20,15 @@ import (
 const defaultSpacing = 5 * time.Minute
 
 // CompareDepartures places one timed route at every candidate departure of a
-// window and answers all of them from the one snapshot installed on the
-// machine, read with no network access of any kind (issue #15 criterion 1 and
-// 4). It is the binding's face of forecast.Compare, which is what the CLI's
-// compare command calls, so the ranking is the same rule on the same keys on
-// both surfaces: both endpoints of the window, spacing anchored at the
-// earliest departure, and the latest departure too when the spacing does not
-// land on it.
+// window and answers all of them from the combined forecast installed on the
+// machine — one bound set at one answer time, so no candidate can move to
+// newer weather between one row and the next (issue #15 criterion 1 and 4,
+// issue #50 criterion 5) — read with no network access of any kind. It is
+// the binding's face of forecast.Compare, which is what the CLI's compare
+// command calls, so the ranking is the same rule on the same keys on both
+// surfaces: both endpoints of the window, spacing anchored at the earliest
+// departure, and the latest departure too when the spacing does not land on
+// it.
 //
 // A window is refused rather than shortened, so no answer can be missing the
 // departure the traveler was still weighing. A candidate whose whole trip the
@@ -100,10 +103,6 @@ func CompareDepartures(request string) (string, error) {
 		}
 		spacing = time.Duration(*req.SpacingSeconds) * time.Second
 	}
-	staleAfter, err := staleAfterDuration(req.StaleAfterSeconds)
-	if err != nil {
-		return "", err
-	}
 	timed, travel, err := decodeTimedRoute(string(req.TimedRoute))
 	if err != nil {
 		return "", err
@@ -113,25 +112,37 @@ func CompareDepartures(request string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("base: %w", err)
 	}
-	state, _ := sourceRecord(req.Dir, base)
-	if state.File == "" {
+	products, notes := installedForSource(req.Dir, base)
+	if !products.anyInstalled() {
 		return answer(map[string]any{"installed": false}), nil
 	}
-	opened, err := openInstalled(req.Dir, state)
-	if err != nil {
-		return "", fmt.Errorf("the installed snapshot cannot be read; refresh before comparing: %w", err)
+	if !products.anyReadable() {
+		return "", fmt.Errorf("the installed snapshots cannot be read; refresh before comparing: %s",
+			strings.Join(products.unreadable(), "; "))
 	}
 
+	// Every candidate is judged against one bound set at one answer time:
+	// a refresh cannot move the basis of comparison partway through a
+	// window, and no candidate can be current weather while its neighbour
+	// answers from old (issue #48 criterion 6, issue #50 criterion 5).
 	comparison, err := forecast.Compare(context.Background(), timed,
-		forecast.DepartureWindow{Earliest: earliest, Latest: latest}, opened,
-		forecast.CompareOptions{Options: options, Spacing: spacing, FreshnessLimit: staleAfter})
+		forecast.DepartureWindow{Earliest: earliest, Latest: latest},
+		products.combined().ForAnswer(now),
+		forecast.CompareOptions{Options: options, Spacing: spacing})
 	if err != nil {
 		return "", err
 	}
 
+	// A product counts as having spoken for the window if any candidate's
+	// minutes were answered with it — the rows carry their own per-product
+	// account, and the folded table says what the window rested on
+	// (issue #49 criterion 6).
+	folded := foldProducts(comparison.Candidates)
 	candidates := make([]map[string]any, 0, len(comparison.Candidates))
 	for _, candidate := range comparison.Candidates {
-		candidates = append(candidates, tripObject(candidate.Departure, candidate.Result))
+		one := tripObject(candidate.Departure, candidate.Result)
+		one["products"] = products.answers(candidate.Result.Products)
+		candidates = append(candidates, one)
 	}
 	out := map[string]any{
 		"installed":      true,
@@ -145,6 +156,14 @@ func CompareDepartures(request string) (string, error) {
 	if travel != "" {
 		out["travel"] = travel
 	}
+	out["products"] = products.answers(folded)
+	out["reference"] = formatInstant(comparison.ReferenceTime)
+	out["ageSeconds"] = int64(comparison.ForecastAge / time.Second)
+	out["stale"] = leanedOnStale(folded)
+	out["provenance"] = comparison.Provenance
+	if digest := products.digests(); digest != "" {
+		out["digest"] = digest
+	}
 	if best := comparison.Recommendation(); best != nil {
 		recommendation := tripObject(best.Departure, best.Result)
 		// Where and when, for the one departure an answer recommends: the same
@@ -152,7 +171,8 @@ func CompareDepartures(request string) (string, error) {
 		// instead of only its totals. The comparison's own numbers above are
 		// untouched, because the same question asked twice of one snapshot
 		// gives the same numbers (issue #15 criterion 2).
-		stretches, err := forecast.Evaluate(context.Background(), timed, best.Departure, opened,
+		stretches, err := forecast.Evaluate(context.Background(), timed, best.Departure,
+			products.combined().ForAnswer(now),
 			forecast.Options{
 				WetThresholdMMPerHour: options.WetThresholdMMPerHour,
 				SampleInterval:        options.SampleInterval,
@@ -166,12 +186,16 @@ func CompareDepartures(request string) (string, error) {
 		if stretches.TimelineTruncated {
 			recommendation["timelineTruncated"] = true
 		}
+		// The recommendation is the one departure a traveler might act on,
+		// so it names its own products: which of them carried the late
+		// hours, and whether either of them had to be leaned on while
+		// stale (issue #49 criterion 6, issue #50 criterion 4).
+		recommendation["products"] = products.answers(stretches.Products)
 		out["recommendation"] = recommendation
 	} else {
 		out["noRecommendationReason"] = noRecommendationReason
 	}
-	out["staleAfterSeconds"] = int64(staleAfter / time.Second)
-	fillSnapshot(out, opened, state, now, staleAfter)
+	appendNotes(out, notes)
 	return answer(out), nil
 }
 
@@ -225,6 +249,13 @@ func timelineObject(stretches []forecast.Stretch) []map[string]any {
 			"fromMetres": stretch.FromMetres,
 			"toMetres":   stretch.ToMetres,
 			"state":      stretch.State.String(),
+		}
+		// Which forecast answered these minutes: a dry hour of radar and a
+		// dry hour of model run are two different qualities of evidence,
+		// and the run that said them is part of what they mean (issue #48
+		// criterion 5, issue #50 criterion 3).
+		if stretch.Product != "" {
+			one["product"] = stretch.Product
 		}
 		if stretch.State != forecast.StretchUnknown {
 			one["rainMM"] = stretch.RainMM

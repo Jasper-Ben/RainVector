@@ -363,14 +363,14 @@ fun SnapshotCard(
             when {
                 snapshot == null -> Text("Reading local weather…")
                 !snapshot.installed -> Text("No forecast installed from this source yet. Refreshing downloads one for offline use.")
-                !snapshot.usable -> Text("The installed snapshot cannot be read (${snapshot.reason ?: "?"}). Refresh again.")
                 else -> {
-                    val (age, stale) = liveAge(snapshot, nowTick())
-                    Text("Forecast reference: ${snapshot.reference}")
-                    Text("Age: ${formatDuration(age)}" + (if (stale) " — stale" else " — fresh"))
-                    Text("Predicted: ${snapshot.validFrom} .. ${snapshot.validTo}")
-                    Text("Measured:  ${snapshot.measuredFrom} .. ${snapshot.measuredTo}")
-                    Text("From: ${snapshot.base}")
+                    // Each product states its own verdict, age and reach: a
+                    // cache that publishes no longer-range model says so as
+                    // an absence, not as a failure, and the model's own age
+                    // is never aged against the nowcast's fifteen minutes
+                    // (issue #50 criteria 1 and 3).
+                    snapshot.products.forEach { product -> ProductBlock(product) }
+                    snapshot.notes.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -381,6 +381,66 @@ fun SnapshotCard(
                     RefreshState.Running -> CircularProgressIndicator(Modifier.size(20.dp))
                     is RefreshState.Done -> Text(refreshLine(refresh))
                     else -> {}
+                }
+            }
+        }
+    }
+}
+
+/** The product's own name, as the panel and every answer row spell it. */
+fun productName(key: String): String = when (key) {
+    "nowcast" -> "Nowcast"
+    "longer-range" -> "Longer-range model"
+    else -> key
+}
+
+/** How finely this product answers, in its own units — never another
+ *  product's: quoting the radar's five minutes for the model's hour would
+ *  claim a precision the forecast does not have (issue #48 criterion 5). */
+fun resolutionLine(product: ProductInfo): String =
+    "Answers " + (when (product.intervalSeconds) {
+        null -> "at unstated intervals"
+        300L -> "every 5 min"
+        3600L -> "hourly"
+        else -> "every ${formatDuration(product.intervalSeconds)}"
+    }) + (product.cellSize?.let { " · cells ${it[0]}×${it[1]} ${product.cellUnits}" } ?: "")
+
+/**
+ * One product of an answer or of the installed forecast. [live] ages it
+ * against the clock as the weather panel sits open; a comparison passes
+ * false, because its products keep the ages the answer was computed at —
+ * re-aging the header while its rows kept the old verdicts would state two
+ * answers at once (issue #50 criterion 5).
+ */
+@Composable
+fun ProductBlock(product: ProductInfo, live: Boolean = true) {
+    Column(Modifier, Arrangement.spacedBy(2.dp)) {
+        Text(productName(product.product), fontWeight = FontWeight.Bold)
+        when {
+            !product.installed -> Text("Nothing is installed from this source.")
+            !product.usable -> Text(
+                "Installed, but it could not be read (${product.failure ?: product.reason ?: "?"}) — " +
+                    "refreshing re-reads what the cache has.",
+            )
+            else -> {
+                val (age, stale) = if (live) liveAge(product, nowTick())
+                else (product.ageSeconds ?: 0L) to (product.stale == true)
+                Text(snapshotLine(product.reference, age, stale, product.staleAfterSeconds))
+                Text("Predicted: ${product.validFrom} .. ${product.validTo}")
+                Text("Measured:  ${product.measuredFrom} .. ${product.measuredTo}")
+                Text(resolutionLine(product), style = MaterialTheme.typography.bodySmall)
+                Text("From: ${product.base}")
+                // Whichever minutes this product did or did not answer of
+                // the trip being asked about — an installed forecast that
+                // spoke nothing must not read as if it had (issue #50
+                // criterion 3). Absent from the weather panel's rows,
+                // which describe no trip.
+                product.coveredSeconds?.let { covered ->
+                    Text(
+                        if (covered > 0) "Answered ${formatDuration(covered)} of this trip"
+                        else "Answered none of this trip",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
         }
@@ -537,12 +597,15 @@ fun ResultCard(result: TripResult) {
                 )
             }
             TimelineBlock(result.timeline, result.timelineTruncated)
-            Text(snapshotLine(result.reference, result.ageSeconds, result.stale))
-            Text("Predicted: ${result.validFrom} .. ${result.validTo}")
-            Text("Measured:  ${result.measuredFrom} .. ${result.measuredTo}")
-            if (result.provenance.isNotEmpty()) {
+            // A candidate row's timeline stands at its comparison's answer
+            // time — re-aging it live would pair a frozen verdict with a
+            // fresh clock; the trip panel's own evaluation lives on (issue
+            // #50 criterion 5).
+            result.products.forEach { product -> ProductBlock(product, live = !result.fromComparison) }
+            mixedSourceNote(result.products)?.let { Text(it) }
+            if (result.weather.provenance.isNotEmpty()) {
                 Text("Provenance:", fontWeight = FontWeight.Bold)
-                result.provenance.forEach { Text("  $it", style = MaterialTheme.typography.bodySmall) }
+                result.weather.provenance.forEach { Text("  $it", style = MaterialTheme.typography.bodySmall) }
             }
         }
     }
@@ -590,9 +653,34 @@ fun WindowCard(
                 )
                 Text("min — both ends included")
             }
+            // Departures are weighed at the spacing chosen here, whatever
+            // the coarser forecasts answer in: the limitation of the
+            // hourly model belongs beside the choice of a 5-minute spacing,
+            // not only in the answer it may later produce (issue #50
+            // criterion 4).
+            coarseAnsweredNote(state.snapshot, state.spacingMinutes.toLong())?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall)
+            }
             Button(onClick = onCompare) { Text("Compare departures") }
         }
     }
+}
+
+/**
+ * The coarse product the installed forecast contains, if any: a name for
+ * the note that departures are weighed finer than that product answers.
+ * The weighing stated is the spacing actually chosen, not some product's
+ * interval — with only the model installed, five-minute spacing is still
+ * five-minute spacing, answered against hourly totals (issue #50 criterion 3).
+ */
+fun coarseAnsweredNote(snapshot: SnapshotInfo?, spacingMinutes: Long): String? {
+    val coarse = snapshot?.products?.firstOrNull { (it.intervalSeconds ?: 0L) > 300L && it.installed }
+        ?: return null
+    return "Departures are weighed every ${formatDuration(spacingMinutes * 60)}" +
+        " — but ${productName(coarse.product).lowercase()} answers ${when (coarse.intervalSeconds) {
+            3600L -> "hourly"
+            else -> "every ${formatDuration(coarse.intervalSeconds)}"
+        }}: its minutes stand for that whole span, so a finer spacing does not make them finer."
 }
 
 /**
@@ -614,22 +702,18 @@ fun ComparisonCard(comparison: Comparison, onInspect: (String) -> Unit) {
                     "${formatDuration(comparison.spacingSeconds)} · ${formatDuration(comparison.travelSeconds)} per trip" +
                     (comparison.travel?.let { " by $it timings" } ?: "")
             )
-            comparison.snapshot?.let { snapshot ->
-                val (age, stale) = liveAge(snapshot, nowTick())
-                Text(snapshotLine(snapshot.reference, age, stale, snapshot.staleAfterSeconds))
-                Text("Predicted: ${snapshot.validFrom} .. ${snapshot.validTo}")
-                Text("Measured:  ${snapshot.measuredFrom} .. ${snapshot.measuredTo}")
-            }
+            // The products this whole window was answered from, each with
+            // its own age against its own limit — one set at one answer
+            // time, which is what keeps every row comparable with every
+            // other (issue #50 criterion 5).
+            // Each at its answer-time age, not this screen's clock: the
+            // ranking below was computed at that instant, and the panel
+            // sits on one frozen answer (issue #50 criterion 5).
+            comparison.weather.products.forEach { product -> ProductBlock(product, live = false) }
             if (recommendation != null) {
-                Text(
-                    "Recommended ${recommendation.departure} — best of the ${comparison.covered} fully " +
-                        "covered candidates by rain depth, then wet duration, then earliest departure",
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    "That is the best among the ${comparison.candidates.size} departures tested here, not a claim " +
-                        "about every instant between them."
-                )
+                Text(recommendationLine(comparison), fontWeight = FontWeight.Bold)
+                Text(rankingScopeNote(comparison))
+                mixedSourceNote(recommendation.products)?.let { Text(it) }
                 TimelineBlock(recommendation.timeline, recommendation.timelineTruncated)
             } else {
                 Text("No recommendation", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
@@ -666,7 +750,7 @@ fun ComparisonCard(comparison: Comparison, onInspect: (String) -> Unit) {
             // The comparison answered from one snapshot, so its source is
             // stated once here rather than left to the weather card, which
             // can come back describing a newer forecast.
-            comparison.snapshot?.provenance?.takeIf { it.isNotEmpty() }?.let { provenance ->
+            comparison.weather.provenance.takeIf { it.isNotEmpty() }?.let { provenance ->
                 Text("Provenance:", fontWeight = FontWeight.Bold)
                 provenance.forEach { Text("  $it", style = MaterialTheme.typography.bodySmall) }
             }
@@ -696,14 +780,90 @@ fun TimelineBlock(timeline: List<Stretch>, truncated: Boolean) {
 /** One candidate row, as it is read: the numbers, and how much of the trip they describe. */
 fun candidateLine(candidate: Candidate): String {
     val metrics = candidate.metrics
+    val suffix = if (candidate.products.size > 1) " · [${productSuffix(candidate.products)}]" else ""
     if (!metrics.estimate) {
         return "${candidate.departure} · no estimate: " +
-            (metrics.noEstimateReason ?: "the forecast gives no rate anywhere on this trip")
+            (metrics.noEstimateReason ?: "the forecast gives no rate anywhere on this trip") + suffix
     }
     val depth = metrics.rainMM?.let { String.format("%.2f", it) } ?: "?"
     val peak = metrics.peakMMPerHour?.let { String.format("%.1f", it) } ?: "?"
     return "${candidate.departure} · $depth mm · ${formatDuration(metrics.wetSeconds)} wet · " +
-        "peak $peak mm/h · ${coveragePhrase(metrics)}"
+        "peak $peak mm/h · ${coveragePhrase(metrics)}" + suffix
+}
+
+/**
+ * What the products of one trip's answer contributed, in order: named with
+ * their own verdict — fresh or stale at their own limit when they spoke,
+ * unused when the trip never reached past another product's horizon, and
+ * absent when this machine holds no such forecast at all (issue #50
+ * criterion 4 — a row that leaned on the model must not read as a
+ * nowcast).
+ */
+fun productSuffix(products: List<ProductInfo>): String = products.joinToString(" + ") { product ->
+    when {
+        !product.installed -> "${productName(product.product).lowercase()} absent"
+        !product.spoke -> "${productName(product.product).lowercase()} unused"
+        product.stale == true -> "${productName(product.product).lowercase()} stale"
+        else -> "${productName(product.product).lowercase()} fresh"
+    }
+}
+
+/**
+ * The recommendation's one sentence: how many it was chosen among, stated
+ * as what that number is. A single covered candidate is not "best of"
+ * anything — it is the only candidate the forecast could answer for at all,
+ * and saying "best" there would imply a comparison that never happened.
+ */
+fun recommendationLine(comparison: Comparison): String {
+    val departure = comparison.recommendation?.departure ?: "?"
+    val by = " by rain depth, then wet duration, then earliest departure"
+    return when {
+        comparison.covered == 1 ->
+            "Recommended $departure — the only fully covered candidate of the " +
+                "${comparison.candidates.size} tested$by"
+        else ->
+            "Recommended $departure — best of the ${comparison.covered} fully " +
+                "covered candidates$by"
+    }
+}
+
+/**
+ * The ranking sentence's other half: what the comparison did not do. A
+ * sole fully covered candidate was not beaten by anyone — the others were
+ * never eligible to be ranked at all — and no sentence here may imply the
+ * ranking saw the instants between the ones it tested (issue #50 criterion 4).
+ */
+fun rankingScopeNote(comparison: Comparison): String {
+    if (comparison.covered == 1) {
+        val others = comparison.candidates.size - 1
+        return if (others <= 0) {
+            "The one departure tested had its whole trip covered; nothing here is claimed " +
+                "about the instants around it."
+        } else {
+            "It was not ranked ahead of the other $others — they had no complete trip to rank — " +
+                "and nothing is claimed about the instants between them."
+        }
+    }
+    return "That is the best among the ${comparison.candidates.size} departures tested here, " +
+        "not a claim about every instant between them."
+}
+
+/**
+ * When a trip's minutes were answered by more than one product, say so and
+ * name how much each answered — a recommendation that rests half on the
+ * model must not read like a radar nowcast (issue #50 criterion 4). Null
+ * when one product spoke for every minute. Products may speak in any
+ * order or interleave, so nothing here assumes which filled which gap.
+ */
+fun mixedSourceNote(products: List<ProductInfo>): String? {
+    val spoke = products.filter { it.spoke }
+    if (spoke.size < 2) return null
+    val parts = spoke.map {
+        "${productName(it.product).lowercase()} answering ${formatDuration(it.coveredSeconds)}"
+    }
+    return "Answered from more than one forecast: " + parts.joinToString(", ") +
+        " — a product whose answers are coarser than a minute speaks for its whole span, " +
+        "however finely the departures were weighed."
 }
 
 /** One stretch of a trip, said by when and by where at once. */
@@ -712,8 +872,14 @@ fun stretchLine(stretch: Stretch): String {
         formatDuration(stretch.toNanos / 1_000_000_000)
     val where = "${String.format("%.1f", stretch.fromMetres / 1000)} km to " +
         String.format("%.1f", stretch.toMetres / 1000) + " km"
+    // Whichever product was asked about these minutes is named whatever its
+    // answer, so a stretch the forecast could not speak for still says whose
+    // silence it is (issue #50 criterion 4).
+    val answered = stretch.product?.let { productName(it).lowercase() + " answered" }
     if (stretch.state == "unknown") {
-        return "no forecast · $whenAlong · $where — the forecast says nothing there"
+        return listOfNotNull(
+            "no forecast", answered, whenAlong, where,
+        ).joinToString(" · ") + " — the forecast says nothing there"
     }
     // Minutes that recorded no rain at all are named by their state alone: a
     // zero is an answer of its own, and printing one beside "dry" would make
@@ -722,43 +888,74 @@ fun stretchLine(stretch: Stretch): String {
         stretch.rainMM?.takeIf { it > 0.0 }?.let { String.format("%.2f mm", it) },
         stretch.peakMMPerHour?.takeIf { it > 0.0 }?.let { "peak " + String.format("%.1f mm/h", it) },
     ).joinToString(", ")
-    return listOf("${stretch.state} · $whenAlong · $where", measured)
+    return listOfNotNull("${stretch.state} · $whenAlong · $where", measured, answered)
         .filter { it.isNotEmpty() }
         .joinToString(" · ")
 }
 
 
-fun refreshLine(done: RefreshState.Done): String = when (done.status) {
-    "refreshed" -> "Refreshed with a newer forecast."
-    "current" -> "Already current — nothing newer at the cache."
-    // Neutral about whose file is kept: the binding suppresses a snapshot
-    // belonging to another cache and says so in a note, so this line must
-    // not promise one the chosen cache has (issue #17 criterion 3).
-    "keeping" -> "Nothing newer was accepted; what was installed before still stands."
-    "failed" -> "Refresh failed: " + when (done.kind) {
-        "unavailable" -> "nothing answered at the cache address."
-        "unknown-host" -> "the cache name did not resolve."
-        "untrusted" -> "the cache certificate is not one this device trusts."
-        "unauthorized" -> "the cache refused the credential saved for this address; check the user and password it was given."
-        "incompatible" -> "the cache speaks a protocol this build does not."
-        "digest", "too-large" -> "the cache's bytes were not what it promised."
-        "address" -> "the configured address is not one a cache may have."
-        else -> done.message ?: "the refresh could not be completed."
-    }
-    else -> done.status
-} + done.notes.firstOrNull()?.let { " ($it)" } ?: ""
+/** What a failed cache request of some kind means in the screen's words. */
+private fun failurePhrase(kind: String?, message: String?): String = when (kind) {
+    "unavailable" -> "nothing answered at the cache address."
+    "unknown-host" -> "the cache name did not resolve."
+    "untrusted" -> "the cache certificate is not one this device trusts."
+    "unauthorized" -> "the cache refused the credential saved for this address; check the user and password it was given."
+    "incompatible" -> "the cache speaks a protocol this build does not."
+    "digest", "too-large" -> "the cache's bytes were not what it promised."
+    "address" -> "the configured address is not one a cache may have."
+    else -> message ?: "the refresh could not be completed."
+}
+
+/** What one product's refresh attempt did, in the panel's words. */
+private fun outcomePhrase(outcome: RefreshOutcome): String =
+    productName(outcome.product).lowercase() + ": " + when (outcome.status) {
+        "refreshed" -> "newer forecast installed"
+        "current" -> "already current — nothing newer at the cache"
+        // Neutral about whose file is kept: the binding suppresses a
+        // snapshot belonging to another cache and says so in a note, so
+        // this line must not promise one the chosen cache has (issue #17
+        // criterion 3).
+        "keeping" -> "nothing newer was accepted; what stands came from elsewhere"
+        // A cache that publishes no longer-range model is not failing to
+        // deliver one: an absence is said as an absence (issue #49
+        // criterion 3), and it is the whole reason this line exists.
+        "absent" -> "this cache publishes nothing of it"
+        "failed" -> "failed — " + failurePhrase(outcome.kind, outcome.message)
+        else -> outcome.status
+    } + (outcome.notes.firstOrNull()?.let { " ($it)" } ?: "")
 
 /**
- * The age as of *now*, not as of the last status call: the screen's clock and
- * the binding's freshness limit (the same provisional fifteen minutes the
- * binding defaults to, carried in the status answer) decide stale or fresh
- * while the app sits open and offline (DESIGN.md 8, misleading forecasts).
+ * The refresh panel's line: the aggregate verdict, then what each product
+ * itself did. One product's failure never stands for the other's success,
+ * and the aggregate never smooths the two into one word (issue #50
+ * criterion 2).
  */
-fun liveAge(snapshot: SnapshotInfo, now: Instant): Pair<Long?, Boolean> {
-    val reference = snapshot.reference?.let { runCatching { Instant.parse(it) }.getOrNull() }
-        ?: return snapshot.ageSeconds to (snapshot.stale == true)
-    val age = maxOf(snapshot.ageSeconds ?: 0L, Duration.between(reference, now).seconds)
-    return age to (age > (snapshot.staleAfterSeconds ?: 15L * 60))
+fun refreshLine(done: RefreshState.Done): String {
+    if (done.products.isEmpty()) {
+        // An address-level failure: nothing was asked of any product.
+        return ("Refresh failed: " + failurePhrase(done.kind, done.message)) +
+            (done.notes.firstOrNull()?.let { " ($it)" } ?: "")
+    }
+    val headline = when (done.status) {
+        "ok" -> "Refresh finished."
+        "partial" -> "The cache answered, but not for every product."
+        "failed" -> "Refresh failed."
+        else -> done.status
+    }
+    return headline + " " + done.products.joinToString("; ") { outcomePhrase(it) }
+}
+
+/**
+ * The age as of *now*, not as of the last status call, judged against this
+ * product's own limit — the nowcast stales at fifteen minutes and the
+ * model's hours of validity age at their own, and judging either by the
+ * other's clock would be a verdict the forecast never gave (ADR 0014).
+ */
+fun liveAge(product: ProductInfo, now: Instant): Pair<Long?, Boolean> {
+    val reference = product.reference?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        ?: return product.ageSeconds to (product.stale == true)
+    val age = maxOf(product.ageSeconds ?: 0L, Duration.between(reference, now).seconds)
+    return age to (age > (product.staleAfterSeconds ?: 15L * 60))
 }
 
 /** A clock the screen recomposes against, so age and staleness advance on an

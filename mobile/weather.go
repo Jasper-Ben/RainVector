@@ -18,27 +18,6 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
-// defaultStaleAfter is the provisional freshness limit the answers age
-// against: three five-minute forecast steps, stated as provisional because no
-// measured skill curve says how old the weather may get before the answer
-// must say so (DESIGN.md 13, issue #6).
-const defaultStaleAfter = 15 * time.Minute
-
-// staleAfterDuration turns a request's staleAfterSeconds into a duration,
-// defaulting to the provisional limit and refusing nonsense; both calls that
-// age weather share it, so "stale" cannot mean one thing to evaluate and
-// another to status.
-func staleAfterDuration(seconds int64) (time.Duration, error) {
-	staleAfter := time.Duration(seconds) * time.Second
-	switch {
-	case seconds == 0:
-		return defaultStaleAfter, nil
-	case staleAfter < 0:
-		return 0, fmt.Errorf("staleAfterSeconds %d is not a duration", seconds)
-	}
-	return staleAfter, nil
-}
-
 // decodeRequest reads one binding call's arguments and refuses any name it
 // does not know, so a UI and a binding that drift apart fail loudly here
 // rather than silently evaluating with a defaulted field.
@@ -64,25 +43,42 @@ func decodeRequest(raw string, into any) error {
 // from walking into a stranger's cache (DESIGN.md 4.3; issue #1 story 36,
 // issue #17 criterion 2).
 //
-// The answer is a status, not an exception, for every way a refresh can end:
-// "refreshed", "current" or "keeping" beside what the machine now holds, or
-// "failed" beside the kind of failure and what the failure left untouched.
-// A failure never changes the selection and never moves the age (issue #1
-// stories 40 and 41). What the answer calls installed is what this cache's
-// own record names: a snapshot another cache left in the same directory is
-// stated as a note, never as this source's weather (issue #17 criterion 3).
+// The answer is a status, not an exception, for every way a refresh can end.
+// One action attempts every product this build knows — or the one product a
+// "product" field names, which is how an app whose screen moved on between
+// the two attempts asks only for what it may still publish (a gomobile call
+// cannot be cancelled once it has begun, so the check has to live between
+// calls; issue #50 criterion 1) — and every product reports its own outcome
+// — "refreshed", "current", "keeping", "absent" for a cache that publishes
+// none of it, or "failed" beside the kind of failure and what the failure
+// left untouched — beside an aggregate "status" that says whether the whole
+// action came off ("ok", "partial" or "failed"). A product that was not
+// installed or updated stands where it was, and a failure never changes the
+// selection or moves an age (issue #1 stories 40 and 41, issue #50 criterion
+// 2). What the answer calls installed is what this cache's own record names:
+// a snapshot another cache left in the same directory is stated as a note,
+// never as this source's weather (issue #17 criterion 3).
 func RefreshFromCache(request string) (string, error) {
 	var req struct {
 		Base     string `json:"base"`
 		Dir      string `json:"dir"`
 		User     string `json:"user"`
 		Password string `json:"password"`
+		Product  string `json:"product,omitempty"`
 	}
 	if err := decodeRequest(request, &req); err != nil {
 		return "", err
 	}
 	if req.Base == "" || req.Dir == "" {
 		return "", errors.New("a refresh names the cache base to ask and the directory to install into")
+	}
+	var asked []snapshot.Product
+	if req.Product == "" {
+		asked = snapshot.Products
+	} else if one, ok := snapshot.ProductForKey(req.Product); ok {
+		asked = []snapshot.Product{one}
+	} else {
+		return "", fmt.Errorf("no product this build knows is filed under %q", req.Product)
 	}
 	client, err := protocol.NewClient(req.Base, protocol.Credential{User: req.User, Password: req.Password})
 	if err != nil {
@@ -105,22 +101,50 @@ func RefreshFromCache(request string) (string, error) {
 			"message": "that address is the KNMI Open Data API, not a RainVector cache; this app gets weather from a cache and holds no provider key",
 		}), nil
 	}
-	// The nowcast, and only the nowcast: this binding answers from a single
-	// product, and the longer-range forecast would cost a device a new 11 MB
-	// every hour for weather nothing here asks about. The combined answer that
-	// would want it belongs to the app's own contract, which is a change of its
-	// own to make (issue #48, #49).
-	result, err := cacheclient.Refresh(context.Background(), client, req.Dir, snapshot.NowcastProduct)
-	out := map[string]any{}
-	if err != nil {
-		out["status"] = "failed"
-		out["kind"] = failureKind(err)
-		out["message"] = err.Error()
-	} else {
-		out["status"] = result.Verb
+	// One attempt per product, from the one cache this call names — the same
+	// rule the CLI's refresh follows: both products live behind the same
+	// address, a broken publication of one cannot cost the traveler the
+	// other, and every outcome is stated, not the pair's least common
+	// denominator (issue #49 criteria 3 and 4, issue #50 criterion 2).
+	attempts := make([]cacheclient.Attempt, 0, len(asked))
+	for _, product := range asked {
+		attempts = append(attempts, cacheclient.Attempt{Product: product, Client: client})
 	}
-	reportRefreshState(out, client.Base.String(), result.State)
-	appendNotes(out, result.Notes)
+	outcomes := cacheclient.RefreshAll(context.Background(), req.Dir, attempts)
+	products := make([]any, 0, len(outcomes))
+	failed := 0
+	for _, outcome := range outcomes {
+		one := map[string]any{"product": outcome.Product.Key}
+		switch {
+		case outcome.Err != nil:
+			one["status"] = "failed"
+			one["kind"] = failureKind(outcome.Err)
+			one["message"] = outcome.Err.Error()
+			reportRefreshState(one, client.Base.String(), outcome.Result.State)
+		case outcome.Result.Verb == "":
+			// Nothing published at this product's address, by the cache's
+			// right rather than by its failure: the note in Notes says which
+			// product this machine will have to do without.
+			one["status"] = "absent"
+		default:
+			one["status"] = outcome.Result.Verb
+			reportRefreshState(one, client.Base.String(), outcome.Result.State)
+		}
+		if outcome.Err != nil {
+			failed++
+		}
+		appendNotes(one, outcome.Result.Notes)
+		products = append(products, one)
+	}
+	out := map[string]any{"products": products}
+	switch failed {
+	case 0:
+		out["status"] = "ok"
+	case len(outcomes):
+		out["status"] = "failed"
+	default:
+		out["status"] = "partial"
+	}
 	return answer(out), nil
 }
 
@@ -149,20 +173,25 @@ func reportRefreshState(out map[string]any, base string, state cacheclient.State
 }
 
 // SnapshotStatus says what the machine holds for one weather source in a
-// directory, without asking anybody anything: the installed snapshot's
-// reference time and age, whether that age passes the freshness limit, the
-// predicted and measured spans, the provenance, and which cache it came
-// from. The base names the source the answer is about, and the answer is
-// read from that source's record alone — a directory that holds another
-// operator's forecast says nothing is installed for this one, because the
-// traveler's source was never asked for it (issue #1 story 40; issue #17
-// criterion 3).
+// directory, without asking anybody anything: one block per product this
+// build knows, each with its installed file and provenance, its reference
+// time and age, its verdict against its own freshness limit, and its
+// forecast interval, resolution and predicted and measured spans — and each
+// product the source never delivered named as not installed rather than
+// left out, so a short answer never has to be read as dry weather (issue
+// #50 criterion 3, issue #48 criterion 1). The base names the source the
+// answer is about, and every block is read from that source's record alone —
+// a directory that holds another operator's forecast says nothing is
+// installed for this one, because the traveler's source was never asked for
+// it (issue #1 story 40; issue #17 criterion 3). Each product's own limit
+// travels beside its own verdict: the model run is not stale for being
+// older than the radar, and no screen may re-age one product against the
+// other's clock.
 func SnapshotStatus(request string) (string, error) {
 	var req struct {
-		Dir               string `json:"dir"`
-		Base              string `json:"base"`
-		Now               string `json:"now"`
-		StaleAfterSeconds int64  `json:"staleAfterSeconds"`
+		Dir  string `json:"dir"`
+		Base string `json:"base"`
+		Now  string `json:"now"`
 	}
 	if err := decodeRequest(request, &req); err != nil {
 		return "", err
@@ -178,45 +207,13 @@ func SnapshotStatus(request string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("now: %w", err)
 	}
-	staleAfter, err := staleAfterDuration(req.StaleAfterSeconds)
-	if err != nil {
-		return "", err
-	}
-	out := snapshotStatus(req.Dir, base, now, staleAfter)
-	// The limit the answer was judged against travels with it, so a screen
-	// that recomputes the age against its own clock calls stale and fresh
-	// by the same rule the binding used.
-	out["staleAfterSeconds"] = int64(staleAfter / time.Second)
-	return answer(out), nil
-}
-
-// snapshotStatus reads the record one source has in this directory and the
-// payload that record names. Nothing here answers about a snapshot from a
-// listing: the payload itself carries the spans, the provenance and the
-// reference time (#9's rule, that a payload says what a forecast is).
-func snapshotStatus(dir, base string, now time.Time, staleAfter time.Duration) map[string]any {
-	state, _ := sourceRecord(dir, base)
-	if state.File == "" {
-		return map[string]any{"installed": false}
-	}
-	opened, err := openInstalled(dir, state)
-	if err != nil {
-		return map[string]any{
-			"installed": true,
-			"usable":    false,
-			"file":      state.File,
-			"reason":    err.Error(),
-			"base":      state.Base,
-		}
-	}
+	products, notes := installedForSource(req.Dir, base)
 	out := map[string]any{
-		"installed": true,
-		"usable":    true,
-		"file":      state.File,
-		"base":      state.Base,
+		"installed": products.anyInstalled(),
+		"products":  products.statuses(now),
 	}
-	fillSnapshot(out, opened, state, now, staleAfter)
-	return out
+	appendNotes(out, notes)
+	return answer(out), nil
 }
 
 // openInstalled reads the payload one record names, bounded like every
@@ -237,37 +234,6 @@ func openInstalled(dir string, state cacheclient.State) (*snapshot.Snapshot, err
 		}
 	}
 	return snapshot.Open(raw)
-}
-
-// fillSnapshot says everything the payload answers about itself: reference,
-// age, stale status, both spans, provenance, and the cache facts the record
-// adds. The age is measured from the provider's reference time — downloading
-// an old forecast never makes it newly issued (issue #1 story 26).
-func fillSnapshot(out map[string]any, opened *snapshot.Snapshot, state cacheclient.State, now time.Time, staleAfter time.Duration) {
-	age := now.Sub(opened.ReferenceTime())
-	out["reference"] = formatInstant(opened.ReferenceTime())
-	out["ageSeconds"] = int64(age / time.Second)
-	out["stale"] = age > staleAfter
-	from, to := opened.Validity()
-	out["validFrom"], out["validTo"] = formatInstant(from), formatInstant(to)
-	steps := opened.Metadata().Steps
-	out["measuredFrom"], out["measuredTo"] = formatInstant(steps[0].From), formatInstant(steps[0].To)
-	out["provenance"] = opened.Provenance()
-	out["digest"] = state.Digest
-	if !state.Expires.IsZero() {
-		out["expires"] = formatInstant(state.Expires)
-	}
-}
-
-// sourceRecord is the record one source's answer reads: that cache's own page
-// in the directory's book. A directory that holds another operator's snapshot
-// still says nothing is installed for this one, because this source was never
-// asked for it (issue #1 story 40; issue #17 criterion 3).
-func sourceRecord(dir, base string) (cacheclient.State, string) {
-	book, note := cacheclient.ReadBook(dir)
-	// The product this binding answers from, which is the one its refresh installs
-	// rather than a rule about what a directory may hold.
-	return book.Record(base, snapshot.NowcastProduct), note
 }
 
 // stateObject is a cache record as data — the same fields every layer of

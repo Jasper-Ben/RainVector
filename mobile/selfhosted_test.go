@@ -279,7 +279,7 @@ func TestRefreshPresentsItsCredentialToItsOwnCacheAlone(t *testing.T) {
 		time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), "cyclist", "rain-gates")
 	dir := t.TempDir()
 
-	if answer := refresh(t, hosted.address(), dir); answer["status"] != "refreshed" {
+	if answer := refresh(t, hosted.address(), dir); !installedNowcast(t, answer) {
 		t.Fatalf("installing from the hosted cache: %v", answer)
 	}
 	hostedHits := hosted.hits.Load()
@@ -291,7 +291,7 @@ func TestRefreshPresentsItsCredentialToItsOwnCacheAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	answer := answerJSON(t, out)
-	if answer["status"] != "refreshed" {
+	if !installedNowcast(t, answer) {
 		t.Fatalf("refreshing the private cache answered %v", answer)
 	}
 	if offered := offeredTo(private); !strings.HasPrefix(offered, "Basic ") {
@@ -315,7 +315,7 @@ func TestSelfHostedRefreshFailureNeverNamesTheHostedSnapshot(t *testing.T) {
 	hosted := serveWitnessed(t, published(t),
 		time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), "", "")
 	dir := t.TempDir()
-	if answer := refresh(t, hosted.address(), dir); answer["status"] != "refreshed" {
+	if answer := refresh(t, hosted.address(), dir); !installedNowcast(t, answer) {
 		t.Fatalf("installing the hosted fixture: %v", answer)
 	}
 
@@ -329,14 +329,14 @@ func TestSelfHostedRefreshFailureNeverNamesTheHostedSnapshot(t *testing.T) {
 	if kind := mustKind(t, answer); kind != "unavailable" {
 		t.Errorf("the dead private cache failed as %q", kind)
 	}
-	if _, there := answer["installed"]; there {
+	if _, there := productOf(t, answer, "nowcast")["installed"]; there {
 		t.Errorf("the failed self-hosted refresh reported the hosted snapshot as installed: %v", answer)
 	}
-	if _, there := answer["snapshot"]; there {
+	if _, there := productOf(t, answer, "nowcast")["snapshot"]; there {
 		t.Errorf("a failure claimed a snapshot: %v", answer)
 	}
-	if notes, _ := answer["notes"].([]any); !containsNote(notes, "also holds a snapshot from") {
-		t.Errorf("the answer did not say whose forecast the directory holds: %v", answer["notes"])
+	if notes, _ := productOf(t, answer, "nowcast")["notes"].([]any); !containsNote(notes, "also holds a snapshot from") {
+		t.Errorf("the answer did not say whose forecast the directory holds: %v", answer)
 	}
 }
 
@@ -353,7 +353,7 @@ func TestSwitchingSourcesKeepsTheTwoForecastsApart(t *testing.T) {
 	private := serveWitnessed(t, february,
 		time.Date(2026, 2, 15, 0, 5, 0, 0, time.UTC), "", "")
 	dir := t.TempDir()
-	if answer := refresh(t, december.address(), dir); answer["status"] != "refreshed" {
+	if answer := refresh(t, december.address(), dir); !installedNowcast(t, answer) {
 		t.Fatalf("installing from the first cache: %v", answer)
 	}
 
@@ -396,15 +396,15 @@ func TestSwitchingSourcesKeepsTheTwoForecastsApart(t *testing.T) {
 		t.Fatal(err)
 	}
 	answer := answerJSON(t, out)
-	if answer["status"] != "keeping" {
+	if answer["status"] != "ok" || productOf(t, answer, "nowcast")["status"] != "keeping" {
 		t.Fatalf("the older offer was not kept out: %v", answer)
 	}
-	if _, there := answer["snapshot"]; there {
+	if _, there := productOf(t, answer, "nowcast")["snapshot"]; there {
 		t.Errorf("the kept snapshot was presented as the new source's weather: %v", answer)
 	}
-	notes, _ := answer["notes"].([]any)
+	notes, _ := productOf(t, answer, "nowcast")["notes"].([]any)
 	if !containsNote(notes, "not from the cache you selected") {
-		t.Errorf("the answer did not name whose snapshot it kept: %v", answer["notes"])
+		t.Errorf("the answer did not name whose snapshot it kept: %v", answer)
 	}
 }
 
@@ -486,7 +486,7 @@ func TestSelfHostedSourceSurvivesNoNetworkAndSubstitutesNothing(t *testing.T) {
 	}
 	cache := servePublished(t, published(t), time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC))
 	dir := t.TempDir()
-	if answer := refresh(t, cache.address(), dir); answer["status"] != "refreshed" {
+	if answer := refresh(t, cache.address(), dir); !installedNowcast(t, answer) {
 		t.Fatalf("installing the fixture: %v", answer)
 	}
 
@@ -513,8 +513,10 @@ func selfHostedWithoutANetwork(t *testing.T, dir, hosted string) {
 	if answer["status"] != "failed" {
 		t.Fatalf("a refresh with no network answered %v, not failed", answer["status"])
 	}
-	if _, there := answer["snapshot"]; there {
-		t.Errorf("a refresh that reached nobody installed something: %v", answer)
+	for _, key := range []string{"nowcast", "longer-range"} {
+		if _, there := productOf(t, answer, key)["snapshot"]; there {
+			t.Errorf("a refresh that reached nobody installed a %s: %v", key, answer)
+		}
 	}
 
 	route, err := BuildTimedRoute([]byte(straightGPX), 1, 15, false)
@@ -560,7 +562,7 @@ func TestTheProviderAPIIsNotACache(t *testing.T) {
 	hosted := serveWitnessed(t, february,
 		time.Date(2026, 2, 15, 0, 5, 0, 0, time.UTC), "", "")
 	dir := t.TempDir()
-	if answer := refresh(t, hosted.address(), dir); answer["status"] != "refreshed" {
+	if answer := refresh(t, hosted.address(), dir); !installedNowcast(t, answer) {
 		t.Fatalf("installing from the hosted cache: %v", answer)
 	}
 	hostedHits := hosted.hits.Load()

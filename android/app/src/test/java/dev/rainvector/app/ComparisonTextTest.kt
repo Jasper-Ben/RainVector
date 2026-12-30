@@ -2,6 +2,7 @@
 package dev.rainvector.app
 
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -23,6 +24,7 @@ class ComparisonTextTest {
         coveredSeconds: Long = 300,
         totalSeconds: Long = 655,
         noEstimateReason: String? = null,
+        products: List<ProductInfo> = emptyList(),
     ) = Candidate(
         departure = departure,
         metrics = TripMetrics(
@@ -30,8 +32,37 @@ class ComparisonTextTest {
             peakMMPerHour = peak, coveredSeconds = if (complete) 655 else coveredSeconds, totalSeconds = totalSeconds,
             coveragePercent = coveragePercent, noEstimateReason = noEstimateReason,
         ),
-        timeline = emptyList(),
-        timelineTruncated = false,
+        products = products,
+    )
+
+    /** A product row as a trip answer states it: the nowcast spoke over
+     *  [nowcastSeconds] of the trip (all of it by default) and the model
+     *  installed itself over the rest — or nowhere, when installed is false. */
+    private fun pair(
+        nowcastSeconds: Long = 655,
+        modelSeconds: Long = 0,
+        modelInstalled: Boolean = true,
+        nowcastStale: Boolean = false,
+    ) = listOf(
+        ProductInfo("nowcast", stale = nowcastStale, intervalSeconds = 300, coveredSeconds = nowcastSeconds),
+        ProductInfo("longer-range", installed = modelInstalled, intervalSeconds = 3600,
+            coveredSeconds = modelSeconds),
+    )
+
+    private fun comparison(
+        covered: Int,
+        tested: Int,
+        recommendation: Candidate? = candidate("2026-12-13T06:05:00Z"),
+    ) = Comparison(
+        stamp = 1,
+        earliest = "2026-12-13T06:00:00Z", latest = "2026-12-13T06:20:00Z",
+        spacingSeconds = 300, travelSeconds = 655, travel = "speed",
+        covered = covered,
+        candidates = (0 until tested).map { candidate("2026-12-13T06:0${it}:00Z") },
+        recommendation = recommendation,
+        noRecommendationReason = null,
+        weather = ForecastWeather(products = pair(), reference = null, ageSeconds = 0, stale = false,
+            digest = null, provenance = emptyList()),
     )
 
     @Test
@@ -141,5 +172,144 @@ class ComparisonTextTest {
         )
         assertTrue(line, line.contains("no forecast"))
         assertFalse("silence is not dryness: $line", line.contains("dry"))
+    }
+
+    @Test
+    fun `a stretch says which product was asked about it`() {
+        val answered = stretchLine(
+            Stretch(
+                fromNanos = 900_000_000_000, toNanos = 1_860_000_000_000,
+                fromMetres = 1_000.0, toMetres = 2_732.0, state = "dry", rainMM = 0.0, peakMMPerHour = 0.0,
+                product = "longer-range",
+            ),
+        )
+        assertTrue("past the radar's horizon the model answered, and says so: $answered",
+            answered.contains("longer-range model answered"))
+
+        val silent = stretchLine(
+            Stretch(
+                fromNanos = 900_000_000_000, toNanos = 1_860_000_000_000,
+                fromMetres = 1_000.0, toMetres = 2_732.0, state = "unknown", rainMM = null, peakMMPerHour = null,
+                product = "longer-range",
+            ),
+        )
+        assertTrue("even a gap names whose silence it is: $silent",
+            silent.contains("longer-range model answered"))
+    }
+
+    // Issue #50 criterion 4: a row answered partly by the model must not
+    // read like a nowcast, and a row that could not be answered for lack of
+    // a model must not read like the model was asked and refused.
+    @Test
+    fun `a candidate row credits its minutes to the products that spoke`() {
+        val line = candidateLine(
+            candidate("2026-12-13T06:05:00Z", products = pair(nowcastSeconds = 655)),
+        )
+        assertTrue(line, line.contains("nowcast fresh"))
+        assertTrue("an installed model that spoke nothing of this trip is said unused: $line",
+            line.contains("longer-range model unused"))
+
+        val beyond = candidateLine(
+            candidate("2026-12-13T06:05:00Z", products = pair(nowcastSeconds = 600, modelSeconds = 55)),
+        )
+        assertTrue("both products spoke, each named: $beyond",
+            beyond.contains("nowcast fresh") && beyond.contains("longer-range model fresh"))
+
+        val missing = candidateLine(
+            candidate("2026-12-13T06:05:00Z", products = pair(modelInstalled = false)),
+        )
+        assertTrue("a machine with no model says the model is absent, not unused: $missing",
+            missing.contains("longer-range model absent"))
+
+        val aging = candidateLine(
+            candidate("2026-12-13T06:05:00Z", products = pair(nowcastStale = true)),
+        )
+        assertTrue("a stale product speaks as itself: $aging", aging.contains("nowcast stale"))
+    }
+
+    @Test
+    fun `the only covered candidate is not called the best of many`() {
+        val alone = recommendationLine(comparison(covered = 1, tested = 4))
+        assertTrue(alone, alone.contains("the only fully covered candidate of the 4 tested"))
+        assertFalse("one candidate is not a ranking: $alone", alone.contains("best of"))
+
+        val among = recommendationLine(comparison(covered = 2, tested = 4))
+        assertTrue(among, among.contains("best of the 2 fully covered candidates"))
+    }
+
+    @Test
+    fun `the sentence beside the recommendation never claims a ranking that did not happen`() {
+        val alone = rankingScopeNote(comparison(covered = 1, tested = 4))
+        assertTrue("the ineligible candidates are said to be ineligible, not beaten: $alone",
+            alone.contains("no complete trip to rank"))
+        assertFalse("one covered candidate is not 'best among' anything: $alone",
+            alone.contains("best among"))
+
+        val among = rankingScopeNote(comparison(covered = 2, tested = 4))
+        assertTrue(among, among.contains("best among the 4 departures tested"))
+    }
+
+    @Test
+    fun `a recommendation resting on both forecasts says so`() {
+        val mixed = mixedSourceNote(pair(nowcastSeconds = 600, modelSeconds = 55))
+        assertTrue("the note exists when both spoke: $mixed", mixed != null)
+        assertTrue("each product is credited with the minutes it answered: $mixed",
+            mixed!!.contains("nowcast answering 10 min") &&
+                mixed.contains("longer-range model answering 55 s"))
+        assertTrue("the coarse answers are said to stand for their whole span: $mixed",
+            mixed.contains("coarser than a minute speaks for its whole span"))
+        assertFalse("the note states no spacing it did not learn: $mixed",
+            mixed.contains("5 min"))
+
+        assertNull("a wholly-nowcast answer needs no such note", mixedSourceNote(pair()))
+        assertNull("and neither does one with no model installed",
+            mixedSourceNote(pair(modelInstalled = false)))
+    }
+
+    @Test
+    fun `the refresh line says what each product did`() {
+        val done = RefreshState.Done(
+            status = "partial", kind = null, message = null, notes = emptyList(),
+            products = listOf(
+                RefreshOutcome("nowcast", "refreshed", null, null, emptyList()),
+                RefreshOutcome("longer-range", "failed", "unavailable", null, emptyList()),
+            ),
+        )
+        val line = refreshLine(done)
+        assertTrue(line, line.contains("nowcast: newer forecast installed"))
+        assertTrue("one failure stands out and does not swallow the success: $line",
+            line.contains("longer-range model: failed — nothing answered"))
+        assertTrue("the aggregate verdict is there too: $line", line.startsWith("The cache answered"))
+    }
+
+    @Test
+    fun `a window with an hourly product warns beside the spacing field`() {
+        val withModel = SnapshotInfo(
+            installed = true, usable = true, notes = emptyList(),
+            products = listOf(
+                ProductInfo("nowcast", intervalSeconds = 300),
+                ProductInfo("longer-range", intervalSeconds = 3600),
+            ),
+        )
+        val note = coarseAnsweredNote(withModel, 5L)
+        assertTrue("the hourly limit is stated beside the 5-minute spacing: $note",
+            note != null && note.contains("hourly") && note.contains("weighed every 5 min"))
+
+        val radarOnly = SnapshotInfo(
+            installed = true, usable = true, notes = emptyList(),
+            products = listOf(ProductInfo("nowcast", intervalSeconds = 300)),
+        )
+        assertNull("a purely five-minute forecast needs no such warning", coarseAnsweredNote(radarOnly, 5L))
+
+        // The weighing named is the spacing chosen, never a product's own
+        // interval: with only the model installed, five-minute spacing is
+        // still five-minute spacing — answered against hourly totals.
+        val modelOnly = SnapshotInfo(
+            installed = true, usable = true, notes = emptyList(),
+            products = listOf(ProductInfo("longer-range", intervalSeconds = 3600)),
+        )
+        val coarse = coarseAnsweredNote(modelOnly, 5L)
+        assertTrue("the chosen spacing stands even with no radar: $coarse",
+            coarse != null && coarse.contains("weighed every 5 min") && !coarse.contains("weighed every 1 h"))
     }
 }

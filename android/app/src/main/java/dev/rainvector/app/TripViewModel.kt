@@ -25,8 +25,33 @@ import java.time.Instant
 sealed class RefreshState {
     data object Idle : RefreshState()
     data object Running : RefreshState()
-    data class Done(val status: String, val kind: String?, val message: String?, val notes: List<String>) : RefreshState()
+
+    /**
+     * One refresh's whole account: the aggregate verdict over every product
+     * the cache was asked for, and what each product itself did — refreshed,
+     * current, keeping, absent for an optional product the cache publishes
+     * nothing of, or failed with its own kind. A single product's failure
+     * never stands for the other's success, and one success never hides the
+     * other's failure (issue #50 criterion 2). [products] is empty only for
+     * an address-level failure, where no request went out at all.
+     */
+    data class Done(
+        val status: String,
+        val kind: String?,
+        val message: String?,
+        val notes: List<String>,
+        val products: List<RefreshOutcome> = emptyList(),
+    ) : RefreshState()
 }
+
+/** What one refresh attempt did for one product. */
+data class RefreshOutcome(
+    val product: String,
+    val status: String,
+    val kind: String?,
+    val message: String?,
+    val notes: List<String>,
+)
 
 /**
  * The source this device is allowed to contact — the one the traveler
@@ -129,23 +154,79 @@ data class SavedRouteInfo(
 
 data class SegmentInfo(val index: Long, val summary: String, val speedUsable: Boolean, val recordedUsable: Boolean)
 
+/**
+ * What this machine holds of the combined forecast: every product the build
+ * knows, each with its own record, age and freshness verdict — or its
+ * absence. There is no single "installed snapshot" any more: a cache may
+ * hold the nowcast and publish no model, and the panel says exactly that
+ * per product rather than blending the two into one verdict (issue #50
+ * criterion 1). [usable] is the machine's own verdict: installed weather
+ * that can no longer be read is named per product, never as if it were
+ * absent.
+ */
 data class SnapshotInfo(
     val installed: Boolean,
     val usable: Boolean,
+    val notes: List<String>,
+    val products: List<ProductInfo>,
+)
+
+/**
+ * One product as one answer describes it. Every fact here belongs to this
+ * product alone: its own reference time, its own freshness limit, its own
+ * interval and cell size — because the nowcast's fifteen minutes and five
+ * kilometres are not the model's five hours and two degrees, and quoting one
+ * for the other would claim a precision the forecast does not have
+ * (issue #48 criterion 5, issue #50 criterion 4).
+ *
+ * [coveredSeconds] and [measuredSeconds] appear only on an answer about a
+ * trip: the minutes of that trip this product spoke for. [absent] marks a
+ * product that is installed at a trip-answer level but named nothing on this
+ * particular trip; a product the cache never delivered says `installed:
+ * false` instead.
+ */
+data class ProductInfo(
+    val product: String,
+    val installed: Boolean = true,
+    val usable: Boolean = true,
+    val reference: String? = null,
+    val ageSeconds: Long? = null,
+    val stale: Boolean? = null,
+    val staleAfterSeconds: Long? = null,
+    val validFrom: String? = null,
+    val validTo: String? = null,
+    val measuredFrom: String? = null,
+    val measuredTo: String? = null,
+    val intervalSeconds: Long? = null,
+    val cellSize: List<Double>? = null,
+    val cellUnits: String? = null,
+    val coveredSeconds: Long? = null,
+    val digest: String? = null,
+    val base: String? = null,
+    val reason: String? = null,
+    val failure: String? = null,
+    val provenance: List<String> = emptyList(),
+) {
+    /** Whether this product spoke any minute of the trip being answered. */
+    val spoke: Boolean get() = installed && usable && (coveredSeconds ?: 0L) > 0L
+}
+
+/**
+ * The weather block an answer carries: the products it was built from with
+ * their own verdicts, under the aggregate headline the CLI states too — the
+ * newest reference, its age, and whether any minute that spoke for the trip
+ * leaned on weather past its limit. The aggregate `stale` is a warning to
+ * read the per-product ages, not a replacement for them (ADR 0014).
+ */
+data class ForecastWeather(
+    val products: List<ProductInfo>,
     val reference: String?,
     val ageSeconds: Long?,
-    val stale: Boolean?,
-    val validFrom: String?,
-    val validTo: String?,
-    val measuredFrom: String?,
-    val measuredTo: String?,
-    val provenance: List<String>,
-    // The digest names the payload the answer was read from, so an answer can
-    // be said to be the same weather as another one or not.
+    val stale: Boolean,
+    // The joined digests of the payloads the answer was read from, so an
+    // answer can be said to be the same weather as another one or not.
     val digest: String?,
-    val base: String?,
-    val reason: String?,
-    val staleAfterSeconds: Long?,
+    val provenance: List<String>,
 )
 
 /**
@@ -183,28 +264,47 @@ data class Stretch(
     val state: String,
     val rainMM: Double?,
     val peakMMPerHour: Double?,
-)
-
-/** One candidate departure and what the one snapshot said about its trip. */
-data class Candidate(
-    val departure: String,
-    val metrics: TripMetrics,
-    val timeline: List<Stretch>,
-    val timelineTruncated: Boolean,
+    // Which product answered these minutes — the nowcast or the longer-range
+    // model — so a traveler can see where one product's horizon ends and the
+    // other's hour begins (issue #50 criterion 4). Absent when the answer
+    // came from a single product the whole trip over.
+    val product: String? = null,
 )
 
 /**
- * One window compared against one snapshot. The snapshot sits on the
- * comparison and not on the candidates because it is what they have in
- * common: one reference time, one age, one provenance. `covered` counts the
- * candidates the ranking could choose among, which is how a traveler sees a
- * recommendation for what it is — the best of that many, not of every instant.
+ * One candidate departure and what the combined forecast said about its
+ * trip. [products] credits the trip's minutes per product, so a row can say
+ * whether it was answered wholly inside the radar's horizon or only because
+ * the model reached further (issue #50 criterion 4).
+ */
+data class Candidate(
+    val departure: String,
+    val metrics: TripMetrics,
+    val products: List<ProductInfo> = emptyList(),
+    val timeline: List<Stretch> = emptyList(),
+    val timelineTruncated: Boolean = false,
+)
+
+/**
+ * One window compared against one bound set of products at one answer time.
+ * The weather block sits on the comparison and not on the candidates because
+ * it is what they have in common: one snapshot set, one answer time, and no
+ * candidate able to move to newer weather between one row and the next
+ * (issue #50 criterion 5). `covered` counts the candidates the ranking
+ * could choose among, which is how a traveler sees a recommendation for
+ * what it is — the best of that many, not of every instant.
  */
 data class Comparison(
     // The comparison this row was rendered from, so a tap can name it (see
     // TripViewModel.inspectCandidate). Nothing on the wire states it: it is
     // the ViewModel's, stamped when the answer is published.
     val stamp: Long,
+    // The instant this comparison answered as of — the "now" its ranking
+    // and freshness verdicts were computed at, stamped by the ViewModel for
+    // the same reason as the stamp: a row opened later must be answered at
+    // the instant the list was, not whenever the traveler taps it (issue
+    // #50 criterion 5; GLOSSARY.md, Answer time).
+    val answerTime: String? = null,
     val earliest: String,
     val latest: String,
     val spacingSeconds: Long,
@@ -214,24 +314,21 @@ data class Comparison(
     val candidates: List<Candidate>,
     val recommendation: Candidate?,
     val noRecommendationReason: String?,
-    val snapshot: SnapshotInfo?,
+    val weather: ForecastWeather,
 )
 
 data class TripResult(
     val departure: String,
     val travel: String?,
     val metrics: TripMetrics,
+    val products: List<ProductInfo>,
     val timeline: List<Stretch>,
     val timelineTruncated: Boolean,
-    val reference: String?,
-    val ageSeconds: Long?,
-    val stale: Boolean,
-    val validFrom: String?,
-    val validTo: String?,
-    val measuredFrom: String?,
-    val measuredTo: String?,
-    val provenance: List<String>,
-    val digest: String?,
+    val weather: ForecastWeather,
+    // Set for a candidate row's timeline: this answer belongs to a frozen
+    // comparison and ages at its answer time, not with the open screen's
+    // clock (issue #50 criterion 5).
+    val fromComparison: Boolean = false,
 )
 
 class TripViewModel(
@@ -761,11 +858,76 @@ class TripViewModel(
                     request.put("user", it.user).put("password", it.password)
                 }
             }
+            // The shelf is read straight from disk for the retirement
+            // decision, with its own status-shaped request rather than this
+            // action's: a status answer names a directory and a source and
+            // nothing else, and any number of status reads can be in
+            // flight (a confirmation reloads, an opening reloads) — the
+            // verdict may not depend on which one last touched the shared
+            // screen (issue #50 criterion 5).
+            val statusRequest = JSONObject()
+                .put("dir", weatherDir)
+                .put("base", source.base)
+                .toString()
+            val held = runCatching { diskDigests(statusRequest) }.getOrNull()
             try {
-                val answer = JSONObject(backend.refreshFromCache(request.toString()))
-                val notes = answer.optJSONArray("notes").stringList()
-                val status = answer.optString("status")
-                val replaced = status == "refreshed"
+                // One binding call per product, not one call for both: a
+                // gomobile call already under way cannot be recalled, but
+                // the next one can still be declined — which is the whole
+                // difference between "the switch discards the answer" and
+                // "the switch also stops asking the source it left behind"
+                // (issue #50 criterion 1).
+                val outcomes = mutableListOf<RefreshOutcome>()
+                var status = "ok"
+                var kind: String? = null
+                var message: String? = null
+                var notes: List<String> = emptyList()
+                for (product in listOf("nowcast", "longer-range")) {
+                    if (_state.value.snapshotGeneration != weather) break
+                    val answer = JSONObject(
+                        backend.refreshFromCache(request.put("product", product).toString()),
+                    )
+                    outcomes += refreshOutcomes(answer).filter { it.product == product }
+                    if (outcomes.isEmpty()) {
+                        status = answer.optString("status")
+                        if (status == "failed") {
+                            // An address-level refusal: the cache turned
+                            // down the request itself, so the second
+                            // product would only ask the same closed door.
+                            kind = answer.optString("kind").ifEmpty { null }
+                            message = answer.optString("message").ifEmpty { null }
+                            notes = answer.optJSONArray("notes").stringList()
+                            break
+                        }
+                    }
+                }
+                if (kind == null && outcomes.isNotEmpty()) {
+                    val failed = outcomes.count { it.status == "failed" }
+                    status = when {
+                        failed == outcomes.size -> "failed"
+                        failed > 0 -> "partial"
+                        else -> "ok"
+                    }
+                }
+                // Newer weather arrived for at least one product — which is
+                // enough: a comparison was made against the weather that
+                // stood before, and no part of it survives being half-new.
+                val replaced = outcomes.any { it.status == "refreshed" }
+                // The shelf is re-read before the verdict is committed, so
+                // the quiet case retires in the same instant the answer
+                // appears: publishing Done first would re-arm the Refresh
+                // button in the window before the retirement and the
+                // generation bump land, and a second refresh started there
+                // would be killed by the first one's late bump.
+                // A refresh can change what this machine holds without any
+                // product calling it "refreshed": bytes already installed
+                // from one cache, offered again by another, arrive as
+                // "current" — yet the model that was absent from the answer
+                // now answers. Nothing newer was installed; something new
+                // began, and a comparison made without it is a comparison
+                // about different weather (issue #50 criterion 5).
+                val after = runCatching { diskDigests(statusRequest) }.getOrNull()
+                val quietlyChanged = !replaced && held != null && after != null && after != held
                 _state.update {
                     // A source switch while this refresh was in flight moved
                     // the weather generation: what the old source said is
@@ -774,22 +936,28 @@ class TripViewModel(
                     else it.copy(
                         refresh = RefreshState.Done(
                             status = status,
-                            kind = answer.optString("kind").ifEmpty { null },
-                            message = answer.optString("message").ifEmpty { null },
+                            kind = kind,
+                            message = message,
                             notes = notes,
+                            products = outcomes,
                         ),
-                        // A comparison belongs to the snapshot it was made
-                        // against (GLOSSARY.md, Forecast snapshot). Asking a
-                        // row of it what its trip is wet in would answer from
-                        // the forecast that has just replaced that snapshot,
-                        // so a refresh that installed a newer forecast
-                        // supersedes the comparison — and counts the snapshot
-                        // as changed, so a comparison still in flight against
-                        // the superseded snapshot cannot publish afterwards.
-                        // A refresh that found nothing newer changes no
-                        // answer at all, and supersedes no file being read.
-                        comparison = if (replaced) null else it.comparison,
-                        snapshotGeneration = if (replaced) it.snapshotGeneration + 1 else it.snapshotGeneration,
+                        // A comparison belongs to the forecast set it was
+                        // made against (GLOSSARY.md, Forecast snapshot).
+                        // Asking a row of it what its trip is wet in would
+                        // answer from the weather that has just replaced
+                        // that set — in part is enough: a window where only
+                        // the model's half got newer would rank its
+                        // candidates against a forecast that no longer
+                        // exists. So a refresh that installed newer weather
+                        // for any product supersedes the comparison — and
+                        // counts the weather as changed, so a comparison
+                        // still in flight against the superseded set cannot
+                        // publish afterwards. A refresh that found nothing
+                        // newer changes no answer at all, and supersedes no
+                        // file being read.
+                        comparison = if (replaced || quietlyChanged) null else it.comparison,
+                        snapshotGeneration =
+                            if (replaced || quietlyChanged) it.snapshotGeneration + 1 else it.snapshotGeneration,
                     )
                 }
                 refreshStatusNow()
@@ -800,6 +968,28 @@ class TripViewModel(
             }
         }
     }
+
+    /**
+     * The installed payloads a snapshot answer names, joined: an identity
+     * for the exact weather a comparison was answered from, independent of
+     * which cache a refresh happened to ask (issue #50 criterion 5).
+     */
+    /**
+     * The installed payloads this directory holds for the named source,
+     * read here and now rather than from whatever status answer happens to
+     * stand on screen (see [refresh]).
+     */
+    private fun diskDigests(statusRequest: String): String =
+        installedDigests(parseSnapshot(JSONObject(backend.snapshotStatus(statusRequest)))) ?: ""
+
+    private fun installedDigests(snapshot: SnapshotInfo?): String? =
+        snapshot?.products
+            ?.takeIf { it.isNotEmpty() }
+            // Only readable payloads answer: a record whose bytes broke
+            // contributes no weather, and its arrival or loss must read as
+            // the change of identity it is (mobile.installedSet.digests).
+            ?.filter { it.installed && it.usable }
+            ?.joinToString("+") { it.digest ?: "-" }
 
     /**
      * The timed route for the choice in force, built once and reused until
@@ -878,7 +1068,15 @@ class TripViewModel(
                     // Blank means now, resolved here: the binding takes only
                     // instants, never words (mobile.EvaluateTrip).
                     .put("departure", departure.ifBlank { Instant.now().toString() })
-                if (fromComparison != null) request.put("timeline", true)
+                if (fromComparison != null) {
+                    request.put("timeline", true)
+                    // A row is answered at the instant its comparison was
+                    // answered, not at tapping time: the same snapshots age
+                    // between the list and the tap, and an older verdict
+                    // about which product was too old would greet the
+                    // traveler from a fresh clock (issue #50 criterion 5).
+                    _state.value.comparison?.answerTime?.let { request.put("now", it) }
+                }
                 val answer = JSONObject(backend.evaluateTrip(request.toString()))
                 if (!answer.optBoolean("installed", true)) {
                     _state.update {
@@ -898,8 +1096,8 @@ class TripViewModel(
                     // whose comparison is gone, or whose answer came from a
                     // payload that comparison never described, is a click on
                     // an old screen rather than a fact about the trip.
-                    val fromAnotherForecast = it.comparison?.snapshot?.digest != null &&
-                        result.digest != null && it.comparison.snapshot.digest != result.digest
+                    val fromAnotherForecast = it.comparison?.weather?.digest != null &&
+                        result.weather.digest != null && it.comparison.weather.digest != result.weather.digest
                     when {
                         superseded(it) -> it
                         fromComparison != null && fromAnotherForecast -> it.copy(
@@ -907,7 +1105,11 @@ class TripViewModel(
                                 "Compare the window again.",
                         )
 
-                        else -> it.copy(result = result, timedRoute = timed, error = null)
+                        else -> it.copy(
+                            result = result.copy(fromComparison = fromComparison != null),
+                            timedRoute = timed,
+                            error = null,
+                        )
                     }
                 }
             } catch (e: Exception) {
@@ -949,6 +1151,12 @@ class TripViewModel(
                     .put("earliest", current.earliest.ifBlank { now })
                     .put("latest", current.latest.ifBlank { now })
                     .put("spacingSeconds", current.spacingMinutes * 60L)
+                    // The answer instant travels with the window: the rows
+                    // a tap inspects later are re-answered at this very
+                    // instant, and the ranking must be the one those verdicts
+                    // were computed beside — not the binding's own reading of
+                    // a clock a heartbeat later (issue #50 criterion 5).
+                    .put("now", now)
                     .toString()
                 val answer = JSONObject(backend.compareDepartures(request))
                 if (!answer.optBoolean("installed", true)) {
@@ -963,7 +1171,10 @@ class TripViewModel(
                 _state.update {
                     if (superseded(it)) it
                     else it.copy(
-                        comparison = comparisonOf(answer).copy(stamp = stamps.incrementAndGet()),
+                        comparison = comparisonOf(answer).copy(
+                            stamp = stamps.incrementAndGet(),
+                            answerTime = now,
+                        ),
                         timedRoute = timed,
                         error = null,
                     )
@@ -1186,21 +1397,75 @@ fun savedRouteOf(record: JSONObject) = SavedRouteInfo(
     summary = record.optString("summary"),
 )
 
-fun parseSnapshot(answer: JSONObject): SnapshotInfo = SnapshotInfo(
-    installed = answer.optBoolean("installed", false),
-    usable = answer.optBoolean("usable", true),
+fun parseSnapshot(answer: JSONObject): SnapshotInfo {
+    val products = productsOf(answer)
+    return SnapshotInfo(
+        installed = answer.optBoolean("installed", products.any { it.installed }),
+        // "Unreadable" is a product's property, not the directory's: the
+        // panel shows each product's own verdict; this aggregate only says
+        // whether anything installed is broken.
+        usable = products.filter { it.installed }.all { it.usable },
+        notes = answer.optJSONArray("notes").stringList(),
+        products = products,
+    )
+}
+
+/** One refresh answer's per-product outcomes; empty for an address-level
+ *  failure, where the refusal came before any product was asked. */
+fun refreshOutcomes(answer: JSONObject): List<RefreshOutcome> =
+    answer.optJSONArray("products").let { list ->
+        if (list == null) emptyList() else (0 until list.length()).map { index ->
+            val one = list.getJSONObject(index)
+            RefreshOutcome(
+                product = one.optString("product"),
+                status = one.optString("status"),
+                kind = one.optStringOrNull("kind"),
+                message = one.optStringOrNull("message"),
+                notes = one.optJSONArray("notes").stringList(),
+            )
+        }
+    }
+
+/** One product's block, as a status, trip or comparison answer states it. */
+fun productOf(one: JSONObject): ProductInfo = ProductInfo(
+    product = one.optString("product"),
+    installed = one.optBoolean("installed", false),
+    usable = one.optBoolean("usable", true),
+    reference = one.optStringOrNull("reference"),
+    ageSeconds = one.optLongOrNull("ageSeconds"),
+    stale = one.optBooleanOrNull("stale"),
+    staleAfterSeconds = one.optLongOrNull("staleAfterSeconds"),
+    validFrom = one.optStringOrNull("validFrom"),
+    validTo = one.optStringOrNull("validTo"),
+    measuredFrom = one.optStringOrNull("measuredFrom"),
+    measuredTo = one.optStringOrNull("measuredTo"),
+    intervalSeconds = one.optLongOrNull("intervalSeconds"),
+    cellSize = one.optJSONArray("cellSize")?.let { list ->
+        if (list.length() < 2) null else listOf(list.optDouble(0), list.optDouble(1))
+    },
+    cellUnits = one.optStringOrNull("cellUnits"),
+    coveredSeconds = one.optLongOrNull("coveredSeconds"),
+    digest = one.optStringOrNull("digest"),
+    base = one.optStringOrNull("base"),
+    reason = one.optStringOrNull("reason"),
+    failure = one.optStringOrNull("failure"),
+    provenance = one.optJSONArray("provenance").stringList(),
+)
+
+fun productsOf(answer: JSONObject): List<ProductInfo> =
+    answer.optJSONArray("products").let { list ->
+        if (list == null) emptyList() else (0 until list.length()).map { index -> productOf(list.getJSONObject(index)) }
+    }
+
+/** The weather block of a trip or comparison answer: the products, under
+ *  the aggregate headline the binding states beside them. */
+fun weatherOf(answer: JSONObject): ForecastWeather = ForecastWeather(
+    products = productsOf(answer),
     reference = answer.optStringOrNull("reference"),
     ageSeconds = answer.optLongOrNull("ageSeconds"),
-    stale = answer.optBooleanOrNull("stale"),
-    validFrom = answer.optStringOrNull("validFrom"),
-    validTo = answer.optStringOrNull("validTo"),
-    measuredFrom = answer.optStringOrNull("measuredFrom"),
-    measuredTo = answer.optStringOrNull("measuredTo"),
-    provenance = answer.optJSONArray("provenance").stringList(),
+    stale = answer.optBoolean("stale", false),
     digest = answer.optStringOrNull("digest"),
-    base = answer.optStringOrNull("base"),
-    reason = answer.optStringOrNull("reason"),
-    staleAfterSeconds = answer.optLongOrNull("staleAfterSeconds"),
+    provenance = answer.optJSONArray("provenance").stringList(),
 )
 
 fun metricsOf(answer: JSONObject) = TripMetrics(
@@ -1218,6 +1483,7 @@ fun metricsOf(answer: JSONObject) = TripMetrics(
 fun candidateOf(answer: JSONObject) = Candidate(
     departure = answer.optString("departure"),
     metrics = metricsOf(answer),
+    products = productsOf(answer),
     timeline = answer.optJSONArray("timeline").stretches(),
     timelineTruncated = answer.optBoolean("timelineTruncated", false),
 )
@@ -1233,24 +1499,17 @@ fun comparisonOf(answer: JSONObject) = Comparison(
     candidates = answer.optJSONArray("candidates").candidateList(),
     recommendation = answer.optJSONObject("recommendation")?.let { candidateOf(it) },
     noRecommendationReason = answer.optStringOrNull("noRecommendationReason"),
-    snapshot = parseSnapshot(answer),
+    weather = weatherOf(answer),
 )
 
 fun parseResult(answer: JSONObject): TripResult = TripResult(
     departure = answer.optString("departure"),
     travel = answer.optStringOrNull("travel"),
     metrics = metricsOf(answer),
+    products = productsOf(answer),
     timeline = answer.optJSONArray("timeline").stretches(),
     timelineTruncated = answer.optBoolean("timelineTruncated", false),
-    reference = answer.optStringOrNull("reference"),
-    ageSeconds = answer.optLongOrNull("ageSeconds"),
-    stale = answer.optBoolean("stale"),
-    validFrom = answer.optStringOrNull("validFrom"),
-    validTo = answer.optStringOrNull("validTo"),
-    measuredFrom = answer.optStringOrNull("measuredFrom"),
-    measuredTo = answer.optStringOrNull("measuredTo"),
-    provenance = answer.optJSONArray("provenance").stringList(),
-    digest = answer.optStringOrNull("digest"),
+    weather = weatherOf(answer),
 )
 
 private fun JSONArray?.candidateList(): List<Candidate> =
@@ -1267,6 +1526,7 @@ private fun JSONArray?.stretches(): List<Stretch> =
             state = one.optString("state"),
             rainMM = one.optDoubleOrNull("rainMM"),
             peakMMPerHour = one.optDoubleOrNull("peakMMPerHour"),
+            product = one.optStringOrNull("product"),
         )
     }
 

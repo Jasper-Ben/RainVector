@@ -17,10 +17,10 @@ func TestRefreshFromCacheInstallsThePublishedForecast(t *testing.T) {
 	dir := t.TempDir()
 
 	answer := refresh(t, cache.address(), dir)
-	if answer["status"] != "refreshed" {
+	if !installedNowcast(t, answer) {
 		t.Fatalf("the first refresh answered %v, not refreshed", answer["status"])
 	}
-	snapshot, _ := answer["snapshot"].(map[string]any)
+	snapshot, _ := productOf(t, answer, "nowcast")["snapshot"].(map[string]any)
 	if snapshot == nil {
 		t.Fatalf("a refreshed answer names no snapshot: %v", answer)
 	}
@@ -38,8 +38,8 @@ func TestRefreshFromCacheInstallsThePublishedForecast(t *testing.T) {
 	// snapshot's age is a property of the weather, not of when it was last
 	// asked about.
 	second := refresh(t, cache.address(), dir)
-	if second["status"] != "current" {
-		t.Fatalf("asking a cache with nothing new answered %v, not current", second["status"])
+	if second["status"] != "ok" || productOf(t, second, "nowcast")["status"] != "current" {
+		t.Fatalf("asking a cache with nothing new answered %v", second)
 	}
 
 	// A cache that stops answering fails the refresh and changes nothing.
@@ -49,7 +49,7 @@ func TestRefreshFromCacheInstallsThePublishedForecast(t *testing.T) {
 	if kind != "unavailable" {
 		t.Errorf("a silent cache failed as %q, not unavailable", kind)
 	}
-	installed, _ := failed["installed"].(map[string]any)
+	installed, _ := productOf(t, failed, "nowcast")["installed"].(map[string]any)
 	if installed == nil || installed["reference"] != referenceTime {
 		t.Errorf("a failed refresh did not say what it left in place: %v", failed)
 	}
@@ -90,7 +90,7 @@ func TestSnapshotStatusReportsAgeProvenanceAndSpans(t *testing.T) {
 	refresh(t, cache.address(), dir)
 
 	out, err = SnapshotStatus(requestJSON(t, map[string]any{
-		"dir": dir, "base": cache.address(), "now": "2026-12-13T06:30:00Z", "staleAfterSeconds": 900,
+		"dir": dir, "base": cache.address(), "now": "2026-12-13T06:30:00Z",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -99,26 +99,27 @@ func TestSnapshotStatusReportsAgeProvenanceAndSpans(t *testing.T) {
 	if answer["installed"] != true {
 		t.Fatalf("after a refresh the directory reports nothing installed: %v", answer)
 	}
-	if answer["reference"] != referenceTime {
-		t.Errorf("reference=%v, want %s", answer["reference"], referenceTime)
+	held := productOf(t, answer, "nowcast")
+	if held["reference"] != referenceTime {
+		t.Errorf("reference=%v, want %s", held["reference"], referenceTime)
 	}
-	if answer["ageSeconds"] != float64(30*60) {
-		t.Errorf("an answer given 30 minutes after the reference reads age %v", answer["ageSeconds"])
+	if held["ageSeconds"] != float64(30*60) {
+		t.Errorf("an answer given 30 minutes after the reference reads age %v", held["ageSeconds"])
 	}
-	if answer["stale"] != true {
-		t.Errorf("30 minutes old past a 15 minute limit is not stale: %v", answer)
+	if held["staleAfterSeconds"] != float64(900) || held["stale"] != true {
+		t.Errorf("30 minutes old past the nowcast's own 15 minute limit: %v", held)
 	}
-	if answer["validFrom"] != "2026-12-13T06:00:00Z" || answer["validTo"] != "2026-12-13T08:00:00Z" {
-		t.Errorf("the predicted span reads %v..%v", answer["validFrom"], answer["validTo"])
+	if held["validFrom"] != "2026-12-13T06:00:00Z" || held["validTo"] != "2026-12-13T08:00:00Z" {
+		t.Errorf("the predicted span reads %v..%v", held["validFrom"], held["validTo"])
 	}
-	if answer["measuredFrom"] != "2026-12-13T05:55:00Z" || answer["measuredFrom"] == answer["validFrom"] {
-		t.Errorf("the measured span is not stated apart from the predicted one: %v..%v", answer["measuredFrom"], answer["measuredTo"])
+	if held["measuredFrom"] != "2026-12-13T05:55:00Z" || held["measuredFrom"] == held["validFrom"] {
+		t.Errorf("the measured span is not stated apart from the predicted one: %v..%v", held["measuredFrom"], held["measuredTo"])
 	}
-	provenance, _ := answer["provenance"].([]any)
+	provenance, _ := held["provenance"].([]any)
 	if len(provenance) == 0 {
-		t.Fatalf("the snapshot credits nothing: %v", answer)
+		t.Fatalf("the snapshot credits nothing: %v", held)
 	}
-	if base, _ := answer["base"].(string); !strings.HasPrefix(base, "https://127.0.0.1") {
+	if base, _ := held["base"].(string); !strings.HasPrefix(base, "https://127.0.0.1") {
 		t.Errorf("the answer does not say which cache this came from: %q", base)
 	}
 }
