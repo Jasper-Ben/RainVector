@@ -253,12 +253,12 @@ type probe struct {
 // domain mask excludes are read as surely as the middle it covers. The cell
 // centres come from the grid itself, the same arithmetic the sampler inverts.
 func probesOf(opened *snapshot.Snapshot) []probe {
-	geometry, projection := opened.Weather().Geometry, opened.Projection()
+	placement := opened.Placement()
+	rows, columns := placement.Extent()
 	probes := make([]probe, 0, 9)
-	for _, row := range lattice(geometry.Rows) {
-		for _, column := range lattice(geometry.Columns) {
-			east, north := geometry.CellCenter(row, column)
-			latitude, longitude := projection.Inverse(east, north)
+	for _, row := range lattice(rows) {
+		for _, column := range lattice(columns) {
+			latitude, longitude := placement.Centre(float64(row), float64(column))
 			probes = append(probes, probe{
 				row: row, column: column,
 				position: forecast.Coordinate{Latitude: latitude, Longitude: longitude},

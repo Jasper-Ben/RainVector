@@ -25,9 +25,7 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
 	"github.com/Jasper-Ben/RainVector/internal/fsutil"
 	"github.com/Jasper-Ben/RainVector/internal/route"
-	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 	"github.com/Jasper-Ben/RainVector/internal/version"
-	"github.com/Jasper-Ben/RainVector/internal/weather"
 )
 
 // routeFlags locate the path a command times and evaluates. Which segment of
@@ -153,67 +151,10 @@ func (flags evaluationFlags) options(answer time.Time) (forecast.Options, error)
 	}, nil
 }
 
-// snapshotFlags name the one forecast a command evaluates. Nothing here fetches
-// anything: the payload is already on this machine, placed there by an explicit
-// refresh from a cache (issues #26 and #9) or written by the publisher. Offline
-// evaluation has this one input: the provider's HDF5 pair is what a refresh
-// reads on its way in, never something a trip re-pairs on every open
-// (ADR 0005: one snapshot reader).
-type snapshotFlags struct {
-	Snapshot string `type:"existingfile" help:"An installed snapshot payload (rainvector-snapshot-v1); refresh names the file it installed."`
-}
-
-// decoded is a forecast read once and then only sampled. Every candidate of a
-// comparison reads this one object, so a refresh cannot move the basis of
-// comparison partway through (DESIGN.md 6.4). Decoding leaves no file handle
-// behind, so it is weather in memory and nothing that needs releasing.
-type decoded struct {
-	grid   *weather.Grid
-	digest string
-}
-
-// open decodes the installed snapshot the flag names. The payload's own
-// checks protect its structure and samples, but only its digest-addressed
-// name can tell us it hasn't been replaced by another valid snapshot
-// (issue #9, ADR 0005).
-func (flags snapshotFlags) open() (*decoded, error) {
-	if flags.Snapshot == "" {
-		return nil, errors.New("name a snapshot: --snapshot with a file refresh or rainvector-cache publish installed")
-	}
-	payload, err := fsutil.ReadLimited(flags.Snapshot, snapshot.MaxPayloadBytes)
-	if err != nil {
-		return nil, err
-	}
-	digest := snapshot.PayloadDigest(payload)
-	name := filepath.Base(flags.Snapshot)
-	if stated, named := snapshot.PayloadNameDigest(name); named && digest != stated {
-		return nil, fmt.Errorf("%s: snapshot digest mismatch: file hashes to %s, name says %s", name, digest, stated)
-	}
-	opened, err := snapshot.Open(payload)
-	if err != nil {
-		return nil, err
-	}
-	return &decoded{grid: opened.Weather(), digest: digest}, nil
-}
-
-func (s *decoded) printDigest(out io.Writer) {
-	fmt.Fprintf(out, "digest=%s\n", s.digest)
-}
-
-// details is what the snapshot says about its own make-up, which the answer
-// prints beside the age rather than inside the metrics. A trip that runs past
-// ValidTo is not dry out there, it is uncovered, and the Measured span is the
-// one the product fills with rain already fallen rather than rain to come
-// (knmi.StepInterval) — a different claim about those minutes, so the answer
-// names both spans instead of letting one describe the whole snapshot
-// (GLOSSARY "Coverage"). The predicted span starts at the reference time and
-// not at the first step for that same reason.
-func (s *decoded) details() forecast.ProductDetails { return s.grid.Details() }
-
 type tripCmd struct {
 	routeFlags
 	evaluationFlags
-	snapshotFlags
+	installedFlags
 
 	Depart string `default:"now" help:"Departure time as RFC 3339, or now."`
 }
@@ -233,12 +174,12 @@ func (cmd *tripCmd) Run(host runContext) error {
 	if err != nil {
 		return err
 	}
-	snap, err := cmd.snapshotFlags.open()
+	set, err := cmd.installedFlags.open()
 	if err != nil {
 		return err
 	}
-
-	result, err := forecast.Evaluate(context.Background(), timed.route, departure, snap.grid, options)
+	result, err := forecast.Evaluate(context.Background(), timed.route, departure,
+		set.products.ForAnswer(options.Now), options)
 	if err != nil {
 		return err
 	}
@@ -256,13 +197,26 @@ func (cmd *tripCmd) Run(host runContext) error {
 		fmt.Fprintf(stdout, "rain=%.2fmm wet=%s peak=%.1fmm/h\ncoverage=%.1f%% covered=%s total=%s partial: every metric describes the covered portion only\n",
 			result.RainMM, result.WetDuration, result.PeakRateMMPerHour, coverage, result.CoveredDuration, result.TotalDuration)
 	}
-	fmt.Fprintf(stdout, "forecast reference=%s age=%s\n", formatTime(result.ReferenceTime), result.ForecastAge)
-	snap.printDigest(stdout)
-	details := snap.details()
-	fmt.Fprintf(stdout, "valid=%s..%s\n", formatTime(details.ValidFrom), formatTime(details.ValidTo))
-	fmt.Fprintf(stdout, "measured=%s..%s\n", formatTime(details.MeasuredFrom), formatTime(details.MeasuredTo))
-	for _, line := range result.Provenance {
-		fmt.Fprintf(stdout, "  %s\n", line)
+	// The aggregate verdict beside the age: with one product it is that
+	// product's own verdict, and with two it names which of them went past its
+	// own bound, because an answer whose newest weather is fresh can still be
+	// leaning on a forecast nobody would trust on its own (#49 criterion 5).
+	fmt.Fprintf(stdout, "forecast reference=%s age=%s %s\n",
+		formatTime(result.ReferenceTime), result.ForecastAge, staleness(result.Products, true))
+	set.printNotes(stdout)
+	if len(result.Products) > 1 {
+		// More than one product answered, so the headline is an aggregate and the
+		// account of who spoke for which minutes has to follow it. Under one
+		// product the headline already carries every figure the blocks would say.
+		printProducts(stdout, result.Products, set)
+	} else if only := set.only(); only != nil {
+		only.printDigest(stdout)
+		details := only.details()
+		fmt.Fprintf(stdout, "valid=%s..%s\n", formatTime(details.ValidFrom), formatTime(details.ValidTo))
+		fmt.Fprintf(stdout, "measured=%s..%s\n", formatTime(details.MeasuredFrom), formatTime(details.MeasuredTo))
+		for _, line := range result.Provenance {
+			fmt.Fprintf(stdout, "  %s\n", line)
+		}
 	}
 	return nil
 }

@@ -26,21 +26,35 @@ import (
 // The ways a refresh can fail, and every one of them leaves the client holding
 // what it already had. They are distinguished because the answer to "why could I
 // not refresh?" reaches the user differently, and the fix differs just as much:
-// nothing to do (ErrNotModified), nothing at the other end (ErrUnavailable), a
-// host that cannot even be found (ErrUnknownHost), a connection whose TLS does
-// not check out (ErrUntrusted), a front door that was not opened for this client
-// (ErrUnauthorized), a cache this client cannot read (ErrIncompatible), and a
-// cache whose bytes are not what it said (ErrDigest, ErrTooLarge).
+// nothing to do (ErrNotModified), nothing at that address (ErrMissing), nothing at
+// the other end (ErrUnavailable), a host that cannot even be found
+// (ErrUnknownHost), a connection whose TLS does not check out (ErrUntrusted), a
+// front door that was not opened for this client (ErrUnauthorized), a cache this
+// client cannot read (ErrIncompatible), and a cache whose bytes are not what it
+// said (ErrDigest, ErrTooLarge).
 // (DESIGN.md 4.3.1, issue #1 story 35.)
 var (
-	ErrNotModified  = errors.New("the cache has nothing new")
-	ErrUnavailable  = errors.New("the cache could not serve it")
-	ErrIncompatible = errors.New("the cache speaks something this client cannot read")
-	ErrTooLarge     = errors.New("the response is larger than a client may hold")
-	ErrDigest       = errors.New("the bytes are not the bytes that were promised")
-	ErrUnknownHost  = errors.New("the cache's host could not be found")
-	ErrUntrusted    = errors.New("the cache's TLS was not accepted")
-	ErrUnauthorized = errors.New("the cache refused the credentials offered to it")
+	ErrNotModified = errors.New("the cache has nothing new")
+	ErrUnavailable = errors.New("the cache could not serve it")
+	// ErrMissing says nothing lives at one address. It is not the same answer as
+	// ErrUnavailable: a cache that publishes one weather product and not another
+	// says "there is nothing here" about the second in the same breath as it serves
+	// the first, and a caller asking after several products has to be able to tell a
+	// cache with nothing to offer from one that failed to offer it
+	// (issue #49 criterion 3).
+	ErrMissing = errors.New("the cache publishes nothing at that address")
+	// ErrBrokenPromise says a manifest named an object this cache does not have.
+	// It is ErrMissing arriving behind a promise, which is a different fact: the
+	// cache advertised a forecast and cannot deliver the bytes it digested, so no
+	// product — optional or not — may read this as "nothing is offered here" and
+	// carry on as though the answer had been honest (docs/protocol.md: HTTP rules).
+	ErrBrokenPromise = errors.New("the manifest names an object the cache does not have")
+	ErrIncompatible  = errors.New("the cache speaks something this client cannot read")
+	ErrTooLarge      = errors.New("the response is larger than a client may hold")
+	ErrDigest        = errors.New("the bytes are not the bytes that were promised")
+	ErrUnknownHost   = errors.New("the cache's host could not be found")
+	ErrUntrusted     = errors.New("the cache's TLS was not accepted")
+	ErrUnauthorized  = errors.New("the cache refused the credentials offered to it")
 )
 
 // maxDocumentBytes bounds one JSON document. A catalog or manifest is names,
@@ -283,6 +297,8 @@ func (c *Client) status(response *http.Response, address *url.URL) error {
 		}
 		return fmt.Errorf("protocol: %s answered %d and no credential is configured for it: %w",
 			address.Path, response.StatusCode, ErrUnauthorized)
+	case response.StatusCode == http.StatusNotFound, response.StatusCode == http.StatusGone:
+		return fmt.Errorf("protocol: %s answered %d: %w", address.Path, response.StatusCode, ErrMissing)
 	case response.StatusCode >= 400:
 		return fmt.Errorf("protocol: %s answered %d: %w", address.Path, response.StatusCode, ErrUnavailable)
 	default:

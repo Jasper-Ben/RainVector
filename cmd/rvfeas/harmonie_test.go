@@ -2,9 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
+	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
 // The contract fixtures under testdata/knmi/harmonie are compared with the live
@@ -114,5 +119,114 @@ func TestRefusingToCompareAContractWithItself(t *testing.T) {
 	}
 	if samePath(path, filepath.Join(dir, "other.json")) {
 		t.Error("two different files in one directory were taken for the same one")
+	}
+}
+
+// TestThePinnedLongerRangeProductIsWhatTheFilesPublish is the ticket's other half
+// of proof: the numbers the repository publishes its longer-range product with —
+// the corner, the cell size, the extent, the hours, the dataset and its version —
+// are the numbers the committed contract records measured out of real KNMI files,
+// not numbers that were typed in once and never revisited. A KNMI regrid would
+// break this test rather than a customer's forecast.
+func TestThePinnedLongerRangeProductIsWhatTheFilesPublish(t *testing.T) {
+	names := []string{
+		"uwcw-ha-det-nl-2km_20261227T06_total-precipitation-accumulation-01h-gl.harmonie.json",
+		"uwcw-ha-det-nl-2km_20261228T09_total-precipitation-accumulation-01h-gl.harmonie.json",
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "knmi", "harmonie", name))
+			if err != nil {
+				t.Fatalf("read the committed contract: %v", err)
+			}
+			contract := &harmonieContract{}
+			if err := json.Unmarshal(raw, contract); err != nil {
+				t.Fatalf("parse the committed contract: %v", err)
+			}
+			// The record's provider is the organization's name as the files and
+			// the catalogue spell it; the region a payload is filed under carries
+			// the lowercase key the store builds paths from
+			// (state/latest/<provider>/<region>.json). Two spellings of one
+			// provider, so each is compared with its own kind.
+			if contract.File.Source.Provider != knmi.Provider {
+				t.Errorf("the file's own record names its provider %q, and this reader states %q",
+					contract.File.Source.Provider, knmi.Provider)
+			}
+			if contract.File.Source.Dataset != knmi.LongerRangeDataset ||
+				contract.File.Source.DatasetVersion != knmi.LongerRangeVersion ||
+				snapshot.RegionKNMILongerRange.Dataset != knmi.LongerRangeDataset ||
+				snapshot.RegionKNMILongerRange.DatasetVersion != knmi.LongerRangeVersion {
+				t.Errorf("the file's own record names %s %s, and the product is published as %s/%s %s",
+					contract.File.Source.Dataset, contract.File.Source.DatasetVersion,
+					knmi.LongerRangeDataset, knmi.LongerRangeVersion, snapshot.RegionKNMILongerRange.DatasetVersion)
+			}
+
+			domain := snapshot.KNMILongerRangeDomain
+			if domain.Grid.Rows != contract.Grid.Rows || domain.Grid.Columns != contract.Grid.Columns {
+				t.Errorf("the pinned grid is %d by %d cells, the file's is %d by %d",
+					domain.Grid.Rows, domain.Grid.Columns, contract.Grid.Rows, contract.Grid.Columns)
+			}
+			// The record states cell centres; a payload states the corner of the
+			// first cell, half a step back from it.
+			if got, want := domain.Grid.XOffset, contract.Grid.Longitude.First-contract.Grid.Longitude.Step/2; math.Abs(got-want) > domain.SizeTolerance {
+				t.Errorf("the pinned western corner is %g degrees, the file's first centre less half a step is %g", got, want)
+			}
+			if got, want := domain.Grid.YOffset, contract.Grid.Latitude.First-contract.Grid.Latitude.Step/2; math.Abs(got-want) > domain.SizeTolerance {
+				t.Errorf("the pinned southern corner is %g degrees, the file's first centre less half a step is %g", got, want)
+			}
+			if math.Abs(domain.Grid.XSize-contract.Grid.Longitude.Step) > domain.SizeTolerance {
+				t.Errorf("the pinned east-west step is %g degrees, the file's is %g",
+					domain.Grid.XSize, contract.Grid.Longitude.Step)
+			}
+			if math.Abs(domain.Grid.YSize-contract.Grid.Latitude.Step) > domain.SizeTolerance {
+				t.Errorf("the pinned north-south step is %g degrees, the file's is %g",
+					domain.Grid.YSize, contract.Grid.Latitude.Step)
+			}
+			if domain.Grid.Units != "degrees_east,degrees_north" {
+				t.Errorf("the pinned grid names its axes %q, while the file names them %q and %q",
+					domain.Grid.Units, contract.Grid.Longitude.Units, contract.Grid.Latitude.Units)
+			}
+
+			from, err := time.Parse(time.RFC3339, contract.Steps[0].CoversFrom)
+			if err != nil {
+				t.Fatalf("the record's first step: %v", err)
+			}
+			if !from.Equal(contract.ReferenceTime) {
+				t.Errorf("the first hour starts at %s, while the run is from %s", from.UTC(), contract.ReferenceTime.UTC())
+			}
+			to, err := time.Parse(time.RFC3339, contract.Steps[len(contract.Steps)-1].CoversTo)
+			if err != nil {
+				t.Fatalf("the record's last step: %v", err)
+			}
+			if horizon := to.Sub(contract.ReferenceTime); horizon != domain.Horizon {
+				t.Errorf("the run reaches %v from its reference time, the pinned horizon is %v", horizon, domain.Horizon)
+			}
+			// The hours are contiguous and each one is the interval the product
+			// states, so their count follows from the horizon: this product's
+			// first hour is already forecast, unlike the nowcast's, which measures
+			// the minutes before its reference time and so publishes one step more
+			// than its horizon holds intervals.
+			if steps := int64(len(contract.Steps)); steps*int64(domain.Interval) != int64(domain.Horizon) {
+				t.Errorf("%d hours at %v apart is %v, while the pinned horizon is %v",
+					steps, domain.Interval, time.Duration(steps)*domain.Interval, domain.Horizon)
+			}
+			for index, step := range contract.Steps {
+				from, err := time.Parse(time.RFC3339, step.CoversFrom)
+				if err != nil {
+					t.Fatalf("step %d of the record: %v", index, err)
+				}
+				to, err := time.Parse(time.RFC3339, step.CoversTo)
+				if err != nil {
+					t.Fatalf("step %d of the record: %v", index, err)
+				}
+				if span := to.Sub(from); span != domain.Interval {
+					t.Errorf("step %d of the record covers %v, the pinned interval is %v", index, span, domain.Interval)
+				}
+				if want := contract.ReferenceTime.Add(time.Duration(index) * domain.Interval); !from.Equal(want) {
+					t.Errorf("step %d of the record begins at %s, %s after the run's %s",
+						index, from.UTC(), from.Sub(contract.ReferenceTime), contract.ReferenceTime.UTC())
+				}
+			}
+		})
 	}
 }

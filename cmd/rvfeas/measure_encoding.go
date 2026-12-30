@@ -281,7 +281,7 @@ func measureSnapshot(product *knmi.File, masked *knmi.MaskedForecast, directory 
 		return err
 	}
 	geometry := &product.Geometry
-	latitude, longitude := opened.Projection().Inverse(geometry.CellCenter(geometry.Rows/2, geometry.Columns/2))
+	latitude, longitude := opened.Placement().Centre(float64(geometry.Rows/2), float64(geometry.Columns/2))
 	if _, err := opened.At(positionAt(latitude, longitude), product.ReferenceTime.Add(time.Minute)); err != nil {
 		return err
 	}

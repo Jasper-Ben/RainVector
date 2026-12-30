@@ -33,16 +33,6 @@ type Forecast struct {
 	Provenance    Provenance
 }
 
-// RegionKNMI is the one region v1 distributes: the whole Netherlands radar
-// composite and its full horizon, fetched the same way for a route through
-// Maastricht as through Den Helder, so that a download cannot reveal a trip.
-var RegionKNMI = Region{
-	Provider:       "knmi",
-	Dataset:        knmi.RadarForecastDataset,
-	DatasetVersion: knmi.RadarForecastVersion,
-	ID:             "nl",
-}
-
 // KNMI describes a verified nowcast and the accumulation that supplies its
 // domain mask as a snapshot. It is the publisher's and the direct client's
 // single normalization step: cache ingestion and a laptop refresh encode the
@@ -373,17 +363,6 @@ func checkGrid(grid *Grid) error {
 	return checkPlacement(grid)
 }
 
-// The placement fields say where a cell stands, and only one combination of
-// them has ever been checked against PROJ. A snapshot naming another would
-// describe a grid no reader here can place, so both the writer and the reader
-// refuse it instead of sampling an invented map (DESIGN.md 4.1).
-const (
-	registrationCorner = "LU"
-	originUpperLeft    = "UL"
-	axesEastNorth      = "X,Y"
-	unitsKilometres    = "KM,KM"
-)
-
 // cellCount is how many samples one step holds, and the bound on what any
 // program will lay out for it. The division comes before the multiplication:
 // two dimensions that each fit an int can still multiply to a number that does
@@ -408,23 +387,6 @@ func cellCount(grid *Grid) (int, error) {
 			cells, MaxCellsPerStep)
 	}
 	return cells, nil
-}
-
-func checkPlacement(grid *Grid) error {
-	for _, field := range []struct {
-		name, value, verified string
-	}{
-		{"pixelRegistration", grid.Registration, registrationCorner},
-		{"displayOrigin", grid.DisplayOrigin, originUpperLeft},
-		{"parPixel", grid.ParAxes, axesEastNorth},
-		{"dimensionUnits", grid.DimensionUnits, unitsKilometres},
-	} {
-		if field.value != field.verified {
-			return fmt.Errorf("snapshot: grid %s is %q, and only %q is the placement verified against PROJ",
-				field.name, field.value, field.verified)
-		}
-	}
-	return nil
 }
 
 func checkProvenance(provenance *Provenance) error {

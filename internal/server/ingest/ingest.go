@@ -103,7 +103,32 @@ type Options struct {
 	// both of which exist to keep a real loop polite to the real KNMI
 	// (DESIGN.md 4.2, issue #51). A production deployment has no reason to
 	// set it, and a fake provider has no one to be polite to.
+	//
+	// It lifts every feed's floor too, which is the only way a test of an
+	// hourly feed's listing can finish inside a second.
 	TestPace bool
+
+	// Sources are the products this loop keeps current. Empty means
+	// DefaultSources — both products a client's refresh asks for; a
+	// one-element list is how a deployment, or a test of one product on its
+	// own, says that the other is somebody else's business.
+	Sources []Source
+
+	// Deprecations, when set, is where the provider's answers say that some
+	// dataset is on its way out. The loop tells the operator about a notice
+	// once and again when the answer changes, because the operator is the one
+	// who can act on it: the dataset being retired is the one this cache
+	// ingests (ADR 0013).
+	Deprecations DeprecationObserver
+}
+
+// DeprecationObserver is the part of the provider client's notice log the loop
+// reads: the newest notice the provider's answers have carried, and every distinct
+// notice behind it, because the feeds this loop runs are different products and each
+// one can be retiring on its own day.
+type DeprecationObserver interface {
+	Latest() (notice string, at time.Time, seen bool)
+	Statements() []string
 }
 
 // Defaults: react by polling every five minutes if no notification has said
@@ -185,6 +210,14 @@ func Run(ctx context.Context, options *Options) error {
 	if r.maxPoll < r.poll {
 		r.maxPoll = defaultMaxPollInterval
 	}
+	r.testPace = options.TestPace
+	sources := options.Sources
+	if len(sources) == 0 {
+		sources = DefaultSources
+	}
+	for _, source := range sources {
+		r.feeds = append(r.feeds, &feed{source: source})
+	}
 	if options.After == nil {
 		r.after = time.After
 	} else {
@@ -204,6 +237,7 @@ func Run(ctx context.Context, options *Options) error {
 	}
 	r.status = held.InitialStatus()
 	r.record = held.RecordIngest
+	r.adoptStatus(r.status)
 	if options.Started != nil {
 		options.Started()
 	}
@@ -284,19 +318,34 @@ type loop struct {
 	record      func(storage.IngestStatus) error
 	dirtyStatus bool
 
-	// seen remembers the provider records of the last pair this loop looked
-	// at. The manifest alone cannot answer "is what we serve still what the
-	// provider has?" for the accumulation — a manifest names the forecast.
-	// The records of the published pair survive a restart anyway, written
-	// into the payload's own provenance by the publication that used them:
-	// a loop with no memory reads them back from the current publication
-	// before it spends a download a restart was never meant to cost (#51).
-	seen *pairRecords
+	// feeds are the products this loop keeps current, each with the memory and
+	// the timing that belong to it alone.
+	feeds []*feed
+
+	// testPace says this loop's provider is a fiction, which is what lets a
+	// test of an hourly feed's listing wait out the feed's own floor.
+	testPace bool
+
+	// deprecations are the notices this loop has already told the operator about,
+	// in the order the provider's answers carried them, so that one retirement
+	// costs one line in the log rather than one per request — and so that two
+	// products retiring in one round cost two lines rather than none.
+	deprecations []string
 }
 
-type pairRecords struct {
-	forecast, mask opendata.File
+// due says whether a feed may be asked again by the clock: once per its own
+// answer rate, which is how a loop woken every five minutes by the radar's feed
+// asks the hourly one hourly. A loop aimed at a fictional provider has no floor
+// to keep, because there is no one there to be impolite to.
+func (f *feed) due(now time.Time, testPace bool) bool {
+	if f.lastListed.IsZero() || testPace {
+		return true
+	}
+	return !now.Before(f.lastListed.Add(f.source.Floor))
 }
+
+// key names this feed's page of the status file.
+func (f *feed) key() string { return f.source.Product.Key }
 
 func (r *loop) logf(format string, args ...any) {
 	if r.options.Logf != nil {
@@ -305,7 +354,9 @@ func (r *loop) logf(format string, args ...any) {
 }
 
 func (r *loop) run(ctx context.Context) error {
-	r.reconcile(ctx)
+	// The startup round is a poll's round: it asks every feed whose own answer
+	// rate has passed, because nothing but the clock woke it.
+	r.reconcile(ctx, roundPoll)
 	// The startup subscription settles too: a restart can resume the
 	// same broker session, and the replay it hands over arrives as
 	// asynchronously as any reconnect's (#51). A refused door deafens
@@ -383,13 +434,13 @@ func (r *loop) run(ctx context.Context) error {
 				continue
 			}
 			r.logf("ingest: a notification said something moved; reconciling against the listing")
-			r.reconcile(ctx)
+			r.reconcile(ctx, roundAnnounced)
 			arm()
 			if ended {
 				events = r.streamLost(ctx, arm)
 			}
 		case <-r.tick:
-			r.reconcile(ctx)
+			r.reconcile(ctx, roundPoll)
 			// A subscription that failed — at startup or on a previous
 			// attempt — is retried by every poll until it works. Without
 			// this the loop would poll alone forever after one broker
@@ -457,7 +508,7 @@ func (r *loop) run(ctx context.Context) error {
 			}
 			r.lastSettledListing = r.now()
 			r.logf("ingest: the session settled; reconciling what the gap was for")
-			r.reconcile(ctx)
+			r.reconcile(ctx, roundAnnounced)
 			arm()
 		}
 	}
@@ -611,7 +662,12 @@ func (r *loop) nextPoll() time.Duration {
 // the store does not already serve. It is the startup pass, the reconnect
 // pass, and the poll — one routine with three callers, which is how a missed
 // notification and a missed restart heal the same way.
-func (r *loop) reconcile(ctx context.Context) {
+//
+// One round walks every feed whose own floor has passed. The notification
+// stream is one door and the fair-use spacing counts questions, so a wake-up
+// that could only mean the radar still spends the radar's listing and nothing
+// else; the hourly feed is asked once an hour however often the loop is woken.
+func (r *loop) reconcile(ctx context.Context, reason roundReason) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -642,26 +698,104 @@ func (r *loop) reconcile(ctx context.Context) {
 	// live, ticked or settled — and by nothing less: a round the
 	// cooldown gate turns away never contacted the provider, and an
 	// answer erased without the asking is an answer lost (#51).
-	files, err := r.options.Provider.ListNewest(ctx,
-		knmi.RadarForecastDataset, knmi.RadarForecastVersion, forecastNamePrefix, listingDepth)
+	quiet, moved := true, false
+	for _, f := range r.feeds {
+		if ctx.Err() != nil {
+			return
+		}
+		if !r.due(f, reason) {
+			continue
+		}
+		switch r.reconcileFeed(ctx, f) {
+		case roundMoved:
+			quiet, moved = false, true
+		case roundQuiet, roundFailed:
+			// A feed that found nothing new and a feed whose provider refused
+			// both earn the longer wait; a feed that published earns the
+			// shortest one, which is what the switch below hands to quietPolls.
+		}
+		if r.haltRound {
+			// The round met a refusal that named a wait: the next feed's
+			// listing would be the same refusal, paid for again (#51).
+			break
+		}
+	}
+	switch {
+	case moved:
+		r.quietPolls = 0
+	case quiet:
+		r.quietPolls++
+	}
+	r.reportDeprecation(ctx)
+}
+
+// roundReason says what woke a round, which decides which feeds it may ask: a
+// feed's floor is a rule about *polling* — do not enquire oftener than the feed
+// answers — and a notification is the feed answering, so the feed that announced
+// itself is asked however recently it was last. The others wait for their own
+// floors, which is what keeps a quiet round costing one listing (#51).
+type roundReason int
+
+const (
+	// roundPoll is a round the clock asked for, or the first round of a loop.
+	roundPoll roundReason = iota
+	// roundAnnounced is a round a notification, or a session that returned with
+	// a day's events in its pocket, asked for.
+	roundAnnounced
+)
+
+// due says whether a feed may be asked in this round.
+func (r *loop) due(f *feed, reason roundReason) bool {
+	if reason == roundAnnounced && f.source.Announced {
+		return true
+	}
+	return f.due(r.now(), r.testPace)
+}
+
+// roundOutcome is what one feed's round amounted to.
+type roundOutcome int
+
+const (
+	// roundQuiet is the expected answer: the provider has nothing the store
+	// does not already serve.
+	roundQuiet roundOutcome = iota
+	// roundMoved is a publication.
+	roundMoved
+	// roundFailed is provider, decode or publication trouble, which the feed
+	// has already reported; the cache keeps what it published.
+	roundFailed
+)
+
+// reconcileFeed is one product's round: its listing, its candidates, its files.
+// The shape is the same for both products — look, compare with what is served,
+// fetch the newest thing not yet served — and what differs is which dataset gets
+// listed, whether a file needs a companion beside it, and how its bytes become a
+// payload.
+func (r *loop) reconcileFeed(ctx context.Context, f *feed) roundOutcome {
+	source := f.source
+	// The asking happened, answered or refused: what this feed's own floor is
+	// measured from, so that an hourly feed costs an hourly question however
+	// often the loop wakes.
+	f.lastListed = r.now()
+	files, err := r.options.Provider.ListNewest(ctx, source.Dataset, source.Version, source.Prefix, source.Depth)
 	if err == nil {
 		r.settleHint = false
 	}
 	if err != nil {
-		r.noteFailure(ctx, fmt.Sprintf("the provider listing failed, keeping what is published: %v", err))
+		r.noteFailure(ctx, f, fmt.Sprintf("%s: the provider listing failed, keeping what is published: %v",
+			source.Product.Name, err))
 		r.noteProviderError(err)
-		r.quietPolls++
-		return
+		return roundFailed
 	}
 	for _, file := range files {
 		if ctx.Err() != nil {
-			return
+			return roundQuiet
 		}
-		reference, ok := fileReferenceTime(file.Name)
+		reference, ok := source.ReferenceTime(file.Name)
 		if !ok {
-			continue
+			continue // another parameter of a run, or a file this product is not
 		}
-		manifest, have := r.current(ctx)
+		manifest, have := r.current(ctx, f)
 		if have {
 			if reference.Before(manifest.Snapshot.UpdatedFrom) {
 				continue // an older file cannot be what reconciliation is for
@@ -669,14 +803,14 @@ func (r *loop) reconcile(ctx context.Context) {
 			if reference.Equal(manifest.Snapshot.UpdatedFrom) {
 				// Same minutes as served — but is what is served still what
 				// the provider has? A manifest names only the forecast file,
-				// so the question goes to the listing for both records: the
-				// forecast's against the manifest's, and the accumulation's
-				// against what this loop last saw. That asking is the
-				// reconciliation of an ambiguous ordering (#11): a
-				// notification cannot say whether a correction happened,
-				// and the answer "nothing moved" then costs no download.
-				maskName := "RAD_NL25_RAC_RT_" + reference.Format("200601021504") + ".h5"
-				mask, err := r.options.Provider.Lookup(ctx, knmi.DomainMaskDataset, knmi.DomainMaskVersion, maskName)
+				// so the question goes to the listing for the records of every
+				// file the publication was built from: the forecast's against
+				// the manifest's, and — for the product that has one — the
+				// accumulation's against what this loop last saw. That asking
+				// is the reconciliation of an ambiguous ordering (#11): a
+				// notification cannot say whether a correction happened, and
+				// the answer "nothing moved" then costs no download.
+				candidates, err := r.recordsFor(ctx, f, file, reference)
 				if err != nil {
 					// The asking of this question is an upstream request
 					// like any other: if it met a refusal that named a
@@ -684,54 +818,70 @@ func (r *loop) reconcile(ctx context.Context) {
 					// the refusal and buy it twice (#51).
 					r.noteProviderError(err)
 					if r.haltRound {
-						return
+						return roundFailed
 					}
-				} else if r.currentRecords(ctx, file, mask) {
-					r.quietPolls++ // a round that found nothing earns a longer wait
-					return
+				} else if r.remembers(ctx, f, candidates) {
+					return roundQuiet // a round that found nothing earns a longer wait
 				}
 			}
 		}
-		if r.ingestFile(ctx, file) {
-			r.quietPolls = 0
-			return
+		if r.ingestFile(ctx, f, file) {
+			return roundMoved
 		}
 		if r.haltRound {
 			// The round met a refusal that named a wait: the next
 			// candidate is the same refusal, paid for again (#51).
-			return
+			return roundFailed
 		}
-		// The newest file did not become a snapshot — its accumulation is
-		// not out yet, or the pair refused verification. The listing's
-		// next candidate may still be newer than what is published: a
-		// head of the listing that cannot pair must not hide a complete
-		// pair beneath it (#11). Older-than-current candidates are
-		// filtered by the reference-time rule at the top of the loop, so
-		// descending here cannot move the cache backwards.
+		// The newest file did not become a snapshot — its companion is not out
+		// yet, or the pair refused verification. The listing's next candidate
+		// may still be newer than what is published: a head of the listing that
+		// cannot pair must not hide a complete pair beneath it (#11).
+		// Older-than-current candidates are filtered by the reference-time rule
+		// at the top of the loop, so descending here cannot move the cache
+		// backwards.
 	}
-	r.quietPolls++
+	return roundQuiet
 }
 
-// currentRecords reports whether the provider's records for the pair are the
-// very ones this loop last looked at, against a manifest that already names
-// this forecast file at this record.
-func (r *loop) currentRecords(ctx context.Context, forecast, mask opendata.File) bool {
-	if r.seen == nil {
-		// A restarted loop has one memory left: the publication itself. The
-		// payload names the provider records its bytes were bracketed
-		// against, so the question "did anything move while we were down?"
-		// is answered from the shelf before it is asked of the provider
-		// with a download (#51).
-		r.seen = r.publishedRecords(ctx)
-		if r.seen == nil {
+// recordsFor asks the listing for the record of every file a publication built
+// from this candidate would name, in the order their roles name them.
+func (r *loop) recordsFor(ctx context.Context, f *feed, file opendata.File, reference time.Time) ([]sourceRecord, error) {
+	records := []sourceRecord{{role: snapshot.RoleForecast, file: file}}
+	if companion := f.source.Companion; companion != nil {
+		mask, err := r.options.Provider.Lookup(ctx, companion.Dataset, companion.Version, companion.Name(reference))
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, sourceRecord{role: snapshot.RoleDomainMask, file: mask})
+	}
+	return records, nil
+}
+
+// remembers says whether these are the very records this feed last looked at,
+// against a manifest that already names this forecast file at this record.
+func (r *loop) remembers(ctx context.Context, f *feed, records []sourceRecord) bool {
+	if f.seen == nil {
+		// A restarted feed has one memory left: the publication itself. The
+		// payload names the provider records its bytes were bracketed against,
+		// so "did anything move while we were down?" is answered from the shelf
+		// before it is asked of the provider with a download (#51).
+		f.seen = r.publishedRecords(ctx, f)
+		if f.seen == nil {
 			return false
 		}
 	}
-	same := func(a, b opendata.File) bool {
-		return a.Name == b.Name && a.Size == b.Size &&
-			a.Created.Equal(b.Created) && a.LastModified.Equal(b.LastModified)
+	if len(f.seen) != len(records) {
+		return false
 	}
-	return same(r.seen.forecast, forecast) && same(r.seen.mask, mask)
+	for index, want := range records {
+		got := f.seen[index]
+		if got.role != want.role || got.file.Name != want.file.Name || got.file.Size != want.file.Size ||
+			!got.file.Created.Equal(want.file.Created) || !got.file.LastModified.Equal(want.file.LastModified) {
+			return false
+		}
+	}
+	return true
 }
 
 // publishedRecords reads the verified revision evidence out of the store's
@@ -740,8 +890,8 @@ func (r *loop) currentRecords(ctx context.Context, forecast, mask opendata.File)
 // payload that will not open, or provenance that does not name the whole
 // pair is no evidence at all — and no evidence never suppresses a fetch
 // that may be needed (#51).
-func (r *loop) publishedRecords(ctx context.Context) *pairRecords {
-	manifest, have := r.current(ctx)
+func (r *loop) publishedRecords(ctx context.Context, f *feed) []sourceRecord {
+	manifest, have := r.current(ctx, f)
 	if !have {
 		return nil
 	}
@@ -779,39 +929,56 @@ func (r *loop) publishedRecords(ctx context.Context) *pairRecords {
 		!manifest.Source.LastModified.Equal(forecastSource.LastModified) {
 		return nil
 	}
-	if err := snapshot.KNMIRadarDomain.Check(opened); err != nil {
-		// Evidence the domain would not have published is not evidence.
-		// A store that came from somewhere else, or a payload the
-		// publisher's own rules refuse, may name a pair — but trusting
-		// it could suppress a fetch that is needed, and no evidence
-		// never does that (#51).
+	if err := f.source.Product.Domain.Check(opened); err != nil {
+		// Evidence the domain would not have published is not evidence. A
+		// store that came from somewhere else, or a payload the publisher's
+		// own rules refuse, may name a pair of files — but trusting it could
+		// suppress a fetch that is needed, and no evidence never does that
+		// (#51).
 		return nil
 	}
-	records := &pairRecords{}
+	var records []sourceRecord
+	want := map[string]bool{snapshot.RoleForecast: true}
+	if f.source.Companion != nil {
+		want[snapshot.RoleDomainMask] = true
+	}
 	for _, source := range opened.Metadata().Provenance.Sources {
-		record := opendata.File{
-			Name: source.File, Size: source.Bytes,
-			Created: source.Created, LastModified: source.LastModified,
+		if !want[source.Role] {
+			continue
 		}
-		switch source.Role {
-		case snapshot.RoleForecast:
-			records.forecast = record
-		case snapshot.RoleDomainMask:
-			records.mask = record
+		records = append(records, sourceRecord{
+			role: source.Role,
+			file: opendata.File{
+				Name: source.File, Size: source.Bytes,
+				Created: source.Created, LastModified: source.LastModified,
+			},
+		})
+		if !source.LastModified.IsZero() && !source.Created.Equal(source.LastModified) && !source.Bracketed {
+			// Evidence whose record describes an unattested overwrite is not
+			// evidence about what the provider serves (issue #11).
+			return nil
 		}
 	}
-	if records.forecast.Name == "" || records.mask.Name == "" ||
-		records.forecast.Created.IsZero() || records.mask.Created.IsZero() {
+	if len(records) != len(want) {
 		return nil
+	}
+	for _, record := range records {
+		if record.file.Name == "" || record.file.Created.IsZero() {
+			return nil
+		}
 	}
 	return records
 }
 
 // noteProviderError gives the loop the memory of a refusal that asked for a
 // wait: the round stops where it stands, and no wake-up asks the provider
-// anything until the wait has passed. The quota wall and the busy server
-// are the two refusals KNMI states in HTTP; a plain outage already had the
-// polling backoff, and a refused key is final and unrepeatable (#51, #18).
+// anything until the wait has passed. The quota wall and a server that says
+// "retry after" are the two refusals KNMI states in HTTP, and both speak to
+// the whole gateway, which is why both stop every feed for a while. A server
+// error with no advice in it is not one of those: it is one file's trouble,
+// owned by the polling backoff, and the other feed is still asked. A plain
+// outage already had the polling backoff, and a refused key is final and
+// unrepeatable (#51, #18, and issue #49 criterion 1).
 func (r *loop) noteProviderError(err error) {
 	var quota *opendata.QuotaError
 	var busy *opendata.BusyError
@@ -820,6 +987,13 @@ func (r *loop) noteProviderError(err error) {
 	case errors.As(err, &quota):
 		wait = quota.RetryAfter
 	case errors.As(err, &busy):
+		if busy.RetryAfter <= 0 {
+			// A server error that came with no advice is not an instruction to
+			// stop: the polling backoff already owns that file, and the other
+			// feed's run is sitting on a shelf that never said anything about
+			// waiting (issue #49 criterion 1).
+			return
+		}
 		wait = busy.RetryAfter
 	default:
 		return
@@ -831,106 +1005,116 @@ func (r *loop) noteProviderError(err error) {
 	r.cooldownUntil = r.now().Add(wait)
 }
 
-// ingestFile fetches one forecast and its accumulation, brackets the
-// downloads with the provider's records, proves the pair by content, and
-// publishes what results. True says the store moved. Every way this can
-// fail — a refused key, a vanished companion, bytes that will not decode, a
-// rollback the store refuses — leaves the published forecast exactly as it
-// was and the loop free to try the next thing (DESIGN.md 4.2, issue stories
-// 49 and 50).
-func (r *loop) ingestFile(ctx context.Context, file opendata.File) bool {
-	reference, ok := fileReferenceTime(file.Name)
+// ingestFile fetches the files one candidate needs, brackets the downloads
+// with the provider's records, proves the bytes, and publishes what results.
+// True says the store moved. Every way this can fail — a refused key, a
+// vanished companion, bytes that will not decode, a rollback the store
+// refuses — leaves the published forecast exactly as it was and the loop free
+// to try the next thing (DESIGN.md 4.2, issue stories 49 and 50).
+func (r *loop) ingestFile(ctx context.Context, f *feed, file opendata.File) bool {
+	reference, ok := f.source.ReferenceTime(file.Name)
 	if !ok {
 		return false
 	}
-	maskName := "RAD_NL25_RAC_RT_" + reference.Format("200601021504") + ".h5"
-	mask, err := r.options.Provider.Lookup(ctx, knmi.DomainMaskDataset, knmi.DomainMaskVersion, maskName)
+	wanted := []fileSpec{{
+		role: snapshot.RoleForecast, dataset: f.source.Dataset, version: f.source.Version, want: file,
+	}}
+	if companion := f.source.Companion; companion != nil {
+		name := companion.Name(reference)
+		record, err := r.options.Provider.Lookup(ctx, companion.Dataset, companion.Version, name)
+		if err != nil {
+			r.noteFailure(ctx, f, fmt.Sprintf("%s: %v", name, err))
+			r.noteProviderError(err)
+			return false
+		}
+		wanted = append(wanted, fileSpec{
+			role: snapshot.RoleDomainMask, dataset: companion.Dataset, version: companion.Version, want: record,
+		})
+	}
+	staged := make([]stagedFile, 0, len(wanted))
+	staging, err := os.MkdirTemp("", "rainvector-ingest-*")
 	if err != nil {
-		r.noteFailure(ctx, fmt.Sprintf("%s: %v", maskName, err))
-		r.noteProviderError(err)
+		r.noteFailure(ctx, f, fmt.Sprintf("the staging directory could not be made: %v", err))
 		return false
 	}
-	forecastBytes, err := r.options.Provider.Download(ctx, knmi.RadarForecastDataset, knmi.RadarForecastVersion, file.Name)
-	if err != nil {
-		r.noteFailure(ctx, fmt.Sprintf("%s: %v", file.Name, err))
-		r.noteProviderError(err)
-		return false
-	}
-	maskBytes, err := r.options.Provider.Download(ctx, knmi.DomainMaskDataset, knmi.DomainMaskVersion, maskName)
-	if err != nil {
-		r.noteFailure(ctx, fmt.Sprintf("%s: %v", maskName, err))
-		r.noteProviderError(err)
-		return false
-	}
-	// The bracket: what the listing said before and what it says now, with
-	// the bytes in between. A file that moved during the download is no
-	// file — its identity was the question the download was answering.
-	for _, ask := range []struct {
-		dataset, version string
-		want             opendata.File
-		size             int64
-	}{{knmi.RadarForecastDataset, knmi.RadarForecastVersion, file, int64(len(forecastBytes))},
-		{knmi.DomainMaskDataset, knmi.DomainMaskVersion, mask, int64(len(maskBytes))}} {
+	defer os.RemoveAll(staging)
+	for index := range wanted {
+		ask := &wanted[index]
+		raw, err := r.options.Provider.Download(ctx, ask.dataset, ask.version, ask.want.Name)
+		if err != nil {
+			r.noteFailure(ctx, f, fmt.Sprintf("%s: %v", ask.want.Name, err))
+			r.noteProviderError(err)
+			return false
+		}
+		ask.size = int64(len(raw))
+		// The bracket: what the listing said before and what it says now, with
+		// the bytes in between. A file that moved during the download is no
+		// file — its identity was the question the download was answering.
 		now, err := r.options.Provider.Lookup(ctx, ask.dataset, ask.version, ask.want.Name)
 		if err != nil {
-			r.noteFailure(ctx, fmt.Sprintf("%s: the record could not be re-read: %v", ask.want.Name, err))
+			r.noteFailure(ctx, f, fmt.Sprintf("%s: the record could not be re-read: %v", ask.want.Name, err))
 			r.noteProviderError(err)
 			return false
 		}
 		if !now.Created.Equal(ask.want.Created) || !now.LastModified.Equal(ask.want.LastModified) || now.Size != ask.want.Size {
-			r.noteFailure(ctx, fmt.Sprintf("%s: the provider published a different revision while it was downloading, keeping the current forecast", ask.want.Name))
+			r.noteFailure(ctx, f, fmt.Sprintf("%s: the provider published a different revision while it was downloading, keeping the current forecast", ask.want.Name))
 			return false
 		}
 		if now.Size != ask.size {
-			r.noteFailure(ctx, fmt.Sprintf("%s: the bytes fetched do not match the record's size", ask.want.Name))
+			r.noteFailure(ctx, f, fmt.Sprintf("%s: the bytes fetched do not match the record's size", ask.want.Name))
 			return false
 		}
+		path := filepath.Join(staging, ask.want.Name)
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			r.noteFailure(ctx, f, fmt.Sprintf("the staging directory could not hold %s: %v", ask.want.Name, err))
+			return false
+		}
+		staged = append(staged, stagedFile{path: path, record: sourceRecord{role: ask.role, file: ask.want}})
 	}
-	// The records are remembered only once the outcome settles: a pair
-	// whose staging or publication failed must stay worth re-fetching when
-	// the next event says "something changed", even though the provider's
-	// listing will look unchanged — a failed round has no right to spend
-	// the next round's download for it (#11: the correction that could
-	// never be retried).
-	records := &pairRecords{forecast: file, mask: mask}
-	staging, err := os.MkdirTemp("", "rainvector-ingest-*")
-	if err != nil {
-		r.noteFailure(ctx, fmt.Sprintf("the staging directory could not be made: %v", err))
-		return false
+	// The records are remembered only once the outcome settles: files whose
+	// staging or publication failed must stay worth re-fetching when the next
+	// event says "something changed", even though the provider's listing will
+	// look unchanged — a failed round has no right to spend the next round's
+	// download for it (#11: the correction that could never be retried).
+	records := make([]sourceRecord, 0, len(staged))
+	for _, one := range staged {
+		records = append(records, one.record)
 	}
-	defer os.RemoveAll(staging)
-	forecastPath := filepath.Join(staging, file.Name)
-	maskPath := filepath.Join(staging, maskName)
-	if err := os.WriteFile(forecastPath, forecastBytes, 0o600); err != nil {
-		r.noteFailure(ctx, fmt.Sprintf("the staging directory could not hold the forecast: %v", err))
-		return false
-	}
-	if err := os.WriteFile(maskPath, maskBytes, 0o600); err != nil {
-		r.noteFailure(ctx, fmt.Sprintf("the staging directory could not hold the accumulation: %v", err))
-		return false
-	}
-	accepted, reason := r.publishPair(ctx, forecastPath, maskPath, file, mask)
+	accepted, reason := f.source.publish(r, f, ctx, staged)
 	switch {
 	case accepted:
-		r.seen = records
-		r.notePublished(ctx, file.Name)
+		f.seen = records
+		r.notePublished(ctx, f, file.Name)
 	case reason == alreadyCurrent:
 		// Quiet in the way a poll is quiet: the loop confirmed its bytes
 		// are current, which is a success without a publication.
-		r.seen = records
-		r.noteQuiet(ctx)
+		f.seen = records
+		r.noteQuiet(ctx, f)
 	default:
-		r.noteFailure(ctx, fmt.Sprintf("%s: %s", file.Name, reason))
+		r.noteFailure(ctx, f, fmt.Sprintf("%s: %s", file.Name, reason))
 	}
 	return accepted
 }
 
-// publishPair turns the staged pair into a publication, or a reason not to.
+// fileSpec is one of the files a candidate needs, where to get it, and what the
+// listing said about it when the candidate was read.
+type fileSpec struct {
+	role             string
+	dataset, version string
+	want             opendata.File
+	size             int64
+}
+
+// publishRadarPair turns the staged pair into a publication, or a reason not to.
 // The revisions carry the bracket the caller completed, which is what lets a
 // corrected file pair at all (#11), and the pairing, the payload checks, and
 // the store's ordering rule are the same ones every other path runs.
-func (r *loop) publishPair(ctx context.Context, forecastPath, maskPath string, file, mask opendata.File) (bool, string) {
-	product, err := knmi.Open(forecastPath)
+func publishRadarPair(r *loop, f *feed, ctx context.Context, staged []stagedFile) (bool, string) {
+	if len(staged) != 2 {
+		return false, "the nowcast needs its forecast and its accumulation, and this round staged a different number of files"
+	}
+	forecastFile, maskFile := staged[0].record.file, staged[1].record.file
+	product, err := knmi.Open(staged[0].path)
 	if err != nil {
 		return false, fmt.Sprintf("the forecast does not decode: %v", err)
 	}
@@ -938,16 +1122,14 @@ func (r *loop) publishPair(ctx context.Context, forecastPath, maskPath string, f
 	if err != nil {
 		return false, fmt.Sprintf("the forecast is not a supported product: %v", err)
 	}
-	if companion != mask.Name {
-		return false, fmt.Sprintf("the forecast names %s as its accumulation, but %s was fetched", companion, mask.Name)
+	if companion != maskFile.Name {
+		return false, fmt.Sprintf("the forecast names %s as its accumulation, but %s was fetched", companion, maskFile.Name)
 	}
-	observation, err := knmi.Open(maskPath)
+	observation, err := knmi.Open(staged[1].path)
 	if err != nil {
 		return false, fmt.Sprintf("the accumulation does not decode: %v", err)
 	}
-	masked, err := product.WithDomainMask(observation,
-		knmi.FileRevision{Size: file.Size, Created: file.Created, LastModified: file.LastModified, Bracketed: true},
-		knmi.FileRevision{Size: mask.Size, Created: mask.Created, LastModified: mask.LastModified, Bracketed: true})
+	masked, err := product.WithDomainMask(observation, revision(forecastFile), revision(maskFile))
 	if err != nil {
 		return false, fmt.Sprintf("the pair cannot be verified: %v", err)
 	}
@@ -955,6 +1137,51 @@ func (r *loop) publishPair(ctx context.Context, forecastPath, maskPath string, f
 	if err != nil {
 		return false, fmt.Sprintf("the forecast cannot become a snapshot: %v", err)
 	}
+	return r.publishPayload(ctx, f, forecast)
+}
+
+// publishModelRun turns one HARMONIE parameter file into a publication. There is
+// no second file to wait for: the model's own rectangle is its mask, so a run
+// becomes a snapshot the moment the parameter appears — which is why this feed
+// can publish an hour after the run while the nowcast waits on its accumulation.
+func publishModelRun(r *loop, f *feed, ctx context.Context, staged []stagedFile) (bool, string) {
+	if len(staged) != 1 {
+		return false, "the longer-range product publishes from one file, and this round staged a different number"
+	}
+	file := staged[0].record.file
+	// The reader takes bytes rather than a path, because a device may fetch a run
+	// from anywhere and the digest has to cover what it read; the cache has just
+	// written them into its staging directory, so they are read back whole.
+	raw, err := os.ReadFile(staged[0].path)
+	if err != nil {
+		return false, fmt.Sprintf("the staged parameter file could not be read back: %v", err)
+	}
+	opened, err := knmi.OpenHarmonie(file.Name, raw)
+	if err != nil {
+		return false, fmt.Sprintf("the parameter file does not decode: %v", err)
+	}
+	defer opened.Close()
+	forecast, err := snapshot.KNMIHarmonie(opened, revision(file))
+	if err != nil {
+		return false, fmt.Sprintf("the run cannot become a snapshot: %v", err)
+	}
+	return r.publishPayload(ctx, f, forecast)
+}
+
+// revision is what a provider's listing entry says about a file, in the form the
+// provider readers ask for: the bracket is what the loop completed around the
+// download, which is what lets a corrected file pair at all (#11).
+func revision(file opendata.File) knmi.FileRevision {
+	return knmi.FileRevision{
+		Size: file.Size, Created: file.Created, LastModified: file.LastModified, Bracketed: true,
+	}
+}
+
+// publishPayload is where both products come to the same door: normalize, encode,
+// read the bytes back the way a client will, check them against the domain this
+// product publishes, and hand them to the store, which alone decides whether a
+// pointer moves.
+func (r *loop) publishPayload(ctx context.Context, f *feed, forecast *snapshot.Forecast) (bool, string) {
 	raw, err := snapshot.Encode(forecast)
 	if err != nil {
 		return false, fmt.Sprintf("the snapshot cannot be encoded: %v", err)
@@ -966,8 +1193,8 @@ func (r *loop) publishPair(ctx context.Context, forecastPath, maskPath string, f
 	if err != nil {
 		return false, fmt.Sprintf("the encoded payload does not read back: %v", err)
 	}
-	if err := snapshot.KNMIRadarDomain.Check(opened); err != nil {
-		return false, fmt.Sprintf("the payload is not what this region publishes: %v", err)
+	if err := f.source.Product.Domain.Check(opened); err != nil {
+		return false, fmt.Sprintf("the payload is not what this product publishes: %v", err)
 	}
 	_, err = r.options.Store.Publish(ctx, storage.Publication{Payload: raw})
 	switch {
@@ -988,45 +1215,112 @@ const alreadyCurrent = "these bytes are already what the cache publishes"
 // notePublished, noteQuiet, and noteFailure are the loop's pen: what it
 // writes to the log and to the status file is the same sentence, so the two
 // can never disagree about what happened.
-func (r *loop) notePublished(ctx context.Context, name string) {
-	r.logf("ingest: published %s", name)
-	r.status.PublishedTotal++
-	r.status.LastPublished = r.now().UTC()
+func (r *loop) notePublished(ctx context.Context, f *feed, name string) {
+	r.logf("ingest: published %s from %s", f.source.Product.Name, name)
+	f.status.PublishedTotal++
+	f.status.LastPublished = r.now().UTC()
 	r.dirtyStatus = true
 	r.flushStatus(ctx)
 }
 
-func (r *loop) noteQuiet(ctx context.Context) {
-	r.status.LastPublished = r.now().UTC()
+func (r *loop) noteQuiet(ctx context.Context, f *feed) {
+	f.status.LastPublished = r.now().UTC()
 	r.dirtyStatus = true
 	r.flushStatus(ctx)
 }
 
-func (r *loop) noteFailure(ctx context.Context, reason string) {
+func (r *loop) noteFailure(ctx context.Context, f *feed, reason string) {
 	if ctx.Err() != nil {
 		return // a round the lease cut short is not a failure for the next holder to report
 	}
 	r.logf("ingest: %s", reason)
-	r.status.FailuresTotal++
-	r.status.LastFailureAt = r.now().UTC()
-	r.status.LastFailure = reason
+	f.status.FailuresTotal++
+	f.status.LastFailureAt = r.now().UTC()
+	f.status.LastFailure = reason
 	r.dirtyStatus = true
 	r.flushStatus(ctx)
 }
 
+// flushStatus writes the one page the serving process reads: every feed's own
+// totals, and the aggregate of them all in the fields that were there before
+// this cache distributed more than one product. A reader that knows nothing of
+// the products still reads a cache-wide truth there, because the aggregate is
+// what those fields always meant.
 func (r *loop) flushStatus(ctx context.Context) {
 	if !r.dirtyStatus || ctx.Err() != nil {
 		return
 	}
-	if err := r.record(r.status); err != nil {
+	document := storage.IngestStatus{Products: map[string]storage.IngestStatus{}}
+	for _, f := range r.feeds {
+		own := f.status
+		own.Products = nil
+		document.Products[f.key()] = own
+		document.PublishedTotal += own.PublishedTotal
+		document.FailuresTotal += own.FailuresTotal
+		if own.LastPublished.After(document.LastPublished) {
+			document.LastPublished = own.LastPublished
+		}
+		if own.LastFailureAt.After(document.LastFailureAt) {
+			document.LastFailureAt, document.LastFailure = own.LastFailureAt, own.LastFailure
+		}
+	}
+	if err := r.record(document); err != nil {
 		r.logf("ingest: the status could not be written: %v", err)
 		return
 	}
 	r.dirtyStatus = false
 }
 
-func (r *loop) current(ctx context.Context) (protocol.Manifest, bool) {
-	m, _, err := r.options.Store.Manifest(ctx, "knmi", "nl")
+// adoptStatus is how a loop inherits what its predecessor wrote. A file that
+// already names products hands each feed its own page; a file written before
+// this cache distributed more than one product states one product's totals in
+// the aggregate fields, and the product that wrote them is the nowcast — named
+// by its key rather than by being the first feed, because a cache configured
+// with `--product longer-range` alone would otherwise be handed a radar's
+// history and publish a count that jumped without anything causing it. Either
+// way the totals a restart did not cause are not lost, and an operator reading
+// a counter sees a number that has never gone down.
+func (r *loop) adoptStatus(document storage.IngestStatus) {
+	for _, f := range r.feeds {
+		if stored, ok := document.Products[f.key()]; ok {
+			f.status = stored
+			continue
+		}
+		if len(document.Products) == 0 && f.source.Product.Key == snapshot.NowcastProduct.Key {
+			f.status = storage.IngestStatus{
+				PublishedTotal: document.PublishedTotal,
+				FailuresTotal:  document.FailuresTotal,
+				LastPublished:  document.LastPublished,
+				LastFailureAt:  document.LastFailureAt,
+				LastFailure:    document.LastFailure,
+			}
+		}
+	}
+}
+
+// reportDeprecation tells the operator what the provider's answers have been
+// saying about the datasets this cache ingests. One notice costs one line, and a
+// changed answer costs another: the notice is about a product that will stop
+// existing, which is the operator's to act on and nobody else's, while a device
+// is told the same thing through the manifest it already reads (ADR 0013).
+func (r *loop) reportDeprecation(ctx context.Context) {
+	observer := r.options.Deprecations
+	if observer == nil {
+		return
+	}
+	statements := observer.Statements()
+	for len(r.deprecations) < len(statements) {
+		notice := statements[len(r.deprecations)]
+		r.deprecations = append(r.deprecations, notice)
+		r.logf("ingest: the provider's answers say %s", notice)
+	}
+}
+
+// current is the feed's product's pointer: what this cache tells clients about
+// this product, and the ordering rule the next publication is measured against.
+func (r *loop) current(ctx context.Context, f *feed) (protocol.Manifest, bool) {
+	region := f.source.Product.Region
+	m, _, err := r.options.Store.Manifest(ctx, region.Provider, region.ID)
 	if err != nil {
 		return protocol.Manifest{}, false
 	}

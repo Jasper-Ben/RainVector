@@ -560,15 +560,18 @@ func TestAReplayBurstReconcilesOnce(t *testing.T) {
 	// The replay: eight true announcements of files the cache may as well
 	// already be looking at, all of them already in the queue by the time
 	// the loop starts spending them.
-	quiet := fake.listsUnderLock()
+	// The radar's own listing is what the burst is about; the longer-range
+	// product's listing answers to the clock, and counting it here would be
+	// counting a different feed's cadence against this promise.
+	quiet := fake.listCountFor("radar_forecast")
 	for range 8 {
 		source.publish(ingest.Event{Dataset: "radar_forecast", Version: "2.0", Name: first.forecastName})
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for fake.listsUnderLock() == quiet && time.Now().Before(deadline) {
+	for fake.listCountFor("radar_forecast") == quiet && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if fake.listsUnderLock() == quiet {
+	if fake.listCountFor("radar_forecast") == quiet {
 		t.Fatal("the replay bought no listing at all: the burst was not answered, only swallowed")
 	}
 	// Give any runaway per-event rounds their chance to pile on: the
@@ -576,8 +579,9 @@ func TestAReplayBurstReconcilesOnce(t *testing.T) {
 	// at most the one listing the quiet round spends — what the burst
 	// may not buy is one listing per message.
 	time.Sleep(500 * time.Millisecond)
-	if got := fake.listsUnderLock(); got > quiet+2 {
-		t.Errorf("eight replayed events bought %d listing rounds; the queue wants one answer, not eight", got-quiet)
+	if got := fake.listCountFor("radar_forecast"); got > quiet+1 {
+		t.Errorf("eight replayed events bought %d rounds of this feed's listing; the queue wants one answer, not eight",
+			got-quiet)
 	}
 	cancel()
 	if err := <-done; err != nil {

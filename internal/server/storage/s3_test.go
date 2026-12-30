@@ -663,7 +663,7 @@ func TestBucketIngestInheritsAPreFenceReport(t *testing.T) {
 		LastFailureAt:  time.Date(2026, 12, 13, 6, 10, 0, 0, time.UTC),
 		LastFailure:    "provider unavailable",
 	}
-	if got, seen, err := store.IngestStatus(t.Context()); err != nil || !seen || got != want {
+	if got, seen, err := store.IngestStatus(t.Context()); err != nil || !seen || !equalStatus(got, want) {
 		t.Fatalf("the old report could not be read: got %+v, present %t, err %v", got, seen, err)
 	}
 	held, err := store.Lease(t.Context())
@@ -671,14 +671,14 @@ func TestBucketIngestInheritsAPreFenceReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer held.Release()
-	if got := held.InitialStatus(); got != want {
+	if got := held.InitialStatus(); !equalStatus(got, want) {
 		t.Errorf("the new acquisition inherited %+v, want %+v", got, want)
 	}
 	want.PublishedTotal++
 	if err := held.RecordIngest(want); err != nil {
 		t.Fatal(err)
 	}
-	if got, seen, err := store.IngestStatus(t.Context()); err != nil || !seen || got != want {
+	if got, seen, err := store.IngestStatus(t.Context()); err != nil || !seen || !equalStatus(got, want) {
 		t.Errorf("the upgraded report did not continue the old totals: got %+v, present %t, err %v", got, seen, err)
 	}
 }
@@ -760,14 +760,14 @@ func TestBucketIngestInheritsTheReportThatWonAWriteConflict(t *testing.T) {
 			}
 			defer held.Release()
 			want := IngestStatus{PublishedTotal: 18, FailuresTotal: 3, LastFailure: "reported by the previous holder"}
-			if got := held.InitialStatus(); got != want {
+			if got := held.InitialStatus(); !equalStatus(got, want) {
 				t.Errorf("the new holder inherited %+v, want the report that won the conflict: %+v", got, want)
 			}
 			want.PublishedTotal++
 			if err := held.RecordIngest(want); err != nil {
 				t.Fatal(err)
 			}
-			if got, seen, err := store.IngestStatus(t.Context()); err != nil || !seen || got != want {
+			if got, seen, err := store.IngestStatus(t.Context()); err != nil || !seen || !equalStatus(got, want) {
 				t.Errorf("the report did not continue from the winning write: got %+v, present %t, err %v", got, seen, err)
 			}
 		})

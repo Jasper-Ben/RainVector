@@ -166,6 +166,16 @@ what the cache can actually serve.
 `publishedAt` of a forecast entry is when that snapshot was published; the
 catalog's own `publishedAt` is when this document was derived.
 
+The list is the whole statement of what a cache serves, and a cache may serve
+more than one forecast product from one provider: today `knmi/nl`, the radar
+nowcast, and `knmi/nl-model`, the longer-range model run. Each is a region of its
+own with a manifest of its own, so two products never share a pointer, an `ETag`
+or a "current" — and a cache that serves one and not the other is describing its
+configuration, not failing. Which regions mean which product, with what domain
+and what freshness bound, is a client's table rather than a document here: a
+payload states its own region, and a client that cannot say what a region is asks
+nothing behind its `href` rather than guessing at weather.
+
 `schemaVersion` says which manifest schema an entry's `href` leads to, and the
 promise runs one way only: a client new enough to know a version may read the
 older schemas too, and a client that does not know one asks nothing behind that
@@ -290,6 +300,48 @@ seventeen fractional digits, lowercase `e`, a signed exponent of at least two
 digits — C's `%.17e`. Any correctly rounded reader recovers the same bits;
 JSON's own number formatting differs between languages and is not used.
 Integers are JSON integers. Times are UTC, whole seconds, RFC 3339.
+
+The radar product is not the only shape a grid comes in. A numerical model run
+publishes a regular latitude-longitude lattice, and the same fields describe it —
+with the words they take on differing, and the words being what a reader accepts
+or refuses:
+
+```json
+{
+  "grid": {
+    "columns": 390,
+    "crs": "+proj=longlat +a=6371229 +b=6371229 +lon_0=0",
+    "dimensionUnits": "degrees_east,degrees_north",
+    "parPixel": "X,Y",
+    "pixelRegistration": "LU",
+    "displayOrigin": "LL",
+    "rows": 390,
+    "xOffset": "-1.45000000000000007e-02",
+    "yOffset": "+4.89909999999999997e+01",
+    "xSize": "+2.90000000000000015e-02",
+    "ySize": "+1.79999999999999986e-02"
+  }
+}
+```
+
+`displayOrigin` is `LL` there rather than `UL`, because the file's own first row is
+its southernmost: the first index walks east along row 0 and then north, so a
+reader that assumed the radar's row direction would read the country upside down
+and never notice. Both `xSize` and `ySize` are positive here, because both of this
+product's axes increase with their index; the radar's `ySize` is negative because
+its rows run south from `UL`, and a cell size's sign is the direction its axis
+runs, never a property of the product. The CRS is a sphere of the 6371229 m radius the model itself
+states, and its degrees are 2115.6 m wide at 52°N — which is why the units are
+stated as degrees and a metre figure is never implied. The sphere is the one the
+product's own file names, and a mapping that states two unequal axes or a flattening
+is an ellipsoid rather than that sphere, so it is refused. A `+lon_0`, `+x_0` or `+y_0`
+that is not zero is refused too: the coordinates place the grid absolutely, so a shift
+stated in the projection would be a silently wrong grid rather than an unreadable one.
+Both readers apply the same parser to this text — the one that reads the provider's
+file and the one that reads a payload — so a grid cannot be accepted as one earth on
+the way in and re-drawn as another on the way out. As with the
+radar profile, a reader accepts these words because they have been checked against
+PROJ and the provider's own file, and refuses any others.
 
 `xOffset` and `yOffset` are the corner of cell (0, 0) in the CRS named by
 `dimensionUnits`, `xSize` and `ySize` the edge length of a cell in the same
@@ -512,9 +564,19 @@ does not hold. An empty cache
 serves a catalog with an empty `forecasts` list, which is a true statement rather
 than an absence.
 
+A product nothing was published for is a `404`, and one a cache withdrew is a
+`410`: the same absence to a machine, and not a fault. A client refreshing two
+products reads that absence per product — for the nowcast it is a cache that is
+not serving what makes it a RainVector cache, and for the longer-range forecast it
+is a cache configured for the radar alone, one release behind, or a dataset its
+operator's key cannot read. In the second case the client keeps the snapshot it
+installed last, says the product is not being offered, and is not wrong about the
+weather it does hold (issue #49).
+
 A manifest and the catalog are revalidated on every refresh, so a client's notion
-of "current" costs one conditional `GET`, and an unchanged forecast returns `304`
-with no body
+of "current" costs one conditional `GET` — one per product it holds, since
+"current" is a fact about each forecast separately — and an unchanged forecast
+returns `304` with no body
 ([DESIGN.md 5.2](../DESIGN.md)). An object, addressed by digest, is served
 forever unchanged or not at all.
 

@@ -280,7 +280,7 @@ func TestCompareRefusesWindowsItWillNotGuessAt(t *testing.T) {
 		{"--earliest", "half past six", "--latest", "2026-12-13T06:30:00Z"},
 		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T06:30:00Z", "--spacing", "30s"},
 		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-14T06:00:00Z", "--spacing", "1m"},
-		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T06:30:00Z", "--stale-after", "0s"},
+		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T06:30:00Z", "--stale-after", "-5m"},
 	}
 	for _, window := range cases {
 		flags := compareFlags{

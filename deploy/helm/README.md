@@ -70,7 +70,10 @@ Create the two Secrets first; the chart names them and never creates them,
 exactly as compose mounts files you created. `knmi-open-data-key` is this
 cache's own provider credential — what the ingestion workload reads KNMI with —
 and nothing a client of this deployment needs: the app and the CLI speak to the
-cache address alone, with no key of their own (ADR 0013).
+cache address alone, with no key of their own (ADR 0013). That one key covers
+both products the ingestion workload fetches — the five-minute nowcast and the
+hourly longer-range run; `ingest`'s `--product` flag narrows it to one, which a
+client reports as a product its cache does not offer rather than as an outage.
 
 ```sh
 kubectl -n rainvector create secret generic knmi-open-data-key \

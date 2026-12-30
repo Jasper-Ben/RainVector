@@ -48,7 +48,7 @@ func TestRefreshFromAPublishedCacheEndToEnd(t *testing.T) {
 		t.Fatalf("refreshing from a published cache: %v\n%s", err, stdout.String())
 	}
 	out := stdout.String()
-	if !strings.Contains(out, "refreshed snapshot reference=2026-12-13T06:00:00Z") {
+	if !strings.Contains(out, "refreshed nowcast snapshot reference=2026-12-13T06:00:00Z") {
 		t.Fatalf("the refresh did not report the published forecast:\n%s", out)
 	}
 	installed := installedPayload(t, dir)
@@ -155,8 +155,13 @@ func TestRefreshAsksARealCacheNothingAboutTheTrip(t *testing.T) {
 	}
 
 	requests := cache.log.all()
-	if len(requests) != 2 {
-		t.Fatalf("one refresh made %d requests, want the manifest and the payload: %v", len(requests), requests)
+	// One manifest per product and the one payload the first of them named. This
+	// cache publishes the nowcast alone, so the second manifest is the answer that
+	// says so, and it is still a region name with nothing else beside it — which is
+	// the property worth checking, whether or not the cache serves that product
+	// (issue #49 criterion 5).
+	if len(requests) != 3 {
+		t.Fatalf("one refresh made %d requests, want one manifest per product and the payload: %v", len(requests), requests)
 	}
 	for _, line := range requests {
 		if line.method != http.MethodGet {
@@ -343,7 +348,7 @@ func TestALatePublicationOfAnOlderForecastIsKeptOut(t *testing.T) {
 		t.Fatalf("a late older publication ended the run: %v\n%s", err, second.String())
 	}
 	out := second.String()
-	if !strings.HasPrefix(out, "keeping snapshot") {
+	if !strings.HasPrefix(out, "keeping nowcast snapshot") {
 		t.Errorf("the late publication was installed:\n%s", out)
 	}
 	if !strings.Contains(out, "measured at") {
@@ -424,7 +429,7 @@ func TestADirectoryBelongsToTheCacheItWasInstalledFrom(t *testing.T) {
 	if !strings.Contains(out, "also holds a snapshot from") {
 		t.Errorf("the answer does not say the snapshot came from elsewhere:\n%s", out)
 	}
-	if !strings.HasPrefix(out, "refreshed snapshot") {
+	if !strings.HasPrefix(out, "refreshed nowcast snapshot") {
 		t.Errorf("the newer forecast from the new cache was not installed:\n%s", out)
 	}
 	for _, line := range elsewhere.log.all() {
@@ -491,7 +496,7 @@ func TestARefreshOverHTTPSAnswersWithoutAskingAnything(t *testing.T) {
 		t.Fatalf("a refresh over HTTPS: %v\n%s", err, first.String())
 	}
 	out := first.String()
-	if !strings.HasPrefix(out, "refreshed snapshot") {
+	if !strings.HasPrefix(out, "refreshed nowcast snapshot") {
 		t.Errorf("the HTTPS refresh did not install a snapshot:\n%s", out)
 	}
 	if got, err := fsutil.FileDigest(installedPayload(t, dir)); err != nil {
@@ -507,7 +512,7 @@ func TestARefreshOverHTTPSAnswersWithoutAskingAnything(t *testing.T) {
 	if err := run([]string{"refresh", "--cache", cache.address(), "--dir", dir}, &again); err != nil {
 		t.Fatalf("the second refresh: %v\n%s", err, again.String())
 	}
-	if !strings.HasPrefix(again.String(), "current snapshot") {
+	if !strings.HasPrefix(again.String(), "current nowcast snapshot") {
 		t.Errorf("the second HTTPS refresh re-downloaded, or worse:\n%s", again.String())
 	}
 
@@ -785,7 +790,7 @@ func TestACacheThatOfferedBytesAnotherCacheDeliveredRecordsThem(t *testing.T) {
 	if err := run([]string{"refresh", "--cache", second.address(), "--dir", dir}, &two); err != nil {
 		t.Fatalf("the second cache offering the same forecast: %v\n%s", err, two.String())
 	}
-	if !strings.HasPrefix(two.String(), "current snapshot") {
+	if !strings.HasPrefix(two.String(), "current nowcast snapshot") {
 		t.Errorf("the second cache's offer was answered by a download:\n%s", two.String())
 	}
 	held := recordFor(t, dir, second.address())
@@ -846,7 +851,7 @@ func TestAnUnusableCopyDoesNotOpenTheDoorToOlderWeather(t *testing.T) {
 		t.Fatalf("a refresh whose own copy is unreadable ended the run: %v\n%s", err, again.String())
 	}
 	out := again.String()
-	if !strings.HasPrefix(out, "keeping snapshot") {
+	if !strings.HasPrefix(out, "keeping nowcast snapshot") {
 		t.Errorf("older weather was installed because the local copy could not be read:\n%s", out)
 	}
 	if !strings.Contains(out, "not usable here") {
@@ -1032,5 +1037,23 @@ func TestRefreshReclaimsOnlyThePayloadsItWroteItself(t *testing.T) {
 	}
 	if _, err := os.Stat(sharedFile); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the payload both caches had moved off was left behind: %v", err)
+	}
+}
+
+// dropObject removes the stored object for a payload, which is what a shelf with a
+// hole in it is: the manifest that names it goes on being served.
+func dropObject(t *testing.T, root string, payload []byte) {
+	t.Helper()
+	victim := digestOf(payload)
+	entries, err := os.ReadDir(filepath.Join(root, "objects"))
+	if err != nil {
+		t.Fatalf("the store's shelf cannot be read: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), victim) {
+			if err := os.Remove(filepath.Join(root, "objects", entry.Name())); err != nil {
+				t.Fatalf("drop the object: %v", err)
+			}
+		}
 	}
 }

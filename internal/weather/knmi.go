@@ -5,6 +5,7 @@ package weather
 import (
 	"fmt"
 
+	"github.com/Jasper-Ben/RainVector/internal/geo"
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi"
 )
 
@@ -33,10 +34,18 @@ func KNMI(product *knmi.File, masked *knmi.MaskedForecast) (*Grid, error) {
 		})
 	}
 	return &Grid{
-		Geometry:   product.Geometry,
-		Projection: projection,
-		Steps:      steps,
-		Reference:  product.ReferenceTime,
+		Placement: &geo.Projected{
+			Projection:     projection,
+			Rows:           product.Geometry.Rows,
+			Columns:        product.Geometry.Columns,
+			XOffset:        product.Geometry.XOffset,
+			YOffset:        product.Geometry.YOffset,
+			XSize:          product.Geometry.XSize,
+			YSize:          product.Geometry.YSize,
+			DimensionUnits: product.Geometry.DimUnits,
+		},
+		Steps:     steps,
+		Reference: product.ReferenceTime,
 		Sources: []string{
 			fmt.Sprintf("forecast: %s dataset %s %s, file %s (SHA-256 %s)",
 				knmi.Platform, knmi.RadarForecastDataset, knmi.RadarForecastVersion,

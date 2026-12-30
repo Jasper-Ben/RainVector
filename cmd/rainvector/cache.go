@@ -11,23 +11,27 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
 )
 
-// printCacheAnswer says in the CLI's voice what a cache refresh answered
-// with: the verb, the snapshot that answer describes, and where the record of
-// it lives. The rules behind the verb belong to cacheclient, which both this
+// printCacheAnswer says in the CLI's voice what a cache refresh answered with for
+// one product: the verb, the product it is about, and the snapshot that answer
+// describes. The rules behind the verb belong to cacheclient, which both this
 // command and the Android binding call; this function only speaks.
-func printCacheAnswer(verb string, out io.Writer, dir string, state cacheclient.State) {
+//
+// The product is named on the answer's own line rather than in a line of its own,
+// so that the block a reader sees for a product begins with what happened to that
+// product. One refresh now answers for two of them, and the record that names both
+// is stated once by the caller rather than twice by each block.
+func printCacheAnswer(verb, product string, out io.Writer, dir string, state cacheclient.State) {
 	if state.File == "" {
-		fmt.Fprintf(out, "%s: nothing is installed yet\n", verb)
+		fmt.Fprintf(out, "%s %s: nothing is installed yet\n", verb, product)
 		return
 	}
-	fmt.Fprintf(out, "%s snapshot reference=%s age=%s\n", verb, formatTime(state.Reference),
+	fmt.Fprintf(out, "%s %s snapshot reference=%s age=%s\n", verb, product, formatTime(state.Reference),
 		wallClock().Sub(state.Reference).Truncate(time.Second))
 	fmt.Fprintf(out, "snapshot=%s\n", filepath.Join(dir, state.File))
 	if state.Revision != "" {
 		fmt.Fprintf(out, "source=%s published=%s\n", state.Revision, formatTime(state.PublishedAt))
 	}
 	fmt.Fprintf(out, "valid=%s..%s\n", formatTime(state.ValidFrom), formatTime(state.ValidTo))
-	fmt.Fprintf(out, "cache=%s\n", filepath.Join(dir, cacheclient.StateName))
 }
 
 // printNotes says the observations a refresh noticed on its way to its

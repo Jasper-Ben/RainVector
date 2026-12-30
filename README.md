@@ -2,12 +2,11 @@
 
 RainVector helps cyclists and commuters decide **when to leave on a route they already plan to take**. It compares predicted rain along the route at different departure times. The initial focus is the Netherlands, using KNMI radar forecasts.
 
-**Status: first buildable slice.** The offline CLI works: point it at a GPX route and a forecast snapshot a `rainvector refresh` installed — one immutable file, delivered by a cache — and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one from a RainVector cache, hosted or self-hosted, with no key of yours and nothing about your trip in the request ([ADR 0013](docs/adr/0013-reach-the-weather-only-through-a-cache.md)). An Android cache-only preview now builds from this repository (see [Development](#development)); the public hosted cache is live, and a cache is also something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
+**Status: first buildable slice.** The offline CLI works: point it at a GPX route and the weather a `rainvector refresh` installed — immutable payload files, delivered by a cache, one per forecast product — and it reports rain depth, wet duration, peak intensity, coverage, forecast age, and provenance for one departure, or compares a whole departure window — with no network access. A newer forecast arrives only when you ask for it: `rainvector refresh` fetches one from a RainVector cache, hosted or self-hosted, with no key of yours and nothing about your trip in the request ([ADR 0013](docs/adr/0013-reach-the-weather-only-through-a-cache.md)). An Android cache-only preview now builds from this repository (see [Development](#development)); the public hosted cache is live, and a cache is also something you can run yourself. The [feasibility milestones](https://github.com/Jasper-Ben/RainVector/issues/1) validated real KNMI forecast files against reference tools on desktop and a Google-free Android emulator.
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
-  --depart 2026-12-13T06:00:00Z \
-  --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
+  --depart 2026-12-13T06:00:00Z
 ```
 
 A departure with no forecast coverage prints "no-estimate", never a dry zero; partial coverage qualifies every metric as describing only the covered stretch.
@@ -16,8 +15,7 @@ Where the route goes is one question and how long the trip takes is another, so 
 
 ```sh
 go run ./cmd/rainvector trip --gpx ride.gpx --recorded-timings \
-  --depart 2026-12-13T06:00:00Z \
-  --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
+  --depart 2026-12-13T06:00:00Z
 ```
 
 `--recorded-timings` is an opt-in because a recording's timestamps belong to the day they were written: they become **elapsed time only**, so uneven legs and a half-hour stop survive into the answer, while the date of the recording is discarded and never becomes a departure. The recorded timings change only how long the trip takes and where the traveler is at each minute; the rain still comes from the forecast. Measured on one route through a rain band at one departure: 0.78 mm of rain depth and 31 minutes of wet time over 50 minutes, stop included, against 0.33 mm and 25 minutes wet over 1 h 24 min for the same path at 30 km/h. Every answer says which timing it used (`timing=recorded` or `timing=speed 30.0 km/h`). Timestamps that are missing, unreadable, or running backwards refuse the option, and the path still times out fine at a `--speed`.
@@ -37,8 +35,7 @@ Comparing a window checks both ends of it, plus every `--spacing` interval ancho
 
 ```sh
 go run ./cmd/rainvector compare --gpx ride.gpx --speed 28 \
-  --earliest 2026-12-13T06:00:00Z --latest 2026-12-13T07:30:00Z --spacing 5m \
-  --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
+  --earliest 2026-12-13T06:00:00Z --latest 2026-12-13T07:30:00Z --spacing 5m
 ```
 
 Refreshing weather is a separate, explicit action, and the one thing it needs to know is which cache to ask (`--help` names the directory it installs into):
@@ -51,11 +48,10 @@ To explicitly select RainVector's hosted cache instead, use `rainvector refresh 
 `rainvector cache test --hosted` checks it without selecting or installing anything.
 `--hosted` and `--cache` are mutually exclusive.
 
-`refresh` prints the selected cache, the cache whose record describes the snapshot, and the exact snapshot it installed — the same path then feeds any offline evaluation:
+`refresh` prints the selected cache, the cache whose record describes each snapshot, and the exact files it installed. `trip` and `compare` then read that directory's records and evaluate the whole installed set, which is what a combined answer is made of; `--snapshot <file>` names payloads directly instead — repeat it for each product, and a payload says which product it is, so nothing has to be labelled twice:
 
 ```sh
-go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
-  --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
+go run ./cmd/rainvector trip --gpx ride.gpx --speed 28
 ```
 
 A machine that has never been pointed at a cache does not pick one for you: it says what the two choices are and contacts nothing until you name one. The directory remembers the last cache whose forecast it accepted, including a successful revalidation that installs nothing. A failed refresh or a `keeping` answer for an older forecast does not switch the remembered cache. The next bare `refresh` names that address before asking it. There is no provider key to configure anywhere in the clients — that credential belongs to whoever runs a cache's ingestion, which is what makes a self-hosted cache the way to use RainVector without RainVector. The one credential a client can hold is the user and password a private cache's front door asks for, and it goes to that address and nowhere else: in the CLI that credential is read from `--auth-file`, which the CLI accepts only beside the `--cache` it belongs to.
@@ -63,8 +59,7 @@ A machine that has never been pointed at a cache does not pick one for you: it s
 That fetches the whole Netherlands forecast and its full horizon as one immutable snapshot: no route, no departure time, no coordinates and no key in the request, because the request is the same for every region resident on the machine [issue #9](https://github.com/Jasper-Ben/RainVector/issues/9). Offline evaluation reads only that payload — never the provider's HDF5 pair ([ADR 0005](docs/adr/0005-publish-immutable-forecast-snapshots.md)):
 
 ```sh
-go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
-  --snapshot "$HOME/.cache/rainvector/knmi/snapshot-<sha256>.bin.zz"
+go run ./cmd/rainvector trip --gpx ride.gpx --speed 28
 ```
 
 A refresh that finds nothing new revalidates what is installed with one conditional request and leaves the reported age alone; a cache that is unreachable, incompatible, oversized or corrupt never replaces a usable local copy. A refresh also never installs a forecast measured *earlier* than the one already installed, whoever published it: a late arrival or a stale mirror cannot make your forecast older, and the answer says `keeping` with the reason instead. Pointing `--cache` at a different operator leaves that other operator's payload files in the directory untouched, and sends them no validator they did not issue. A failed refresh never switches sources on its own, and no client can address the provider at all: naming `https://api.dataplatform.knmi.nl` as a cache is refused, because that host speaks no RainVector protocol and a cache credential has no business travelling there.
@@ -109,7 +104,7 @@ go run ./cmd/rainvector-cache prune --root /var/lib/rainvector-cache
 
 Serving beyond loopback requires `--base-url https://cache.example`, which is also the address the cache's own documents name; a plain HTTP cache answers only loopback requests, because that plaintext is the hop between it and its proxy, and an address given to the CLI is HTTPS wherever it points. The store deletes nothing on its own initiative: an object leaves the shelf only when `prune` runs and the store's own expiry promises say nobody can still ask for it.
 
-It recommends a departure only when the forecast covers that candidate's whole trip, ranking the fully covered ones by rain depth, then wet duration, then earliest departure. Candidates with gaps stay listed as partial and are never ranked as dry, and if none is fully covered the answer says so instead of naming a winner. The answer also reports the snapshot's age, the span it predicts and the span it measured, so you can see which candidates ran past the end of the forecast and which rested on rain that had already fallen. `--stale-after` (15 minutes by default, provisional) marks an old snapshot; a stale one that still covers every candidate can still carry a recommendation. A window needing more than 1000 candidates is refused with the spacing to ask for instead of being shortened.
+It recommends a departure only when the forecast covers that candidate's whole trip, ranking the fully covered ones by rain depth, then wet duration, then earliest departure. Candidates with gaps stay listed as partial and are never ranked as dry, and if none is fully covered the answer says so instead of naming a winner. The answer also reports the snapshot's age, the span it predicts and the span it measured, so you can see which candidates ran past the end of the forecast and which rested on rain that had already fallen. Each product is judged against its own freshness limit — 15 minutes for the nowcast, 5 hours for the longer-range forecast, both provisional bounds on the provider's publication delay rather than measured skill — and an answer says which product went past its own. `--stale-after` replaces the limit for one invocation when one product answers — a nowcast and a model together are refused, because one number cannot age a five-minute nowcast and an hourly model together — which is what asking "what if I had accepted weather this old" is for; a stale product that still covers every candidate can still carry a recommendation. A window needing more than 1000 candidates is refused with the spacing to ask for instead of being shortened.
 
 ## What RainVector will do
 

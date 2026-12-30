@@ -105,7 +105,12 @@ func RefreshFromCache(request string) (string, error) {
 			"message": "that address is the KNMI Open Data API, not a RainVector cache; this app gets weather from a cache and holds no provider key",
 		}), nil
 	}
-	result, err := cacheclient.Refresh(context.Background(), client, req.Dir)
+	// The nowcast, and only the nowcast: this binding answers from a single
+	// product, and the longer-range forecast would cost a device a new 11 MB
+	// every hour for weather nothing here asks about. The combined answer that
+	// would want it belongs to the app's own contract, which is a change of its
+	// own to make (issue #48, #49).
+	result, err := cacheclient.Refresh(context.Background(), client, req.Dir, snapshot.NowcastProduct)
 	out := map[string]any{}
 	if err != nil {
 		out["status"] = "failed"
@@ -260,7 +265,9 @@ func fillSnapshot(out map[string]any, opened *snapshot.Snapshot, state cacheclie
 // asked for it (issue #1 story 40; issue #17 criterion 3).
 func sourceRecord(dir, base string) (cacheclient.State, string) {
 	book, note := cacheclient.ReadBook(dir)
-	return book.Record(base), note
+	// The product this binding answers from, which is the one its refresh installs
+	// rather than a rule about what a directory may hold.
+	return book.Record(base, snapshot.NowcastProduct), note
 }
 
 // stateObject is a cache record as data — the same fields every layer of

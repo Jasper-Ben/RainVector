@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"github.com/Jasper-Ben/RainVector/internal/provider/knmi/opendata"
 	"github.com/Jasper-Ben/RainVector/internal/server/ingest"
 	"github.com/Jasper-Ben/RainVector/internal/server/storage"
+	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
 // The ingest command is where the loop, the Open Data client, the key, and
@@ -298,7 +300,7 @@ func TestOldIngestStatusPutIsRefusedAfterBucketTakeover(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("the old ingest kept running after takeover")
 	}
-	if got, seen, err := next.IngestStatus(ctx); err != nil || !seen || got != want {
+	if got, seen, err := next.IngestStatus(ctx); err != nil || !seen || !equalStatus(got, want) {
 		t.Errorf("the new holder's status did not survive: got %+v, present %t, err %v", got, seen, err)
 	}
 }
@@ -472,4 +474,78 @@ func (fake *openDataFake) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// equalStatus compares two reports, which are not comparable with == because a
+// product's page of one is a map.
+func equalStatus(got, want storage.IngestStatus) bool {
+	return reflect.DeepEqual(got, want)
+}
+
+// TestTheProductFlagNamesEachFeedOnce: `--product` exists so an operator can run a
+// cache with one feed, and naming the same product twice is a typo with a cost: two
+// feeds for one product would ask the provider the same listing twice per round and
+// spend the polling allowance of a product that has no second feed to spend it on.
+func TestTheProductFlagNamesEachFeedOnce(t *testing.T) {
+	both, err := (&ingestCmd{}).feeds()
+	if err != nil {
+		t.Fatalf("no --product flag names every feed this cache ingests: %v", err)
+	}
+	if len(both) != len(snapshot.Products) {
+		t.Errorf("the default feeds are %d, want one per product", len(both))
+	}
+
+	for _, test := range []struct {
+		name   string
+		args   []string
+		wanted []string
+		fails  string
+	}{
+		{
+			name:   "one product",
+			args:   []string{"longer-range"},
+			wanted: []string{"longer-range"},
+		},
+		{
+			name:   "both in either order",
+			args:   []string{"longer-range", "nowcast"},
+			wanted: []string{"longer-range", "nowcast"},
+		},
+		{
+			name:  "one product twice",
+			args:  []string{"nowcast", "nowcast"},
+			fails: "named twice",
+		},
+		{
+			name:  "a product this cache does not ingest",
+			args:  []string{"nowcast-annual"},
+			fails: "not a product this cache ingests",
+		},
+	} {
+		sources, err := (&ingestCmd{Products: test.args}).feeds()
+		if test.fails != "" {
+			switch {
+			case err == nil:
+				t.Errorf("%s: accepted %v, want the refusal to say %q", test.name, keys(sources), test.fails)
+			case !strings.Contains(err.Error(), test.fails):
+				t.Errorf("%s: refused with %q, want %q", test.name, err, test.fails)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", test.name, err)
+			continue
+		}
+		if got := keys(sources); strings.Join(got, ",") != strings.Join(test.wanted, ",") {
+			t.Errorf("%s: the feeds are %v, want %v", test.name, got, test.wanted)
+		}
+	}
+}
+
+func keys(sources []ingest.Source) []string {
+	named := make([]string, len(sources))
+	for index, source := range sources {
+		named[index] = source.Product.Key
+	}
+	return named
 }

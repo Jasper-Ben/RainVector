@@ -35,6 +35,15 @@ type IngestStatus struct {
 	// about it.
 	LastFailureAt time.Time `json:"lastFailureAt,omitempty"`
 	LastFailure   string    `json:"lastFailure,omitempty"`
+
+	// Products reports the same numbers per product, keyed by the product key a
+	// client's refresh names. The aggregate fields above are their sum and their
+	// newest, so a reader that knows nothing of the products still reads a
+	// cache-wide truth — which is what those fields always meant, and why a
+	// status file written before there were two products needs no migration: the
+	// first ingest round of the new build writes the products beside the totals
+	// it just read.
+	Products map[string]IngestStatus `json:"products,omitempty"`
 }
 
 // IngestLease is one acquisition of the store's ingest lease.

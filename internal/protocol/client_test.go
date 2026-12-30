@@ -265,13 +265,17 @@ func TestClientFailuresThatMustNotTouchAnInstalledSnapshot(t *testing.T) {
 			wants: ErrUnavailable,
 		},
 		{
+			// Nothing at that address is its own answer: a cache serving one product
+			// and not another says exactly this about the one it does not publish, and
+			// a caller with two products to ask about cannot treat that as a failure
+			// (issue #49 criterion 3).
 			name:   "a forecast it does not have",
 			handle: http.NotFound,
 			fetch: func(t *testing.T, c *Client) error {
 				_, _, err := c.Forecast(t.Context(), "knmi", "nl", "")
 				return err
 			},
-			wants: ErrUnavailable,
+			wants: ErrMissing,
 		},
 		{
 			name: "a protocol this client does not speak",

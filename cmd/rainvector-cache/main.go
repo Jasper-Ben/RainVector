@@ -87,7 +87,16 @@ func (cmd *publishCmd) Run(host runContext) error {
 	if err != nil {
 		return err
 	}
-	if err := snapshot.KNMIRadarDomain.Check(opened); err != nil {
+	// The domain comes from the product the payload says it is, because the
+	// payload is the only statement here about what is being published: an
+	// operator pointing a cache at a longer-range snapshot must not have to
+	// name a second flag that could disagree with the bytes.
+	product, known := snapshot.ProductForRegion(opened.Region())
+	if !known {
+		return fmt.Errorf("refusing to publish this payload: it is %s/%s %s as %s, which is not a product this cache knows",
+			opened.Region().Provider, opened.Region().Dataset, opened.Region().DatasetVersion, opened.Region().ID)
+	}
+	if err := product.Domain.Check(opened); err != nil {
 		return fmt.Errorf("refusing to publish this payload: %w", err)
 	}
 	store, err := cmd.Store.open(&storage.Options{Logf: logCache})
@@ -457,6 +466,14 @@ type ingestCmd struct {
 	NotificationKeyFile string        `name:"notification-key-file" type:"path" help:"File holding the Notification Service token, for the deployment whose notification token is not its Open Data key. KNMI_NOTIFICATION_SERVICE_KEY is honoured when no file is configured; without either, the Open Data key is offered."`
 	PollInterval        time.Duration `type:"duration" default:"5m" help:"First fallback poll spacing; quiet rounds back off from it. Against the live KNMI feed it is never below the feed's own five-minute cadence, however set (KNMI fair use); only a loop pointed at a test endpoint may poll faster."`
 
+	// Products names which of the two forecasts this cache ingests, by the
+	// same key a client's refresh uses. Empty is both, which is what a cache
+	// is for; naming one is a deployment's answer to a key that cannot read
+	// the other dataset or an uplink that cannot pay for it. The provider
+	// needs no second secret either way: one Open Data key lists and fetches
+	// both datasets, and the notification token is unchanged.
+	Products []string `name:"product" help:"Ingest only this product: nowcast (the five-minute radar nowcast) or longer-range (the hourly HARMONIE run). Repeat the flag for both; empty ingests both. A cache that publishes one product leaves every device that asks for the trip's whole answer short of half of it."`
+
 	// logf receives the loop's lines; the test puts its own here rather
 	// than fighting the process-global stderr for them.
 	logf func(format string, args ...any)
@@ -516,11 +533,21 @@ func (cmd *ingestCmd) ingest(host runContext, store *storage.Store, key string) 
 	if logf == nil {
 		logf = logCache
 	}
+	// One client for both feeds, and one notice log beside it: the provider
+	// says in a response header that a dataset is going away, and the only
+	// person who can act on that is the operator of the cache that ingests it.
+	deprecations := new(opendata.DeprecationLog)
+	sources, err := cmd.feeds()
+	if err != nil {
+		return err
+	}
 	return ingest.Run(ctx, &ingest.Options{
 		Started:      func() { fmt.Fprintf(host.stdout, "ingesting into %s\n", store.Shelf()) },
 		Store:        store,
-		Provider:     &opendata.Client{BaseURL: cmd.APIURL, APIKey: key},
+		Provider:     &opendata.Client{BaseURL: cmd.APIURL, APIKey: key, Deprecations: deprecations},
 		Subscriber:   subscriber,
+		Sources:      sources,
+		Deprecations: deprecations,
 		PollInterval: cmd.PollInterval,
 		Logf:         logf,
 		// An endpoint that is not KNMI's own is the provider somebody
@@ -528,6 +555,40 @@ func (cmd *ingestCmd) ingest(host runContext, store *storage.Store, key string) 
 		// minute, because the minute is a promise made to KNMI.
 		TestPace: opendata.IsLoopback(cmd.APIURL),
 	})
+}
+
+// feeds is which products this cache ingests, named the way a client's refresh
+// names them. Both by default, because a cache that published only one would
+// leave every device that asked for the trip's whole answer short of half of it.
+// One product is the flag's for a deployment whose key cannot read the other
+// dataset, or whose uplink cannot pay for 11 MB an hour of rain nobody asked
+// about — and it is stated as a flag rather than guessed from the key, because a
+// cache that silently dropped a product would be a cache whose clients cannot
+// tell an outage from a policy.
+func (cmd *ingestCmd) feeds() ([]ingest.Source, error) {
+	named := cmd.Products
+	if len(named) == 0 {
+		return ingest.DefaultSources, nil
+	}
+	var sources []ingest.Source
+	namedOnce := map[string]bool{}
+	for _, name := range named {
+		source, ok := ingest.SourceForKey(name)
+		if !ok {
+			return nil, fmt.Errorf("--product %q is not a product this cache ingests; the choices are %s and %s",
+				name, snapshot.NowcastProduct.Key, snapshot.LongerRangeProduct.Key)
+		}
+		if namedOnce[source.Product.Key] {
+			// One feed per product, because a second would ask the same provider the
+			// same questions twice over and spend the polling allowance of a product
+			// that has no second feed to spend it on.
+			return nil, fmt.Errorf("--product %s was named twice: this cache runs one feed per product",
+				source.Product.Key)
+		}
+		namedOnce[source.Product.Key] = true
+		sources = append(sources, source)
+	}
+	return sources, nil
 }
 
 // providerKey reads the Open Data key the way rainvector refresh reads it —

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
+	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
 const (
@@ -253,12 +254,17 @@ func TestRefreshDoesNotActivateAnOlderRevalidatedSource(t *testing.T) {
 				if err != nil {
 					t.Fatalf("revalidating older source: %v\n%s", err, out.String())
 				}
-				if !strings.HasPrefix(out.String(), "keeping snapshot") || !strings.Contains(out.String(), "snapshot-record-cache="+newer.address()) {
+				if !strings.HasPrefix(out.String(), "keeping nowcast snapshot") || !strings.Contains(out.String(), "snapshot-record-cache="+newer.address()) {
 					t.Errorf("older revalidation did not keep the newer snapshot:\n%s", out.String())
 				}
 			}
-			if response == "missing-reference" && len(older.requests.all()) != 1 {
-				t.Errorf("missing reference triggered a payload download: %v", older.requests.all())
+			if response == "missing-reference" {
+				// Deciding not to install still reads the catalog and the manifest, and
+				// one refresh now asks for two products; what it must not do is fetch
+				// the bytes it has just refused to keep (issue #49 criterion 3).
+				if got := objectRequests(older.requests.all()); len(got) != 0 {
+					t.Errorf("missing reference triggered a payload download: %v", got)
+				}
 			}
 			older.requests.reset()
 			newer.requests.reset()
@@ -307,9 +313,22 @@ func TestHostedFlagUsesTheSharedAddress(t *testing.T) {
 			t.Errorf("%v did not identify the hosted address:\n%s", args, out.String())
 		}
 	}
+	// One refresh, both products: the catalog, the nowcast's manifest and its
+	// payload, the longer-range manifest this cache does not serve, and then a
+	// second refresh that revalidates the nowcast conditionally and asks the
+	// optional product's manifest again — again, because a cache that has never
+	// answered it has no validator to remember, and the answer's absence is a
+	// note rather than a failure (issue #49 criterion 3).
 	requests := cache.requests.all()
-	if len(requests) != 4 || requests[3].etag == "" {
-		t.Errorf("expected catalog, manifest, payload, and conditional revalidation: %v", requests)
+	if len(requests) != 6 {
+		t.Errorf("expected catalog, both products' manifests, the payload, and conditional revalidation: %v", requests)
+	} else {
+		if requests[3].path != "/api/v1/forecasts/knmi/nl-model/latest.json" {
+			t.Errorf("the first refresh never asked the optional product: %v", requests)
+		}
+		if requests[4].etag == "" {
+			t.Errorf("the second refresh re-fetched the nowcast's manifest instead of revalidating it: %v", requests)
+		}
 	}
 }
 
@@ -348,4 +367,90 @@ func TestRefreshHasNoWayToAskTheProvider(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, cacheclient.StateName)); !os.IsNotExist(err) {
 		t.Errorf("a refused refresh installed something anyway: %v", err)
 	}
+}
+
+// TestHostedModeBringsBothProducts: RainVector's hosted cache is the same protocol as
+// a self-hosted one, so a traveller using it gets the same two products from one
+// explicit refresh, from a real publication rather than a handler written for the
+// test. The hosted address is one name the tests cannot publish, so the only thing
+// stand-in here is DNS: the traffic is forwarded to a cache of the same code, on the
+// same protocol, serving the same payloads — and neither product is asked for twice,
+// because both answers carry a validator the second refresh can send (issue #49
+// criterion 4, DESIGN.md 5.2).
+func TestHostedModeBringsBothProducts(t *testing.T) {
+	narrowerLongerRangeGrid(t)
+	radar := payloadOfPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5")
+	model := decemberLongerRangePayload(t)
+	cache := servePublished(t, t.TempDir(),
+		publication{payload: radar, at: time.Date(2026, 12, 13, 6, 15, 0, 0, time.UTC)},
+		publication{payload: model, at: time.Date(2026, 12, 13, 6, 30, 0, 0, time.UTC)},
+	)
+
+	previous := http.DefaultTransport
+	http.DefaultTransport = hostedForward{target: cache}
+	t.Cleanup(func() { http.DefaultTransport = previous })
+
+	dir := t.TempDir()
+	for round, args := range [][]string{
+		{"cache", "test", "--hosted"},
+		{"refresh", "--hosted", "--dir", dir},
+		{"refresh", "--hosted", "--dir", dir},
+	} {
+		var out bytes.Buffer
+		if err := run(args, &out); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out.String())
+		}
+		if !strings.Contains(out.String(), cacheclient.HostedBase()) {
+			t.Errorf("%v did not identify the hosted address:\n%s", args, out.String())
+		}
+		if round != 1 {
+			continue
+		}
+		for _, product := range snapshot.Products {
+			if !strings.Contains(out.String(), "refreshed "+product.Key) {
+				t.Errorf("the hosted refresh did not bring %s:\n%s", product.Key, out.String())
+			}
+			if installedPayloadFor(t, dir, product) == "" {
+				t.Errorf("the hosted refresh installed no %s payload:\n%s", product.Key, out.String())
+			}
+		}
+	}
+
+	// Two payloads fetched in total — once each — and the second refresh asked for
+	// both manifests conditionally, which is what a validator in the book is for.
+	var fetched, revalidated int
+	for _, ask := range cache.log.all() {
+		switch {
+		case strings.HasPrefix(ask.path, "/api/v1/objects/"):
+			fetched++
+		case strings.HasSuffix(ask.path, "latest.json") && ask.etag != "":
+			revalidated++
+		}
+	}
+	if fetched != len(snapshot.Products) {
+		t.Errorf("%d payloads were fetched for two products across three commands, want one each: %v",
+			fetched, cache.log.all())
+	}
+	if revalidated != len(snapshot.Products) {
+		t.Errorf("the second refresh revalidated %d manifests conditionally, want %d: %v",
+			revalidated, len(snapshot.Products), cache.log.all())
+	}
+}
+
+// hostedForward answers the hosted address from a cache of this test's, which is how
+// a test exercises the hosted path without controlling the name. Everything else is
+// the real client, the real protocol, and a real publication on disk.
+type hostedForward struct {
+	target *servedCache
+}
+
+func (forward hostedForward) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme+"://"+req.URL.Host != cacheclient.HostedBase() {
+		return nil, fmt.Errorf("unexpected network destination: %s", req.URL)
+	}
+	forwarded := req.Clone(req.Context())
+	forwarded.URL.Scheme = forward.target.server.URL[:len("https")]
+	forwarded.URL.Host = forward.target.server.URL[len("https://"):]
+	forwarded.Host = ""
+	return forward.target.server.Client().Do(forwarded)
 }

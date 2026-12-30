@@ -714,6 +714,21 @@ type objectIndex struct {
 
 // index walks the file once and remembers every object and attribute value.
 func index(handle *hdf5.File) (*objectIndex, error) {
+	found := walkObjects(handle)
+	if _, ok := found.objects["geographic"]; !ok {
+		return nil, errors.New("knmi: no geographic group: not a KNMI radar product")
+	}
+	if _, ok := found.objects["overview"]; !ok {
+		return nil, errors.New("knmi: no overview group: not a KNMI radar product")
+	}
+	return found, nil
+}
+
+// walkObjects visits every object of a file and remembers it, along with the
+// attributes of every group it could read. A dataset's own attributes are read on
+// the spot by `read` rather than collected here, which is what lets one walk serve
+// both products this package reads however differently they are laid out.
+func walkObjects(handle *hdf5.File) *objectIndex {
 	found := &objectIndex{objects: map[string]hdf5.Object{}, attrs: map[string]map[string]any{}}
 	handle.Walk(func(path string, object hdf5.Object) {
 		name := strings.Trim(path, "/")
@@ -734,13 +749,7 @@ func index(handle *hdf5.File) (*objectIndex, error) {
 			found.attrs[name] = values
 		}
 	})
-	if _, ok := found.objects["geographic"]; !ok {
-		return nil, errors.New("knmi: no geographic group: not a KNMI radar product")
-	}
-	if _, ok := found.objects["overview"]; !ok {
-		return nil, errors.New("knmi: no overview group: not a KNMI radar product")
-	}
-	return found, nil
+	return found
 }
 
 func (ix *objectIndex) dataset(path string) (*hdf5.Dataset, error) {

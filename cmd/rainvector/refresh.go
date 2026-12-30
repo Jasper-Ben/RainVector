@@ -6,11 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
-	"github.com/Jasper-Ben/RainVector/internal/protocol"
-
 	"os"
 	"path/filepath"
+
+	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
+	"github.com/Jasper-Ben/RainVector/internal/protocol"
+	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
 // refreshCmd asks one RainVector cache for a newer forecast and installs what
@@ -79,16 +80,32 @@ func (cmd *refreshCmd) Run(host runContext) error {
 			fmt.Sprintf("refreshing from the cache this directory remembers: %s", client.Base),
 		})
 	}
-	result, err := cacheclient.Refresh(context.Background(), client, dir)
-	if result.Verb != "" {
-		printCacheAnswer(result.Verb, host.stdout, dir, result.State)
-		if result.State.Base != "" {
-			fmt.Fprintf(host.stdout, "snapshot-record-cache=%s\n", result.State.Base)
+	// One attempt per product, from the one cache this machine named: both
+	// products live behind the same address, and a refresh that fetched only the
+	// first would leave the combined answer with nothing to say past two hours —
+	// while a refresh that let one broken product stop the other would make a
+	// provider's bad hour into no weather at all (issue #49 criteria 3 and 4).
+	attempts := make([]cacheclient.Attempt, 0, len(snapshot.Products))
+	for _, product := range snapshot.Products {
+		attempts = append(attempts, cacheclient.Attempt{Product: product, Client: client})
+	}
+	outcomes := cacheclient.RefreshAll(context.Background(), dir, attempts)
+	var failed []error
+	for _, outcome := range outcomes {
+		if outcome.Result.Verb != "" {
+			printCacheAnswer(outcome.Result.Verb, outcome.Product.Name, host.stdout, dir, outcome.Result.State)
+			if outcome.Result.State.Base != "" {
+				fmt.Fprintf(host.stdout, "snapshot-record-cache=%s\n", outcome.Result.State.Base)
+			}
+		}
+		printNotes(host.stdout, outcome.Result.Notes)
+		if outcome.Err != nil {
+			failed = append(failed, fmt.Errorf("%s: %w", outcome.Product.Name, outcome.Err))
 		}
 	}
 	fmt.Fprintf(host.stdout, "cache-selected=%s\n", client.Base)
-	printNotes(host.stdout, result.Notes)
-	return err
+	fmt.Fprintf(host.stdout, "cache=%s\n", filepath.Join(dir, cacheclient.StateName))
+	return errors.Join(failed...)
 }
 
 // cacheToRefresh is the address a refresh asks, and whether it was remembered

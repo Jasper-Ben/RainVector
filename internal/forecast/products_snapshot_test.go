@@ -356,8 +356,7 @@ func nowcastSnapshot(t *testing.T) (*snapshot.Snapshot, time.Time) {
 // neighbour's value into the answer.
 func cellCentre(t *testing.T, opened *snapshot.Snapshot, row, column int) forecast.Coordinate {
 	t.Helper()
-	east, north := opened.Weather().Geometry.CellCenter(row, column)
-	latitude, longitude := opened.Projection().Inverse(east, north)
+	latitude, longitude := opened.Placement().Centre(float64(row), float64(column))
 	return coord(latitude, longitude)
 }
 

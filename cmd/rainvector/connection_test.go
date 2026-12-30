@@ -19,6 +19,7 @@ import (
 
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
+	"github.com/Jasper-Ben/RainVector/internal/snapshot"
 )
 
 // The traveler's question before pointing a machine at somebody's cache: is it
@@ -386,7 +387,7 @@ func directoryState(t *testing.T, dir string) string {
 	if err := json.Unmarshal(raw, &book); err != nil {
 		return "unreadable " + cacheclient.StateName + ": " + err.Error()
 	}
-	state := book.Answer()
+	state := book.Answer(snapshot.NowcastProduct)
 	digest, err := digestFile(filepath.Join(dir, state.File))
 	if err != nil {
 		return "unreadable payload " + state.File + ": " + err.Error()

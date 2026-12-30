@@ -39,10 +39,18 @@ func testGrid(t *testing.T) (*weather.Grid, *geo.PolarStereographic) {
 	}
 	from := time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC)
 	grid := &weather.Grid{
-		Geometry:   geometry,
-		Projection: projection,
-		Reference:  from.Add(-5 * time.Minute),
-		Sources:    []string{"synthetic"},
+		Placement: &geo.Projected{
+			Projection:     projection,
+			Rows:           geometry.Rows,
+			Columns:        geometry.Columns,
+			XOffset:        geometry.XOffset,
+			YOffset:        geometry.YOffset,
+			XSize:          geometry.XSize,
+			YSize:          geometry.YSize,
+			DimensionUnits: "KM,KM",
+		},
+		Reference: from.Add(-5 * time.Minute),
+		Sources:   []string{"synthetic"},
 		Steps: []weather.Step{{
 			From: from, To: from.Add(5 * time.Minute),
 			Calibration: knmi.Calibration{Scale: 0.01, OutOfImage: 65535, MissingRaw: 65534},
@@ -56,7 +64,14 @@ func testGrid(t *testing.T) (*weather.Grid, *geo.PolarStereographic) {
 // cell centers sit at integer coordinates.
 func at(t *testing.T, grid *weather.Grid, projection *geo.PolarStereographic, row, column float64, when time.Time) forecast.Sample {
 	t.Helper()
-	east, north := grid.Geometry.Corner(row+0.5, column+0.5)
+	placed, ok := grid.Placement.(*geo.Projected)
+	if !ok {
+		t.Fatalf("the test grid's placement is %T, want the projected grid it states", grid.Placement)
+	}
+	// The corner of the cell whose centre is at (row, column), which is the
+	// arithmetic the sampler inverts, done here instead.
+	east := placed.XOffset + (column+0.5)*placed.XSize
+	north := -placed.YOffset + (row+0.5)*placed.YSize
 	lat, lon := projection.Inverse(east, north)
 	sample, err := grid.At(forecast.Coordinate{Latitude: lat, Longitude: lon}, when)
 	if err != nil {

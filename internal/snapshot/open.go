@@ -31,14 +31,20 @@ import (
 // compressed planes once every step has been decoded. It is safe for one
 // evaluation at a time, as a Grid is.
 type Snapshot struct {
-	metadata   Metadata
-	grid       *weather.Grid
-	projection *geo.PolarStereographic
+	metadata Metadata
+	grid     *weather.Grid
 
 	// planes holds the inflated mask and the two byte planes until the last
 	// step has been assembled into samples of its own; codes holds what each
-	// step became, in step order.
+	// step became, in step order. mask is the coverage bitmap on its own, kept
+	// for as long as the snapshot lives: it is the smallest part of the body,
+	// every step folds it in, and a reader that asks what this payload claims
+	// about which cells it can answer has to be able to ask after the last
+	// raster has been read and its planes released. It is therefore a copy — an
+	// alias of the body would keep the whole of it alive behind the excuse of
+	// nineteen kilobytes.
 	planes []byte
+	mask   []byte
 	codes  [][]uint16
 }
 
@@ -155,19 +161,16 @@ func Open(payload []byte) (*Snapshot, error) {
 		return nil, fmt.Errorf("snapshot: the samples do not match the digest the payload states: %x", got[:])
 	}
 
-	projection, err := geo.PolarStereographicFromProj4(metadata.Grid.CRS)
+	placement, err := placementOf(&metadata.Grid)
 	if err != nil {
-		return nil, fmt.Errorf("snapshot: %w", err)
-	}
-	if err := checkProjection(&metadata.Grid, projection); err != nil {
 		return nil, err
 	}
 
 	snapshot := &Snapshot{
-		metadata:   metadata,
-		projection: projection,
-		planes:     inflated,
-		codes:      make([][]uint16, len(metadata.Steps)),
+		metadata: metadata,
+		planes:   inflated,
+		mask:     bytes.Clone(inflated[:maskBytes(metadata.Grid.Rows*metadata.Grid.Columns)]),
+		codes:    make([][]uint16, len(metadata.Steps)),
 	}
 	// Every step decodes itself the first time a sample needs it, which is how
 	// weather.Grid already reads a provider pair: a trip over three intervals
@@ -184,13 +187,11 @@ func Open(payload []byte) (*Snapshot, error) {
 		})
 	}
 
-	geometry := geometryOf(metadata.Grid)
 	snapshot.grid = &weather.Grid{
-		Geometry:   geometry,
-		Projection: projection,
-		Steps:      steps,
-		Reference:  metadata.ReferenceTime,
-		Sources:    provenanceLines(&metadata),
+		Placement: placement,
+		Steps:     steps,
+		Reference: metadata.ReferenceTime,
+		Sources:   provenanceLines(&metadata),
 	}
 	return snapshot, nil
 }
@@ -228,9 +229,10 @@ func (s *Snapshot) Provenance() []string { return s.grid.Provenance() }
 // rasters twice.
 func (s *Snapshot) Weather() *weather.Grid { return s.grid }
 
-// Projection is the transform between a route and the grid, for a reader that
-// wants to name a cell rather than a place.
-func (s *Snapshot) Projection() *geo.PolarStereographic { return s.projection }
+// Placement is the grid the samples sit on, for a reader that wants to name a
+// cell rather than a place — and which is what says whether that cell is a
+// square kilometre of a projected grid or 0.029 degrees of a model's.
+func (s *Snapshot) Placement() geo.Grid { return s.grid.Placement }
 
 // Validity is the span the snapshot makes predictions over: the reference time
 // to the end of the last step.
@@ -294,10 +296,17 @@ func (s *Snapshot) parts() (mask, high, low []byte) {
 	cells := s.metadata.Grid.Rows * s.metadata.Grid.Columns
 	bits := maskBytes(cells)
 	mask = s.planes[:bits]
-	stepBytes := cells
-	high = s.planes[bits : bits+len(s.metadata.Steps)*stepBytes]
-	low = s.planes[bits+len(s.metadata.Steps)*stepBytes:]
+	high = s.planes[bits : bits+len(s.metadata.Steps)*cells]
+	low = s.planes[bits+len(s.metadata.Steps)*cells:]
 	return mask, high, low
+}
+
+// covered reports whether this payload claims it can answer for one cell, which is
+// a fact about the payload rather than about the weather: the mask outlives the
+// planes the samples were assembled from, so a domain can ask it at any point in
+// the snapshot's life.
+func (s *Snapshot) cellCovered(cell int) bool {
+	return covered(s.mask, cell)
 }
 
 func covered(mask []byte, cell int) bool {
@@ -305,22 +314,6 @@ func covered(mask []byte, cell int) bool {
 }
 
 func maskBytes(cells int) int { return (cells + 7) / 8 }
-
-func geometryOf(grid Grid) knmi.Geometry {
-	return knmi.Geometry{
-		Rows:          grid.Rows,
-		Columns:       grid.Columns,
-		XOffset:       grid.XOffset.Float(),
-		YOffset:       grid.YOffset.Float(),
-		XSize:         grid.XSize.Float(),
-		YSize:         grid.YSize.Float(),
-		Registration:  grid.Registration,
-		DisplayOrigin: grid.DisplayOrigin,
-		ParAxes:       grid.ParAxes,
-		DimUnits:      grid.DimensionUnits,
-		Proj4:         grid.CRS,
-	}
-}
 
 // calibrationOf states the step's arithmetic in the form the sampler already
 // knows. Both reserved codes decode to "no value", because a snapshot keeps the
@@ -374,83 +367,6 @@ func provenanceLines(metadata *Metadata) []string {
 	}
 	lines = append(lines, fmt.Sprintf("normalization version: %s", metadata.Provenance.NormalizationVersion))
 	return lines
-}
-
-// The domain this format carries: the Netherlands on the pole-centred polar
-// stereographic projection of the WGS84 ellipsoid, true scale at 60 degrees north
-// from Greenwich, a kilometre of ground per cell, rows running south from an
-// upper-left corner (DESIGN.md 4.1). What is pinned here is the shape of the world
-// these numbers are measured on, not the corner or the extent, which belong to the
-// reader's arithmetic and to whoever asks for a region.
-const (
-	domainStandardParallel = 60.0
-	domainCentralMeridian  = 0.0
-	domainEccentricity     = 0.08181919084462523 // WGS84
-	domainSemiMajor        = 6378.137            // km, WGS84, in either spelling
-	radiusTolerance        = 0.05                // km, which is how the kilometre spelling rounds
-	degreesTolerance       = 1e-9
-	originTolerance        = 1e-9
-	eccentricityTolerance  = 1e-4
-)
-
-// radiusInKilometres is the semimajor axis the projection's coordinates are scaled by,
-// brought back to kilometres from whatever unit its own string declared — which is why
-// the two spellings this repository accepts land on the same number.
-func radiusInKilometres(projection *geo.PolarStereographic) float64 {
-	if projection.OutputUnit() == "m" {
-		return projection.SemiMajor() / 1000
-	}
-	return projection.SemiMajor()
-}
-
-// checkProjection refuses a payload that projects the world some other way. The
-// projection parses happily for a meridian turned away from Greenwich, another
-// standard parallel, a shifted origin, or a spherical earth, and every offset and
-// cell size beside it stays self-consistent while the country described is not the
-// one being asked about. Nothing downstream would notice: plausible rain, placed
-// somewhere else, or placed in the right country at the wrong scale.
-func checkProjection(grid *Grid, projection *geo.PolarStereographic) error {
-	if parallel := projection.StandardParallel(); math.Abs(parallel-domainStandardParallel) > degreesTolerance {
-		return fmt.Errorf("snapshot: the payload is projected with a true scale at %g degrees north, not this domain's %g",
-			parallel, domainStandardParallel)
-	}
-	if meridian := projection.CentralMeridian(); math.Abs(meridian-domainCentralMeridian) > degreesTolerance {
-		return fmt.Errorf("snapshot: the payload is projected from the meridian %g degrees, not this domain's %g",
-			meridian, domainCentralMeridian)
-	}
-	if eccentric := projection.Eccentricity(); math.Abs(eccentric-domainEccentricity) > eccentricityTolerance {
-		return fmt.Errorf("snapshot: the payload is projected on an ellipsoid of eccentricity %.9f, not WGS84's %.9f",
-			eccentric, domainEccentricity)
-	}
-	// Which way the cells run is not covered by the placement fields beside it: a
-	// grid can state an upper-left corner in kilometres and still place its rows
-	// northward, which puts every sample on the wrong side of its own origin.
-	if easting := projection.FalseEasting(); math.Abs(easting) > originTolerance {
-		return fmt.Errorf("snapshot: the payload's grid is shifted %v km east of the projection's origin, which is not this domain", easting)
-	}
-	if northing := projection.FalseNorthing(); math.Abs(northing) > originTolerance {
-		return fmt.Errorf("snapshot: the payload's grid is shifted %v km north of the projection's origin, which is not this domain", northing)
-	}
-	// The grid's own numbers are kilometres, so a projection that emits metres would
-	// place every cell a thousand times too far from the origin while the sampler
-	// multiplied the two together (DESIGN.md 4.1).
-	if unit := projection.OutputUnit(); unit != "km" {
-		return fmt.Errorf("snapshot: the projection emits %s while the grid is stated in kilometres", unit)
-	}
-	// And the scale of it, which no angle carries: halve both axes and the shape, the
-	// angles and the units all still read correctly, while every cell lands at half
-	// the distance from the origin. Both spellings the provider has published state
-	// one Earth, and this is the check that says so rather than a tolerance on the
-	// string.
-	if radius := radiusInKilometres(projection); math.Abs(radius-domainSemiMajor) > radiusTolerance {
-		return fmt.Errorf("snapshot: the payload's projection is scaled by a %v km earth, not the %v km one this domain is measured on",
-			radius, domainSemiMajor)
-	}
-	if grid.XSize.Float() <= 0 || grid.YSize.Float() >= 0 {
-		return fmt.Errorf("snapshot: cells of %v by %v km do not run east and south as this domain's do",
-			grid.XSize.Float(), grid.YSize.Float())
-	}
-	return nil
 }
 
 func checkGridForRead(grid *Grid) (int, error) {

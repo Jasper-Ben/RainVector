@@ -172,6 +172,12 @@ type Client struct {
 	// default, far beyond any KNMI radar product; it is a defence bound,
 	// lowered by tests that feed oversized responses.
 	MaxDownloadBytes int64
+	// Deprecations, when set, collects the X-KNMI-Deprecation statements every
+	// answer carries, so that an operator can be told what the provider said about
+	// the product and how much traffic that silence was measured over. A nil log
+	// reads the header as nothing happened to, which is how a one-off command
+	// differs from a cache that has to report.
+	Deprecations *DeprecationLog
 	// RefusedHosts names hosts no request of this client may ever reach,
 	// redirect included, host case aside. Direct mode passes the RainVector
 	// services the device knows here: a personal-key refresh that a
@@ -279,7 +285,7 @@ func (c *Client) Download(ctx context.Context, dataset, version, name string) ([
 				return nil, err
 			}
 		}
-		data, advice, retryable, err := fetch(ctx, c.client(), link, name, c.downloadLimit(), c.RefusedHosts)
+		data, advice, retryable, err := fetch(ctx, c.client(), link, name, c.downloadLimit(), c.RefusedHosts, c.Deprecations)
 		if err == nil {
 			return data, nil
 		}
@@ -316,7 +322,7 @@ func (c *Client) resolve(ctx context.Context, endpoint, name string) (string, er
 // fetch asks a signed URL for its bytes. The second result is a Retry-After
 // worth sleeping for before another attempt, the third says whether the
 // failure could plausibly answer differently at all.
-func fetch(ctx context.Context, base *http.Client, link, name string, limit int64, refused []string) ([]byte, time.Duration, bool, error) {
+func fetch(ctx context.Context, base *http.Client, link, name string, limit int64, refused []string, deprecations *DeprecationLog) ([]byte, time.Duration, bool, error) {
 	// The refusal holds for the link the provider just handed out as well,
 	// not only for where a redirect would go next: refusing at the dial is
 	// the point, whoever named the address.
@@ -337,6 +343,9 @@ func fetch(ctx context.Context, base *http.Client, link, name string, limit int6
 		return nil, 0, true, fmt.Errorf("download %s: %w: %w", name, ErrTransport, transportReason(err))
 	}
 	defer response.Body.Close()
+	// The content host is a different machine from the API and carries the notice
+	// on its own answers, so the download counts toward the same evidence.
+	deprecations.Observe(response.Header.Get(DeprecationHeader), time.Now())
 	switch {
 	case response.StatusCode == http.StatusOK:
 	case response.StatusCode == http.StatusTooManyRequests:
@@ -478,6 +487,10 @@ func (c *Client) apiRequest(ctx context.Context, endpoint string, handle func(*h
 			wait = backoffDelay(attempt)
 			continue
 		}
+		// Every answer is read for the notice, whatever it says about the
+		// request: a retired product still answers a listing with its files, and
+		// a notice travels with the answer rather than with the outcome.
+		c.Deprecations.Observe(response.Header.Get(DeprecationHeader), time.Now())
 		switch {
 		case response.StatusCode == http.StatusOK:
 			err := handle(response)

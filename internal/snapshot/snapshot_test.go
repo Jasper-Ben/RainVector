@@ -71,6 +71,13 @@ func TestSnapshotSaysWhatTheProviderPairSays(t *testing.T) {
 	}
 
 	geometry := &product.Geometry
+	// The probes are placed by the provider's own geometry and brought to a
+	// place by the projection, so every sample is asked about a cell the test
+	// chose rather than one the reader under test would have chosen.
+	projection, err := product.Projection()
+	if err != nil {
+		t.Fatalf("projection: %v", err)
+	}
 	probes := []struct {
 		row, column int
 		note        string
@@ -95,7 +102,7 @@ func TestSnapshotSaysWhatTheProviderPairSays(t *testing.T) {
 	var probed, covered, unknowns int
 	for _, probe := range probes {
 		east, north := geometry.CellCenter(probe.row, probe.column)
-		latitude, longitude := snap.Projection().Inverse(east, north)
+		latitude, longitude := projection.Inverse(east, north)
 		at := core.Coordinate{Latitude: latitude, Longitude: longitude}
 		for _, when := range times {
 			want, err := raw.At(at, when)

@@ -166,7 +166,14 @@ and survive every restart;
 the ingestion loop reconciles against KNMI's listing at startup, so what
 you missed while it was down comes back on the next pass, and a stale
 forecast keeps being served as stale (never as dry, never as gone) while
-KNMI is unreachable. `/readyz` answers 200 as long as there is something
+KNMI is unreachable. It ingests both products with the one key — the
+five-minute nowcast and the hourly longer-range run, each on its own
+listing cadence, each with its own page of `/metrics` and
+`state/ingest.json` — and one product's trouble leaves the other
+publishing. `--product nowcast` or `--product longer-range` narrows it
+to one, for a key that cannot read the other dataset or a link that
+cannot pay for it; that is a stated configuration rather than a fault,
+and clients say so per product. `/readyz` answers 200 as long as there is something
 to serve — freshness is a metric, not a readiness gate — and
 `/metrics` is Prometheus text for your scraper. Both answer on the cache
 container's own port 8080, never on the public listener; the image is

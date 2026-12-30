@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	pathpkg "path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -43,7 +45,7 @@ func TestRefreshFromCacheInstallsASnapshotThatEvaluatesOffline(t *testing.T) {
 		t.Fatalf("refresh from a cache: %v\n%s", err, stdout.String())
 	}
 	out := stdout.String()
-	if !strings.Contains(out, "refreshed snapshot reference=2026-12-13T06:00:00Z") {
+	if !strings.Contains(out, "refreshed nowcast snapshot reference=2026-12-13T06:00:00Z") {
 		t.Errorf("the refresh did not say what it installed:\n%s", out)
 	}
 	if !strings.Contains(out, "cache-selected="+cache.address()) || !strings.Contains(out, "snapshot-record-cache="+cache.address()) {
@@ -104,7 +106,7 @@ func TestRefreshAsksWhetherItIsStillCurrent(t *testing.T) {
 		t.Fatalf("the second refresh: %v\n%s", err, again.String())
 	}
 	out := again.String()
-	if !strings.HasPrefix(out, "current snapshot reference=2026-12-13T06:00:00Z") {
+	if !strings.HasPrefix(out, "current nowcast snapshot reference=2026-12-13T06:00:00Z") {
 		t.Errorf("an unchanged forecast was not reported as current:\n%s", out)
 	}
 	if !strings.Contains(out, "cache-selected="+cache.address()) || !strings.Contains(out, "snapshot-record-cache="+cache.address()) {
@@ -126,15 +128,29 @@ func TestRefreshAsksWhetherItIsStillCurrent(t *testing.T) {
 		t.Errorf("a refresh that found nothing new changed what is installed:\n%s", after)
 	}
 
+	// One conditional request per product, and no bytes: distributing a second
+	// product through the same cache means a refresh that found nothing new asks two
+	// manifests instead of one, which is the cost of two independently published
+	// forecasts and is still not a download (DESIGN.md 5.2; issue #49 criterion 4).
+	// This cache publishes the nowcast alone, so the second ask is a cache with
+	// nothing at that address rather than a cache that failed.
 	made := cache.requests.all()
-	if len(made) != 1 {
-		t.Fatalf("the second refresh made %d requests, want one: %v", len(made), made)
+	if want := []string{
+		"/" + protocol.Prefix + "/forecasts/knmi/nl/" + protocol.Filename,
+		"/" + protocol.Prefix + "/forecasts/knmi/nl-model/" + protocol.Filename,
+	}; !slices.Equal(manifestPaths(made), want) {
+		t.Errorf("the second refresh asked for %v, want %v", manifestPaths(made), want)
 	}
-	if made[0].path != "/"+protocol.Prefix+"/forecasts/knmi/nl/"+protocol.Filename {
-		t.Errorf("the refresh asked for %q instead of the region's latest manifest", made[0].path)
+	if got := objectRequests(made); len(got) != 0 {
+		t.Errorf("a refresh that found nothing new fetched payloads: %v", got)
 	}
-	if made[0].etag == "" {
-		t.Error("the revalidation carried no validator, so it downloaded a document it already had")
+	for _, line := range made {
+		if !strings.HasSuffix(line.path, "knmi/nl/"+protocol.Filename) {
+			continue
+		}
+		if line.etag == "" {
+			t.Error("the revalidation carried no validator, so it downloaded a document it already had")
+		}
 	}
 }
 
@@ -367,7 +383,7 @@ func TestRefreshDoesNotMoveTheInstalledForecastBackwards(t *testing.T) {
 		t.Fatalf("a backwards publication ended the run: %v\n%s", err, again.String())
 	}
 	out := again.String()
-	if !strings.HasPrefix(out, "keeping snapshot") {
+	if !strings.HasPrefix(out, "keeping nowcast snapshot") {
 		t.Errorf("a forecast measured before the installed one was not refused:\n%s", out)
 	}
 	if !strings.Contains(out, "measured at") {
@@ -390,10 +406,38 @@ type fakeCache struct {
 	protocolVersion string
 	manifestStatus  int
 	missingObject   bool
-	corruptObject   bool
-	oversizedObject bool
-	shutdown        bool
-	requests        requestLog
+	// missingEveryObject 404s every product's object behind its served manifest,
+	// which is the shape of a shelf with holes in it rather than of one bad
+	// download (issue #49 criterion 3).
+	missingEveryObject bool
+	// missingAlsoObject 404s only the second product's object, which is one run's
+	// bytes lost from a cache that still promises them, beside a nowcast that
+	// refreshes normally.
+	missingAlsoObject bool
+	corruptObject     bool
+	oversizedObject   bool
+	shutdown          bool
+	requests          requestLog
+
+	// also is a second product this cache publishes, which is how a test says
+	// "both products" without a second server. Its manifest path comes from the
+	// payload's own region, so it cannot be pointed at the nowcast's address by
+	// mistake, and a request for any region neither of them serves answers 404 —
+	// which is what a cache one release behind looks like to a client.
+	also *servedProduct
+}
+
+// servedProduct is one product's half of a cache: what its manifest says about
+// the bytes, the validator it answers with, and the bytes themselves.
+type servedProduct struct {
+	// region is the product's own address in the cache, taken from the payload
+	// that is being served rather than typed by the test, so a fake cannot point
+	// a product at another product's manifest path.
+	region   snapshot.Region
+	manifest *protocol.Manifest
+	etag     string
+	payload  []byte
+	status   int // the manifest's refusal, when it has one
 }
 
 type requestLine struct {
@@ -422,6 +466,32 @@ func (l *requestLog) reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.lines = nil
+}
+
+// manifestPaths is the manifests one run of refreshes asked for, in the order it
+// asked: the number of documents a refresh spent, and which products it went looking
+// for.
+func manifestPaths(lines []requestLine) []string {
+	var paths []string
+	for _, line := range lines {
+		if strings.HasPrefix(line.path, "/"+protocol.Prefix+"/forecasts/") {
+			paths = append(paths, line.path)
+		}
+	}
+	return paths
+}
+
+// objectRequests is the part of a request log that asked for a payload rather than
+// for a document: the question a test asks when it wants to know whether a refresh
+// that decided not to install still spent the bytes.
+func objectRequests(lines []requestLine) []requestLine {
+	var objects []requestLine
+	for _, line := range lines {
+		if strings.HasPrefix(line.path, "/"+protocol.Prefix+"/objects/") {
+			objects = append(objects, line)
+		}
+	}
+	return objects
 }
 
 func (c *fakeCache) address() string { return c.server.URL }
@@ -486,7 +556,7 @@ func (c *fakeCache) snapshotState(dir string) string {
 	if err := json.Unmarshal(raw, &book); err != nil {
 		return "unreadable " + cacheclient.StateName
 	}
-	state := book.Answer()
+	state := book.Answer(snapshot.NowcastProduct)
 	digest, err := fsutil.FileDigest(filepath.Join(dir, state.File))
 	if err != nil {
 		return fmt.Sprintf("%s records %s, which cannot be read: %v", cacheclient.StateName, state.File, err)
@@ -504,17 +574,65 @@ func (c *fakeCache) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.server.CloseClientConnections()
 		return
 	}
-	manifestPath := "/" + protocol.Prefix + "/forecasts/knmi/nl/" + protocol.Filename
+	if product, region := c.productForManifestPath(r.URL.Path); product != nil {
+		c.servedManifest(w, r, product)
+		return
+	} else if region != "" {
+		http.NotFound(w, r) // a region this cache does not publish
+		return
+	}
 	switch {
 	case r.URL.Path == "/"+protocol.CatalogPath():
 		c.catalog(w, r)
-	case r.URL.Path == manifestPath:
+	case r.URL.Path == "/"+protocol.Prefix+"/forecasts/knmi/nl/"+protocol.Filename:
 		c.manifestRequest(w, r)
 	case strings.HasPrefix(r.URL.Path, "/"+protocol.Prefix+"/objects/"):
 		c.objectRequest(w, r)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// productForManifestPath is the second product's manifest path, said by the
+// payload rather than by the test, and which region a manifest path asked for so
+// that an unknown one can be refused as the absence it is.
+func (c *fakeCache) productForManifestPath(path string) (*servedProduct, string) {
+	if c.also == nil {
+		return nil, ""
+	}
+	href, err := protocol.ManifestPath(c.also.region.Provider, c.also.region.ID)
+	if err != nil {
+		c.t.Fatalf("the second product's region is not addressable: %v", err)
+	}
+	if path == "/"+href {
+		return c.also, ""
+	}
+	if before, _, cut := strings.Cut(path, "/"+protocol.Prefix+"/forecasts/"); cut {
+		if _, region, _ := strings.Cut(before, "/"); region != "" && strings.HasSuffix(region, "/"+protocol.Filename) {
+			return nil, strings.TrimSuffix(region, "/"+protocol.Filename)
+		}
+	}
+	return nil, ""
+}
+
+// servedManifest answers for one product by the same rules as the first: its own
+// validator, its own refusal, its own bytes.
+func (c *fakeCache) servedManifest(w http.ResponseWriter, r *http.Request, product *servedProduct) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if product.status != 0 {
+		w.WriteHeader(product.status)
+		return
+	}
+	w.Header().Set("ETag", product.etag)
+	w.Header().Set("Cache-Control", "no-cache")
+	if r.Header.Get("If-None-Match") == product.etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	served := *product.manifest
+	served.ProtocolVersion = c.protocolVersion
+	writeTestJSON(w, served)
 }
 
 func (c *fakeCache) manifestRequest(w http.ResponseWriter, r *http.Request) {
@@ -538,26 +656,50 @@ func (c *fakeCache) manifestRequest(w http.ResponseWriter, r *http.Request) {
 func (c *fakeCache) catalog(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	reference, err := protocol.ManifestPath("knmi", "nl")
-	if err != nil {
-		panic(err)
+	entries := []protocol.CatalogEntry{c.catalogEntry(snapshot.NowcastProduct.Region, c.etag, c.manifest)}
+	if c.also != nil {
+		entries = append(entries, c.catalogEntry(c.also.region, c.also.etag, c.also.manifest))
 	}
 	w.Header().Set("ETag", `"catalog-1"`)
 	w.Header().Set("Cache-Control", "no-cache")
 	writeTestJSON(w, &protocol.Catalog{
 		ProtocolVersion: protocol.Version,
 		Catalog:         protocol.CatalogBody{ETag: `"catalog-1"`, PublishedAt: c.manifest.UpdatedAt, UpdatedAt: c.manifest.UpdatedAt},
-		Forecasts: []protocol.CatalogEntry{{
-			ETag: c.etag, Href: reference, LatestPublication: c.manifest.Snapshot.PublishedAt,
-			Provider: "knmi", Region: "nl", SchemaVersion: 1,
-		}},
+		Forecasts:       entries,
 	})
+}
+
+func (c *fakeCache) catalogEntry(region snapshot.Region, etag string, manifest *protocol.Manifest) protocol.CatalogEntry {
+	reference, err := protocol.ManifestPath(region.Provider, region.ID)
+	if err != nil {
+		panic(err)
+	}
+	return protocol.CatalogEntry{
+		ETag: etag, Href: reference, LatestPublication: manifest.Snapshot.PublishedAt,
+		Provider: region.Provider, Region: region.ID, SchemaVersion: 1,
+	}
 }
 
 func (c *fakeCache) objectRequest(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	if digest := strings.TrimSuffix(pathBase(r.URL.Path), ".bin.zz"); c.also != nil && digest != snapshot.PayloadDigest(c.payload) {
+		// Both products' objects live on one shelf, addressed by digest: the
+		// second product's payload is served by that address and nothing else, so
+		// a client cannot fetch the nowcast's bytes by asking for the model's
+		// digest, and vice versa.
+		if digest != snapshot.PayloadDigest(c.also.payload) {
+			http.NotFound(w, r)
+			return
+		}
+		if c.missingEveryObject || c.missingAlsoObject {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(c.also.payload)
+		return
+	}
 	switch {
 	case c.missingObject:
 		http.NotFound(w, r)
@@ -573,6 +715,14 @@ func (c *fakeCache) objectRequest(w http.ResponseWriter, r *http.Request) {
 	default:
 		_, _ = w.Write(c.payload)
 	}
+}
+
+// pathBase is the last segment of a URL path, which is where an object's digest
+// sits. The whole path after the first slash would name the address rather than the
+// file, and a fake that compared that against a digest would 404 every object a
+// nested address asked for and call it the client's failure.
+func pathBase(path string) string {
+	return pathpkg.Base(path)
 }
 
 // serveForecastPair publishes a real KNMI pair the way a cache would: the
@@ -726,7 +876,7 @@ func installedRecord(t *testing.T, dir string) cacheclient.State {
 	if note != "" {
 		t.Fatalf("%s: %s", cacheclient.StateName, note)
 	}
-	state := book.Answer()
+	state := book.Answer(snapshot.NowcastProduct)
 	if state.File == "" {
 		t.Fatalf("%s records no installed snapshot in %s", cacheclient.StateName, dir)
 	}
@@ -799,7 +949,7 @@ func TestACorrectionPublishedInTheSameSecondIsInstalled(t *testing.T) {
 		t.Fatalf("a correction published in the same second ended the run: %v\n%s", err, again.String())
 	}
 	out := again.String()
-	if !strings.HasPrefix(out, "refreshed snapshot") {
+	if !strings.HasPrefix(out, "refreshed nowcast snapshot") {
 		t.Errorf("a correction with the same reference time was not installed:\n%s", out)
 	}
 	if got := installedRecord(t, dir).Reference.UTC().Format(time.RFC3339); got != reference {

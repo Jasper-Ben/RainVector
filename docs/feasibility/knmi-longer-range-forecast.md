@@ -517,6 +517,14 @@ Open, and where each one belongs:
   decode on a phone, which is not the same path as reading a source file here.
 - **A measured skill curve** for the 5-hour age bound and the wet threshold on
   hourly model data.
+- **Following the netCDF-4 dimension references in the reader**, so that ingestion
+  itself proves which coordinate variable each dimension of the field is rather than
+  reading the ids that accompany them. The HDF5 reader in use cannot decode object
+  references, so the reader proves the numbering of the dimensions and this record's
+  probe proves the links, in a reference reader, with `cmd/rvfeas` refusing a
+  comparison whose reference side did not prove the order that way. The case left
+  uncovered is an edited file whose references disagree with its own ids on the square
+  390 × 390 grid; belongs with [#53](https://github.com/Jasper-Ben/RainVector/issues/53).
 - **A HARMONIE snapshot through a deployed cache and the install path**, which is
   the only way to find out what AC5 costs rather than what the manifest format
   allows; see the client limits below.

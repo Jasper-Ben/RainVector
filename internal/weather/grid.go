@@ -7,7 +7,6 @@
 package weather
 
 import (
-	"math"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
@@ -56,11 +55,15 @@ type Step struct {
 // A neighbour at exactly zero weight — a position dead-centre in a known
 // cell — does not count.
 type Grid struct {
-	Geometry   knmi.Geometry
-	Projection *geo.PolarStereographic
-	Steps      []Step
-	Reference  time.Time
-	Sources    []string
+	// Placement says where the samples sit, and answers the two questions the
+	// sampler asks of that: which cell a position falls in, and what a cell is
+	// worth in the units the grid states. Both products a combined forecast
+	// reads arrive here the same way, though one grid is projected in kilometres
+	// and the other is a lattice of degrees (internal/geo.Placement).
+	Placement geo.Grid
+	Steps     []Step
+	Reference time.Time
+	Sources   []string
 
 	// decoded holds each step's samples once read, indexed like Steps;
 	// cachedBytes counts what they occupy so the total stays bounded by the
@@ -112,8 +115,8 @@ func (g *Grid) At(position forecast.Coordinate, at time.Time) (forecast.Sample, 
 		}
 	}
 
-	east, north := g.Projection.Forward(position.Latitude, position.Longitude)
-	row, column := g.Geometry.Position(east, north)
+	row, column := g.Placement.Position(position.Latitude, position.Longitude)
+	rows, columns := g.Placement.Extent()
 	rowLow, rowHigh, rowWeights := weights(row)
 	columnLow, columnHigh, columnWeights := weights(column)
 
@@ -125,11 +128,11 @@ func (g *Grid) At(position forecast.Coordinate, at time.Time) (forecast.Sample, 
 			if w == 0 {
 				continue
 			}
-			if r < 0 || r >= g.Geometry.Rows || c < 0 || c >= g.Geometry.Columns {
+			if r < 0 || r >= rows || c < 0 || c >= columns {
 				unknownNeighbour = true
 				continue
 			}
-			mm, state := step.Calibration.DecodeRaw(cells[r*g.Geometry.Columns+c])
+			mm, state := step.Calibration.DecodeRaw(cells[r*columns+c])
 			if state != knmi.Known {
 				unknownNeighbour = true
 				continue
@@ -186,8 +189,9 @@ func (g *Grid) Details() forecast.ProductDetails {
 	// product measures kilometres, a latitude-longitude grid measures degrees,
 	// and converting degrees to metres would mean choosing a latitude to
 	// convert at.
-	details.CellSize = [2]float64{math.Abs(g.Geometry.XSize), math.Abs(g.Geometry.YSize)}
-	details.CellUnits = g.Geometry.DimUnits
+	width, height := g.Placement.CellSize()
+	details.CellSize = [2]float64{width, height}
+	details.CellUnits = g.Placement.Units()
 	if first := g.Steps[0]; !first.To.After(g.Reference) {
 		details.MeasuredFrom, details.MeasuredTo = first.From, first.To
 	}

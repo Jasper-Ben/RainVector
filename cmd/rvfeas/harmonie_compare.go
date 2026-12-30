@@ -351,8 +351,8 @@ func printHarmonieTimings(built *harmonieContract) {
 	if built.Timings == nil {
 		return
 	}
-	fmt.Printf("open %s, describe %s, whole field %s, arithmetic %s, one further step %s\n",
-		built.Timings.Open, built.Timings.Describe, built.Timings.WholeField,
+	fmt.Printf("open %s, describe %s, field step by step %s, arithmetic %s, one further step %s\n",
+		built.Timings.Open, built.Timings.Describe, built.Timings.Field,
 		built.Timings.Aggregate, built.Timings.OneStep)
 	fmt.Printf("peak RSS %.1f MiB, heap allocated %.0f MiB\n",
 		float64(built.Timings.PeakRSSKiB)/1024, float64(built.Timings.TotalAlloc)/(1<<20))

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	core "github.com/Jasper-Ben/RainVector/internal/forecast"
+	"github.com/Jasper-Ben/RainVector/internal/geo"
 )
 
 // The independent fixture: tools/rainvector_protocol/encode.py implements
@@ -62,13 +63,20 @@ func TestIndependentFixtureDecodesToWhatItPromises(t *testing.T) {
 		wanted[sampleKey{one.Row, one.Column, one.Step}] = one.Rate
 	}
 	geometry := snap.Metadata().Grid
+	// The placement arithmetic and the inverse projection are done here, in the
+	// reference direction, so the cell this test samples is one the test located
+	// rather than one the reader under test picked.
+	projection, err := geo.PolarStereographicFromProj4(geometry.CRS)
+	if err != nil {
+		t.Fatalf("projection %q: %v", geometry.CRS, err)
+	}
 	var checked, covered, unknown int
 	for step := range fixture.Steps {
 		for row := range geometry.Rows {
 			for column := range geometry.Columns {
 				east := geometry.XOffset.Float() + (float64(column)+0.5)*geometry.XSize.Float()
 				north := -geometry.YOffset.Float() + (float64(row)+0.5)*geometry.YSize.Float()
-				latitude, longitude := snap.Projection().Inverse(east, north)
+				latitude, longitude := projection.Inverse(east, north)
 				got, err := snap.At(core.Coordinate{Latitude: latitude, Longitude: longitude},
 					fixture.Steps[step].From.Add(time.Minute))
 				if err != nil {

@@ -119,6 +119,74 @@ rather than read from the field's links, the file's byte count or source dataset
 the reference time shifted by an hour, a valid time dropped, the probes removed, and a
 reference attributed to this same reader or to nobody.
 
+## The synthetic fixture, which is not a KNMI file
+
+Everything above is a statement about a file KNMI published. The files in this
+section are not: `synthetic-20260405T06.nc` and its six broken siblings were written
+on a development machine by `tools/knmi_harmonie/synthetic.py`, with h5py, for issue
+[Jasper-Ben/RainVector#49](https://github.com/Jasper-Ben/RainVector/issues/49), and
+**no value in them was published by KNMI and none of them may be attributed to it**.
+They are here because `internal/provider/knmi`'s reader has to refuse files that are
+*nearly* this product, and a refusal can only be tested with a file that fails in
+exactly the one way being tested. A real KNMI file cannot be committed, and a file
+this repository's own reader wrote would prove nothing about a reader that disagrees
+with it — so the fixture comes from h5py, which shares no code with the Go reader,
+and every number it was written to hold is committed beside it in
+`synthetic-20260405T06.json`, which is what `go test` reads.
+
+Unlike every other file in this directory, these are opened by `go test`, and no
+command above regenerates them:
+
+```bash
+python3 tools/knmi_harmonie/synthetic.py --out testdata/knmi/harmonie
+```
+
+The script builds the files twice, into two temporary directories, and refuses to
+write anything unless the two builds come out byte-identical, so the digests below
+stay checkable by anybody who runs it.
+
+| File | Bytes | SHA-256 | What it is for |
+| --- | --- | --- | --- |
+| `synthetic-20260405T06.nc` | 21,555 | `ecca67a734a396a9acdee80107a71960062253f9826b8666cfc4265b5293a79a` | the good file: read cell by cell against the sidecar |
+| `…-wrong-variable.nc` | 21,555 | `4a5aa07f7531e2193684e83c27069601dec42d080762bb92bc0b29159d385837` | names its parameter `total-precipitation-rate-gl`, another parameter of the same run |
+| `…-swapped-axes.nc` | 21,683 | `642472a3ccc030d25fb793dca17bebc8209ab6a290bbe88583c2142b559e0b54` | numbers latitude and longitude the other way round, leaving the shape as it was |
+| `…-two-hour-window.nc` | 21,555 | `6e767451f8a9954e0d5efc9d749bc187107b531d75fa15cfe53684b466371651` | states `time_window = 02h` |
+| `…-blank-model-version.nc` | 21,555 | `33558981d15e20750fe45b4a87dfc65513b95364643818f72a8286fdd5ea9cde` | states an empty `model_version` |
+| `…-duplicated-valid-time.nc` | 21,555 | `3989c9d36869fc8a3cd7bccabf8d94e30e24df31aaf0addedd975d822c199640` | labels the eighth step with the seventh step's valid time |
+| `…-wrong-units.nc` | 21,555 | `98cacf4ad4ac681421da727147d1c4c02c0061d800ee1e5d3b5f4f9a4e2c4e07` | states the parameter's `units` as `kg m-2` instead of `mm` |
+
+A second cycle is committed as well, written by the same script with
+`--reference 2026-12-13T06`: `synthetic-20261213T06.nc`, 21,555 bytes, SHA-256
+`9c61b33f3ed575b9a8392103513a0931c5f385ed6e2dfa9f900eee67b700b013`. It is the same
+synthetic weather stated for a later model cycle, and it exists because the April run
+and every committed radar pair fall in different weeks, so no test through the
+publishing or retrieval interfaces could put two *current* products on the same
+minute without it (`cmd/rainvector/combined_test.go`). Only the good file is committed
+for this cycle: its broken siblings would prove the same refusals the April ones
+already prove, under different bytes.
+
+What the good file holds is the real product's wiring on a grid small enough to
+check by hand: the parameter under its real name, `(time, gl, latitude, longitude)`
+with `_Netcdf4Dimid` on each axis, sixty int64 valid times in seconds since the Unix
+epoch with calendar `proleptic_gregorian`, one level named `gl` claiming
+`ground_level`, a `latitude_longitude` grid mapping on the sphere of 6371229 m,
+`_FillValue = NaN`, and gzip chunks of one step each. Sixty steps of one hour are
+the rule the reader enforces, so the fixture carries sixty steps of one hour rather
+than a relaxed version of them; only the grid is shrunk, to 5 rows by 6 columns of
+whole degrees. Rows and columns differ on purpose: on a square grid a field whose
+rows were attached to longitude can still be indexed, and only the wiring check
+notices, while on this one it cannot be indexed at all.
+
+Values are quarter-millimetres by a rule with no symmetry between steps, rows and
+columns, so a reading that transposed or mis-stepped an axis could not summarize
+itself into agreement. Thirty-one cells are left as the declared fill value, one of
+them the first corner of the first step, which is where an inverted axis shows
+itself, and one cell — step 5, row 4, column 5, counting from zero — holds `+inf`,
+because a value that is not a number has to arrive as no value rather than as a
+depth. The run token in the file name, `20260405T06`, matches the `forecast_run`
+global and the reference-time scalar, as it does in a real file, so the
+cross-check between the three is exercised rather than stubbed.
+
 ## The semantics record
 
 `semantics-2026-12-28T09.json` is one run read four times by the Python reader:

@@ -39,10 +39,20 @@ type fakeKNMI struct {
 	datasets  map[string]map[string]*fakeFile
 	downloads map[string]int
 	lists     int
-	attempts  int // listing calls, honoured or refused: what a round did
-	refusals  int // listing calls that answered an outage
+	// listsBy counts answered listings per dataset, which is how a test states
+	// a promise about one feed's cadence without counting the other feed's
+	// questions against it.
+	listsBy  map[string]int
+	attempts int // listing calls, honoured or refused: what a round did
+	refusals int // listing calls that answered an outage
 	// failNow makes every API call answer a server error, an outage.
 	failNow bool
+	// stranded names files whose listing record answers while their bytes do not,
+	// which is a provider half-delivering one dataset.
+	stranded map[string]bool
+	// busyFiles names files whose bytes answer with the service being busy, and how
+	// long they advise waiting; a zero advice says nothing about when to return.
+	busyFiles map[string]time.Duration
 }
 
 type fakeFile struct {
@@ -66,6 +76,11 @@ func datasetID(dataset, version string) string { return dataset + "@" + version 
 func (f *fakeKNMI) set(dataset, version, name string, file *fakeFile) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// A test naming a dataset the shelf does not hold yet is describing a
+	// provider with another dataset on it, which is what a second product is.
+	if f.datasets[datasetID(dataset, version)] == nil {
+		f.datasets[datasetID(dataset, version)] = map[string]*fakeFile{}
+	}
 	f.datasets[datasetID(dataset, version)][name] = file
 }
 
@@ -134,10 +149,47 @@ func (f *fakeKNMI) waitRefusals(n int, within time.Duration) bool {
 	}
 }
 
+// unreachable makes one file's bytes refuse to arrive while its record still
+// answers, so a test can strand one product without silencing its listing.
+func (f *fakeKNMI) unreachable(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stranded == nil {
+		f.stranded = map[string]bool{}
+	}
+	f.stranded[name] = true
+}
+
+// busy makes one file answer with the KNMI service saying it is busy, which is a
+// `BusyError`: with an advice it is a gateway-wide instruction to wait, and without
+// one it is a server error that says nothing about when to come back.
+func (f *fakeKNMI) busy(name string, retryAfter time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.busyFiles == nil {
+		f.busyFiles = map[string]time.Duration{}
+	}
+	f.busyFiles[name] = retryAfter
+}
+
 func (f *fakeKNMI) downloadCount(name string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.downloads[name]
+}
+
+// listCount is how many listings the loop has asked for, answered or refused.
+func (f *fakeKNMI) listCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lists
+}
+
+// listCountFor is how many answered listings one dataset has had.
+func (f *fakeKNMI) listCountFor(dataset string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listsBy[dataset]
 }
 
 func (f *fakeKNMI) ListNewest(ctx context.Context, dataset, version, prefix string, limit int) ([]opendata.File, error) {
@@ -149,6 +201,10 @@ func (f *fakeKNMI) ListNewest(ctx context.Context, dataset, version, prefix stri
 		return nil, fmt.Errorf("KNMI listed nothing (HTTP 503)")
 	}
 	f.lists++
+	if f.listsBy == nil {
+		f.listsBy = map[string]int{}
+	}
+	f.listsBy[dataset]++
 	var files []opendata.File
 	for name, file := range f.datasets[datasetID(dataset, version)] {
 		if prefix != "" && len(name) >= len(prefix) && name[:len(prefix)] != prefix {
@@ -194,6 +250,14 @@ func (f *fakeKNMI) Download(ctx context.Context, dataset, version, name string) 
 	if f.failNow {
 		f.mu.Unlock()
 		return nil, fmt.Errorf("KNMI's download of %s failed (HTTP 503)", name)
+	}
+	if wait, ok := f.busyFiles[name]; ok {
+		f.mu.Unlock()
+		return nil, &opendata.BusyError{RetryAfter: wait}
+	}
+	if f.stranded[name] {
+		f.mu.Unlock()
+		return nil, &opendata.NotFoundError{Name: name}
 	}
 	file, ok := f.datasets[datasetID(dataset, version)][name]
 	if !ok {
@@ -1128,16 +1192,21 @@ func TestADroppedStreamDoesNotHammerTheProvider(t *testing.T) {
 		})
 	}()
 	first := waitFor(t, "", func() string { return currentDigest(t, store) })
-
+	// What the drops may cost is counted from here, not from the process's
+	// beginning: how many listings the startup round spent is a fact about how
+	// many products this cache ingests — one listing per feed whose answer rate
+	// has passed — and nothing at all about restraint. The promise is about the
+	// flapping: the first close legitimately reconciles (the reconnect promise),
+	// and the two that follow must not each buy a listing (#51).
+	before := fake.listCountFor("radar_forecast")
 	for range 3 {
 		source.dropCurrent()
 		time.Sleep(100 * time.Millisecond) // let the loop resubscribe (and, if it errs, reconcile)
 	}
-	// The first close legitimately reconciles (the reconnect promise);
-	// the two that follow are a flap and must not each buy a listing.
-	if fake.waitLists(3, 300*time.Millisecond) {
+	time.Sleep(300 * time.Millisecond) // let a listing the drops bought arrive
+	if spent := fake.listCountFor("radar_forecast") - before; spent > 1 {
 		cancel()
-		t.Fatal("every dropped stream earned its own listing round")
+		t.Fatalf("the dropped streams bought %d listing rounds, want at most the one the reconnect promises", spent)
 	}
 
 	// Flapping cost restraint, not deafness: the resubscribed stream is

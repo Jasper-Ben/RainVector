@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -43,7 +44,7 @@ func TestDirectoryIngestCannotWriteThroughAReleasedLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer next.Release()
-	if got := next.InitialStatus(); got != previous {
+	if got := next.InitialStatus(); !equalStatus(got, previous) {
 		t.Errorf("the successor inherited %+v, want %+v", got, previous)
 	}
 	want := IngestStatus{FailuresTotal: 8}
@@ -53,7 +54,7 @@ func TestDirectoryIngestCannotWriteThroughAReleasedLease(t *testing.T) {
 	if err := first.RecordIngest(previous); !errors.Is(err, context.Canceled) {
 		t.Errorf("the released lease's write returned %v, want context.Canceled", err)
 	}
-	if got, seen, err := store.IngestStatus(t.Context()); err != nil || !seen || got != want {
+	if got, seen, err := store.IngestStatus(t.Context()); err != nil || !seen || !equalStatus(got, want) {
 		t.Errorf("the successor's status did not survive: got %+v, present %t, err %v", got, seen, err)
 	}
 }
@@ -781,4 +782,10 @@ func TestConcurrentPublishersCannotMoveTheReferenceBackwards(t *testing.T) {
 				round, before.UTC().Format(time.RFC3339), after.Snapshot.UpdatedFrom.UTC().Format(time.RFC3339))
 		}
 	}
+}
+
+// equalStatus compares two reports, which are not comparable with == because a
+// product's page of one is a map.
+func equalStatus(got, want IngestStatus) bool {
+	return reflect.DeepEqual(got, want)
 }

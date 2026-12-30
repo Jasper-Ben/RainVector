@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -205,10 +206,23 @@ func (h *Handler) metrics(response http.ResponseWriter, request *http.Request) {
 	// The ingestion half reports through the store it writes (ADR 0003: the
 	// two processes share a directory, not a connection), so its totals
 	// arrive here without the serving process ever meeting the loop.
+	//
+	// The per-product view is a second name rather than a label on these four,
+	// which is not taste: an exposition may not carry one metric name with two
+	// different label dimensions, and the unlabelled totals below were the only
+	// ingestion series before a cache carried a second product. So the totals
+	// answer "is this cache ingesting at all" — which an operator's existing
+	// alert asks — and the product series answer "which product is in trouble",
+	// which is the question a cache with two feeds has to be able to answer at
+	// all (#49 criterion 5). Both come from the same status document.
 	write("# TYPE rainvector_ingest_published_total counter\n")
 	write("# TYPE rainvector_ingest_failures_total counter\n")
 	write("# TYPE rainvector_ingest_last_success_seconds gauge\n")
 	write("# TYPE rainvector_ingest_last_failure_seconds gauge\n")
+	write("# TYPE rainvector_ingest_product_published_total counter\n")
+	write("# TYPE rainvector_ingest_product_failures_total counter\n")
+	write("# TYPE rainvector_ingest_product_last_success_seconds gauge\n")
+	write("# TYPE rainvector_ingest_product_last_failure_seconds gauge\n")
 	status, seen, err := h.Store.IngestStatus(request.Context())
 	switch {
 	case err != nil:
@@ -218,6 +232,14 @@ func (h *Handler) metrics(response http.ResponseWriter, request *http.Request) {
 		write("rainvector_ingest_failures_total %d\n", status.FailuresTotal)
 		write("rainvector_ingest_last_success_seconds %s\n", seconds(status.LastPublished))
 		write("rainvector_ingest_last_failure_seconds %s\n", seconds(status.LastFailureAt))
+		for _, key := range sortedProductKeys(status.Products) {
+			product := status.Products[key]
+			labels := fmt.Sprintf("{product=%q}", key)
+			write("rainvector_ingest_product_published_total%s %d\n", labels, product.PublishedTotal)
+			write("rainvector_ingest_product_failures_total%s %d\n", labels, product.FailuresTotal)
+			write("rainvector_ingest_product_last_success_seconds%s %s\n", labels, seconds(product.LastPublished))
+			write("rainvector_ingest_product_last_failure_seconds%s %s\n", labels, seconds(product.LastFailureAt))
+		}
 	default:
 		write("rainvector_ingest_published_total 0\n")
 		write("rainvector_ingest_failures_total 0\n")
@@ -235,6 +257,17 @@ func seconds(t time.Time) string {
 		return "0"
 	}
 	return strconv.FormatInt(t.Unix(), 10)
+}
+
+// sortedProductKeys orders the product series, because a metrics document that
+// shuffled its rows would make two scrapes of an unchanged cache differ.
+func sortedProductKeys(products map[string]storage.IngestStatus) []string {
+	keys := make([]string, 0, len(products))
+	for key := range products {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 func (h *Handler) logf(format string, args ...any) {

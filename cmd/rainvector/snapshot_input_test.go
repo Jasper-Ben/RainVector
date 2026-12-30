@@ -165,15 +165,19 @@ func TestOneForecastSourcePerCommand(t *testing.T) {
 		want string
 	}{
 		{
+			// An empty directory is the machine that has never refreshed: the
+			// answer has to name both ways out of it, refresh into a directory
+			// and a payload named directly, and it must not go looking in
+			// someone's real cache for weather this command was never given.
 			name: "nothing named",
-			args: []string{"trip", "--gpx", writeStraightGPX(t), "--speed", "15"},
-			want: "name a snapshot",
+			args: []string{"trip", "--gpx", writeStraightGPX(t), "--speed", "15", "--dir", t.TempDir()},
+			want: "no forecast to evaluate",
 		},
 		{
 			name: "nothing named, comparing",
 			args: []string{"compare", "--gpx", writeStraightGPX(t), "--speed", "15",
-				"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T07:00:00Z"},
-			want: "name a snapshot",
+				"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T07:00:00Z", "--dir", t.TempDir()},
+			want: "no forecast to evaluate",
 		},
 	} {
 		var stdout bytes.Buffer

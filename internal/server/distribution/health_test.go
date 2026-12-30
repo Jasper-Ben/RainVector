@@ -263,6 +263,23 @@ func TestMetricsTellTheIngestHalfToo(t *testing.T) {
 		LastPublished:  time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC),
 		LastFailureAt:  time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC),
 		LastFailure:    "the provider listing failed",
+		// The per-product pages of the same document, which is what a cache with
+		// two feeds has to be able to answer: the aggregate says the cache is
+		// working, and only the product rows say which one is not (#49
+		// criterion 5).
+		Products: map[string]storage.IngestStatus{
+			"longer-range": {
+				PublishedTotal: 2,
+				FailuresTotal:  2,
+				LastPublished:  time.Date(2026, 12, 13, 4, 30, 0, 0, time.UTC),
+				LastFailureAt:  time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC),
+				LastFailure:    "the model run could not be read",
+			},
+			"nowcast": {
+				PublishedTotal: 5,
+				LastPublished:  time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC),
+			},
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -271,9 +288,30 @@ func TestMetricsTellTheIngestHalfToo(t *testing.T) {
 		"rainvector_ingest_published_total 7",
 		"rainvector_ingest_failures_total 2",
 		"rainvector_ingest_last_success_seconds 1797141900",
+		`rainvector_ingest_product_published_total{product="longer-range"} 2`,
+		`rainvector_ingest_product_failures_total{product="longer-range"} 2`,
+		`rainvector_ingest_product_last_failure_seconds{product="longer-range"} 1797141600`,
+		`rainvector_ingest_product_published_total{product="nowcast"} 5`,
+		`rainvector_ingest_product_failures_total{product="nowcast"} 0`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics miss %q:\n%s", want, body)
+		}
+	}
+	// One metric name, one label dimension: the totals carry no labels and the
+	// product rows always carry one, because an exposition that mixed the two
+	// under a single name is not a scrapeable document.
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, "rainvector_ingest_published_total") ||
+			strings.HasPrefix(line, "rainvector_ingest_failures_total") ||
+			strings.HasPrefix(line, "rainvector_ingest_last_success_seconds") ||
+			strings.HasPrefix(line, "rainvector_ingest_last_failure_seconds") {
+			if strings.Contains(line, "{") {
+				t.Errorf("an aggregate ingest series grew a label, which makes the scrape invalid: %s", line)
+			}
+		}
+		if strings.HasPrefix(line, "rainvector_ingest_product_") && !strings.Contains(line, "{product=") {
+			t.Errorf("a per-product ingest series lost its label: %s", line)
 		}
 	}
 	if strings.Contains(body, "https://") || strings.Contains(body, "X-Amz") {

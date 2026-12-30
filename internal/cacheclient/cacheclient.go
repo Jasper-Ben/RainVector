@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/fsutil"
@@ -88,8 +89,21 @@ type State struct {
 type Book struct {
 	// Active is the cache address whose snapshot the answers describe.
 	Active string `json:"active"`
-	// Sources holds one record per cache address ever refreshed from.
+	// Sources holds one record per cache address ever refreshed from, for the
+	// product whose install record has always sat directly under the address.
 	Sources map[string]State `json:"sources"`
+	// Products holds the install records of every product beyond that first one,
+	// keyed by cache address and then by product key.
+	//
+	// A record belongs to a product as much as to an address: the nowcast and the
+	// longer-range forecast arrive from one cache on their own schedules, and a
+	// directory that remembered only one of them would either refuse to install the
+	// other or delete the one it forgot (issue #49 criterion 4). The first
+	// product's records stay where they have always been, so a directory written by
+	// any earlier release reads here unchanged — and one written by this release
+	// still tells an older build where the nowcast it knows lives, which is worth
+	// more than the extra record an older build would drop.
+	Products map[string]map[string]State `json:"products,omitempty"`
 }
 
 // References reports whether a file is named by some cache's record other than the
@@ -99,31 +113,32 @@ func (book Book) References(file, except string) bool {
 	if file == "" {
 		return false
 	}
-	for base, one := range book.Sources {
-		if base != except && one.File == file {
+	for _, record := range book.everyRecord() {
+		if record.base != except && record.state.File == file {
 			return true
 		}
 	}
 	return false
 }
 
-// Record is what this machine holds for one cache address.
-func (book Book) Record(base string) State {
-	if one, ok := book.Sources[base]; ok {
+// Record is what this machine holds of one product from one cache address.
+func (book Book) Record(base string, product snapshot.Product) State {
+	if one, ok := book.recordsFor(product)[base]; ok {
 		return one
 	}
 	return State{}
 }
 
-// Answer is the snapshot the answers describe, which is the active cache's unless
-// nothing was ever installed from it — a directory can hold another operator's
-// forecast before this one is asked for anything.
-func (book Book) Answer() State {
-	if one, ok := book.Sources[book.Active]; ok && one.File != "" {
+// Answer is the snapshot the answers describe for one product, which is the active
+// cache's unless nothing was ever installed from it — a directory can hold another
+// operator's forecast before this one is asked for anything.
+func (book Book) Answer(product snapshot.Product) State {
+	records := book.recordsFor(product)
+	if one, ok := records[book.Active]; ok && one.File != "" {
 		return one
 	}
 	var newest State
-	for _, one := range book.Sources {
+	for _, one := range records {
 		if one.File != "" && one.Reference.After(newest.Reference) {
 			newest = one
 		}
@@ -131,30 +146,141 @@ func (book Book) Answer() State {
 	return newest
 }
 
-// NewestUsable is the freshest snapshot in this directory that can still be read: the
-// one that makes an answer honest. A record whose file has gone bad is not something
-// this machine is keeping, whatever the record says, and "keeping" a file that will
-// not decode would be the same lie the rollback guard exists to prevent.
-func (book Book) NewestUsable(dir string) (State, bool) {
+// recordsFor is every install record of one product, by the address it came from.
+// The first product's records are the book's own map; a later product's are
+// gathered from under their key, so the rules that read records never have to know
+// which shelf they came off.
+func (book Book) recordsFor(product snapshot.Product) map[string]State {
+	if product.Key == snapshot.NowcastProduct.Key {
+		return book.Sources
+	}
+	found := map[string]State{}
+	for base, per := range book.Products {
+		if one, ok := per[product.Key]; ok {
+			found[base] = one
+		}
+	}
+	return found
+}
+
+// everyRecord is every install record in the directory with the cache address it is
+// filed under. What any product of any other cache points at is not this refresh's
+// to reclaim, and the two records of one address are two records rather than one
+// hiding the other — which is why the address comes from where the record sits
+// rather than from the record, so that a refresh can name the address it is
+// replacing without naming a product as well.
+func (book Book) everyRecord() []installRecord {
+	records := make([]installRecord, 0, len(book.Sources))
+	for base, one := range book.Sources {
+		records = append(records, installRecord{base: base, state: one})
+	}
+	for base, per := range book.Products {
+		for _, one := range per {
+			records = append(records, installRecord{base: base, state: one})
+		}
+	}
+	return records
+}
+
+// installRecord is an install record and the address it was filed under.
+type installRecord struct {
+	base  string
+	state State
+}
+
+// putRecord replaces the install record of one product for one cache address.
+func (book Book) putRecord(base string, product snapshot.Product, state State) {
+	if product.Key == snapshot.NowcastProduct.Key {
+		if book.Sources == nil {
+			book.Sources = map[string]State{}
+		}
+		book.Sources[base] = state
+		return
+	}
+	if book.Products == nil {
+		book.Products = map[string]map[string]State{}
+	}
+	per := book.Products[base]
+	if per == nil {
+		per = map[string]State{}
+		book.Products[base] = per
+	}
+	per[product.Key] = state
+}
+
+// NewestUsable is the freshest snapshot of one product in this directory that can
+// still be read: the one that makes an answer honest. A record whose file has gone
+// bad is not something this machine is keeping, whatever the record says, and
+// "keeping" a file that will not decode would be the same lie the rollback guard
+// exists to prevent.
+func (book Book) NewestUsable(dir string, product snapshot.Product) (State, bool) {
+	records := book.recordsFor(product)
+	bases := make([]string, 0, len(records))
+	for base := range records {
+		bases = append(bases, base)
+	}
+	sort.Strings(bases)
 	var best State
-	for _, one := range book.Sources {
-		if one.File == "" || one.Reference.Before(best.Reference) {
+	bestFromActive := false
+	for _, base := range bases {
+		one := records[base]
+		if one.File == "" || !usable(dir, one) {
 			continue
 		}
-		if usable(dir, one) {
-			best = one
+		// Newer weather wins. Two caches can hold the same reference time in
+		// different files — a correction published twice, or a machine moved from
+		// one cache to another with its directory intact — and then the cache this
+		// machine selected is the answer rather than whichever record a map read
+		// first, because the machine's choice is the only claim about provenance it
+		// can still make (issue #49 criterion 5).
+		fromActive := base == book.Active
+		if one.Reference.After(best.Reference) || (one.Reference.Equal(best.Reference) && fromActive && !bestFromActive) {
+			best, bestFromActive = one, fromActive
 		}
 	}
 	return best, best.File != ""
 }
 
-// NewestReference is the freshest weather anywhere in this directory, which is
-// the floor a new snapshot has to clear: no cache this machine asks, and no
-// message that arrives out of order, may make its forecast older
-// (issue #1 story 51).
-func (book Book) NewestReference() time.Time {
+// SourceOf is the cache address one product's installed file was refreshed from. An
+// answer built from two products can be built from two caches, because switching
+// caches leaves the weather the old one sent standing, and the address printed on an
+// answer vouches for one of them at most (issue #49 criterion 5).
+func (book Book) SourceOf(product snapshot.Product, file string) (string, bool) {
+	if file == "" {
+		return "", false
+	}
+	found := ""
+	for base, one := range book.recordsFor(product) {
+		if one.File != file {
+			continue
+		}
+		if base == book.Active {
+			// Two caches can hold the same bytes, and then the one this machine
+			// selected is the answer: the other is where the file also happens to
+			// have come from, which is not a claim about where the answer came from.
+			return base, true
+		}
+		if found == "" {
+			found = base
+		}
+	}
+	return found, found != ""
+}
+
+// NewestReference is the freshest weather of one product anywhere in this
+// directory, which is the floor a new snapshot of that product has to clear: no
+// cache this machine asks, and no message that arrives out of order, may make its
+// forecast older (issue #1 story 51).
+//
+// The floor is per product, and cannot be one moment for the whole directory. A
+// model run is about two and a half hours old when it is published at all, while a
+// radar nowcast is minutes old, so a shared floor would refuse every model
+// installation against the nowcast beside it, and the combined forecast would lose
+// the product that carries a trip past two hours (issue #49 criterion 3,
+// docs/feasibility/knmi-longer-range-forecast.md).
+func (book Book) NewestReference(product snapshot.Product) time.Time {
 	var newest time.Time
-	for _, one := range book.Sources {
+	for _, one := range book.recordsFor(product) {
 		if one.File != "" && one.Reference.After(newest) {
 			newest = one.Reference
 		}
@@ -175,14 +301,19 @@ type Result struct {
 	// got far enough to see what it was leaving in place, the record of that,
 	// which is how a caller can say what it kept without reading the directory
 	// twice.
+	//
+	// An empty Verb means this attempt made no statement about the weather: it
+	// either ended in a failure, which the caller's error carries, or it asked a
+	// cache that does not publish this product, which is a note rather than a
+	// verdict.
 	State State
 	// Notes are the observations that belong beside the answer or the failure.
 	Notes []string
 }
 
-// Refresh asks the cache for one region's latest forecast and installs it
+// Refresh asks the cache for one product's latest forecast and installs it
 // if, and only if, it is newer than what stands here and proves itself.
-func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, error) {
+func Refresh(ctx context.Context, client *protocol.Client, dir string, product snapshot.Product) (Result, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Result{}, err
 	}
@@ -204,10 +335,10 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 	// installed one, and an answer that said otherwise would substitute one
 	// operator's forecast for another's the day the traveler switched
 	// (issue #1 stories 40 and 41; issue #17 criterion 3).
-	own := book.Record(base)
+	own := book.Record(base, product)
 	state := own
 	if state.File == "" {
-		state = book.Answer()
+		state = book.Answer(product)
 		if state.Base != base {
 			// A record from another cache. Its validator is not ours to send — an
 			// ETag means nothing to a different cache, and offering one could buy
@@ -231,7 +362,7 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 		own = State{}
 	}
 
-	region := snapshot.RegionKNMI
+	region := product.Region
 	manifest, etag, err := client.Forecast(ctx, region.Provider, region.ID, state.ETag)
 	if err == nil && state.File != "" && manifest.Snapshot.SHA256 == state.Digest &&
 		!manifest.Snapshot.UpdatedFrom.Equal(state.Reference) {
@@ -246,8 +377,8 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 	} else if err == nil {
 		offered, revision = manifest.Snapshot.UpdatedFrom, manifest.Source.Revision
 	}
-	if newest := book.NewestReference(); (err == nil || errors.Is(err, protocol.ErrNotModified)) && !newest.IsZero() && offered.Before(newest) {
-		kept, found := book.NewestUsable(dir)
+	if newest := book.NewestReference(product); (err == nil || errors.Is(err, protocol.ErrNotModified)) && !newest.IsZero() && offered.Before(newest) {
+		kept, found := book.NewestUsable(dir, product)
 		if !found {
 			return Result{Notes: notes}, fmt.Errorf("%s: the cache offers a forecast measured at %s, before the freshest one this directory remembers (%s), and none of the snapshots recorded here can still be read",
 				revision, formatTime(offered), formatTime(newest))
@@ -288,7 +419,7 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 			// first operator's kindness, and the day that operator moves on, the
 			// payload this endpoint was the one to hand over is tidied away as
 			// though nobody had asked for it (issue #1 story 40).
-			recorded, err := recordHeld(dir, book, base, manifest, etag, state.File)
+			recorded, err := recordHeld(dir, book, base, manifest, etag, state.File, product)
 			if err != nil {
 				return Result{Notes: notes}, err
 			}
@@ -298,7 +429,7 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 		}
 		return Result{Verb: "current", State: held, Notes: notes}, nil
 	}
-	next, err := install(ctx, client, dir, manifest, etag, book)
+	next, err := install(ctx, client, dir, manifest, etag, book, product)
 	if err != nil {
 		if note := keptNote(dir, own); note != "" {
 			notes = append(notes, note)
@@ -306,6 +437,63 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string) (Result, 
 		return Result{State: own, Notes: notes}, err
 	}
 	return Result{Verb: "refreshed", State: next, Notes: notes}, nil
+}
+
+// Attempt is one product to fetch from one cache. Several attempts share one
+// client in the ordinary case: a hosted address publishes both products, and one
+// refresh asks that one cache for each of them (issue #49 criterion 4).
+type Attempt struct {
+	Product snapshot.Product
+	Client  *protocol.Client
+}
+
+// Outcome is how one attempt ended. A failure is carried as an error rather than
+// as a verb, because what a failed refresh left installed is a fact about the
+// directory and not a statement about the weather.
+type Outcome struct {
+	Product snapshot.Product
+	Result  Result
+	Err     error
+}
+
+// RefreshAll asks for every product a machine is configured to hold, in the order
+// an answer prefers them, and returns one outcome per attempt.
+//
+// The attempts are independent by construction: each is a Refresh of its own, with
+// its own install record, its own rollback floor and its own payload, so a cache
+// whose model publication is broken cannot cost a traveler their nowcast, and a
+// nowcast that failed to publish cannot cost them the hours beyond two
+// (issue #49 criterion 3). Nothing here prints: whoever reports says each outcome
+// in its own voice, and says all of them.
+//
+// A cache that publishes nothing at a product's address is not a cache that failed
+// at it, and the difference is read from the answer itself rather than looked up in
+// a catalog first: a refresh that asked what a cache publishes before asking it for
+// weather would cost a second request every time, and the promise that a refresh
+// which finds nothing new costs one request is what keeps a device willing to ask
+// often (DESIGN.md 5.2). Only a product the table calls Optional can be missing this
+// way: the nowcast is what makes an address a RainVector cache, so its absence is
+// the broken cache it sounds like.
+func RefreshAll(ctx context.Context, dir string, attempts []Attempt) []Outcome {
+	outcomes := make([]Outcome, 0, len(attempts))
+	for _, attempt := range attempts {
+		result, err := Refresh(ctx, attempt.Client, dir, attempt.Product)
+		if err != nil && attempt.Product.Optional && errors.Is(err, protocol.ErrMissing) {
+			// Nothing at that address, by the cache's right rather than by its
+			// failure: no verdict and no error, and a note saying which product this
+			// machine will have to do without. What it already holds of that product
+			// stays stated by the record, because an older model run is still the
+			// weather beyond the nowcast's horizon until it is not.
+			result.Notes = append(result.Notes, fmt.Sprintf(
+				"%s publishes no %s: nothing is offered for %s/%s",
+				attempt.Client.Base, attempt.Product.Name,
+				attempt.Product.Region.Provider, attempt.Product.Region.ID))
+			result.Verb = ""
+			err = nil
+		}
+		outcomes = append(outcomes, Outcome{Product: attempt.Product, Result: result, Err: err})
+	}
+	return outcomes
 }
 
 // activateSource remembers a successfully revalidated cache without changing
@@ -321,7 +509,7 @@ func activateSource(dir string, book Book, base string) error {
 // install fetches the payload a manifest names into a staging file, verifies
 // every promise the manifest and the payload make about it, decodes every
 // step it holds, and only then renames it into place and records it.
-func install(ctx context.Context, client *protocol.Client, dir string, manifest *protocol.Manifest, etag string, book Book) (State, error) {
+func install(ctx context.Context, client *protocol.Client, dir string, manifest *protocol.Manifest, etag string, book Book, product snapshot.Product) (State, error) {
 	name := snapshot.PayloadFileName(manifest.Snapshot.SHA256)
 	staged := fsutil.StagingName(dir, name)
 	file, err := os.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, installedPermissions)
@@ -332,6 +520,18 @@ func install(ctx context.Context, client *protocol.Client, dir string, manifest 
 	closeErr := file.Close()
 	if err != nil {
 		os.Remove(staged)
+		// A 404 or 410 behind a manifest that was served is not the absence of a
+		// product: the cache advertised these bytes and cannot deliver them, and a
+		// caller that read that as "nothing offered for this product" would report a
+		// configuration to the operator instead of a broken shelf.
+		if errors.Is(err, protocol.ErrMissing) {
+			// Stated rather than chained: a caller that asks this error whether the
+			// cache publishes nothing must get "no", because the cache did publish
+			// this, and an absence that answers to both questions turns whichever one
+			// the caller happens to check into the truth.
+			return State{}, fmt.Errorf("%w: %s was published and cannot be fetched (%v)",
+				protocol.ErrBrokenPromise, manifest.Snapshot.SHA256, err)
+		}
 		return State{}, err
 	}
 	if closeErr != nil {
@@ -340,7 +540,7 @@ func install(ctx context.Context, client *protocol.Client, dir string, manifest 
 	}
 	defer os.Remove(staged)
 
-	opened, err := verifyPayload(staged, written, manifest)
+	opened, err := verifyPayload(staged, written, manifest, product)
 	if err != nil {
 		return State{}, err
 	}
@@ -385,12 +585,9 @@ func install(ctx context.Context, client *protocol.Client, dir string, manifest 
 	// record named is this refresh's to remove: every other file here was made by
 	// a different cache, and is that operator's to keep or reclaim
 	// (issue #1 story 40).
-	replaced := book.Record(client.Base.String())
+	replaced := book.Record(client.Base.String(), product)
 	book.Active = client.Base.String()
-	if book.Sources == nil {
-		book.Sources = map[string]State{}
-	}
-	book.Sources[client.Base.String()] = next
+	book.putRecord(client.Base.String(), product, next)
 	if err := writeBook(dir, book); err != nil {
 		return State{}, err
 	}
@@ -415,8 +612,8 @@ func install(ctx context.Context, client *protocol.Client, dir string, manifest 
 // any more than a record arriving second can make it removable when nothing here ever
 // wrote it (issue #1 story 40; issue #52; ADR 0013).
 func (b Book) claimsOwnership(file string) bool {
-	for _, state := range b.Sources {
-		if state.File == file && state.Owned {
+	for _, record := range b.everyRecord() {
+		if record.state.File == file && record.state.Owned {
 			return true
 		}
 	}
@@ -431,13 +628,13 @@ func (b Book) claimsOwnership(file string) bool {
 // document over them: a cache that restates a digest with a later reference time would
 // otherwise move this machine's rollback floor to a date no forecast was measured at,
 // and the forecast after it would be the one refused (ADR 0002, issue #1 story 51).
-func recordHeld(dir string, book Book, base string, manifest *protocol.Manifest, etag string, file string) (State, error) {
+func recordHeld(dir string, book Book, base string, manifest *protocol.Manifest, etag string, file string, product snapshot.Product) (State, error) {
 	path := filepath.Join(dir, file)
 	info, err := os.Stat(path)
 	if err != nil {
 		return State{}, err
 	}
-	opened, err := verifyPayload(path, info.Size(), manifest)
+	opened, err := verifyPayload(path, info.Size(), manifest, product)
 	if err != nil {
 		return State{}, fmt.Errorf("the snapshot already in this directory is not what this cache says it is: %w", err)
 	}
@@ -461,11 +658,8 @@ func recordHeld(dir string, book Book, base string, manifest *protocol.Manifest,
 		UpdatedAt:   manifest.UpdatedAt,
 		Owned:       book.claimsOwnership(file),
 	}
-	if book.Sources == nil {
-		book.Sources = map[string]State{}
-	}
 	book.Active = base
-	book.Sources[base] = held
+	book.putRecord(base, product, held)
 	if err := writeBook(dir, book); err != nil {
 		return State{}, err
 	}
@@ -488,7 +682,7 @@ func usable(dir string, state State) bool {
 // points at it: the whole-file digest was already checked while streaming, so
 // here the payload proves its own body digest, its region, and that its header
 // agrees with the manifest that sent us here.
-func verifyPayload(path string, written int64, manifest *protocol.Manifest) (*snapshot.Snapshot, error) {
+func verifyPayload(path string, written int64, manifest *protocol.Manifest, product snapshot.Product) (*snapshot.Snapshot, error) {
 	raw, err := fsutil.ReadLimited(path, snapshot.MaxPayloadBytes)
 	if err != nil {
 		return nil, err
@@ -500,7 +694,7 @@ func verifyPayload(path string, written int64, manifest *protocol.Manifest) (*sn
 	if err != nil {
 		return nil, err
 	}
-	if want := snapshot.RegionKNMI; opened.Region() != want {
+	if want := product.Region; opened.Region() != want {
 		return nil, fmt.Errorf("the cache published region %+v, not the %+v this command refreshes: %w",
 			opened.Region(), want, protocol.ErrIncompatible)
 	}
@@ -584,7 +778,7 @@ func verifyPayload(path string, written int64, manifest *protocol.Manifest) (*sn
 	// own payload agrees with a cropped one just as happily. The numbers are the
 	// protocol's, and the publisher refuses them too, so a cache never offers what this
 	// client would have to refuse (DESIGN.md 4.1 and 4.2; issue #9 criterion 1).
-	if err := snapshot.KNMIRadarDomain.Check(opened); err != nil {
+	if err := product.Domain.Check(opened); err != nil {
 		return nil, fmt.Errorf("%w: %w", protocol.ErrIncompatible, err)
 	}
 	return opened, nil
@@ -593,7 +787,7 @@ func verifyPayload(path string, written int64, manifest *protocol.Manifest) (*sn
 // ReadBook loads what a directory remembers, and says what it could not make
 // of while trying.
 func ReadBook(dir string) (Book, string) {
-	empty := Book{Sources: map[string]State{}}
+	empty := Book{Sources: map[string]State{}, Products: map[string]map[string]State{}}
 	raw, err := fsutil.ReadLimited(filepath.Join(dir, StateName), maxCacheStateByte)
 	if os.IsNotExist(err) {
 		return empty, ""
@@ -601,22 +795,54 @@ func ReadBook(dir string) (Book, string) {
 	if err != nil {
 		return empty, fmt.Sprintf("%s could not be read (%v); the cache will be asked as though nothing were installed", StateName, err)
 	}
-	book := Book{Sources: map[string]State{}}
+	// Both shelves are made before the file is read into them, and that is not
+	// tidiness: the record-writing methods take the Book by value, which is only
+	// safe because a write lands in a map that already exists. A book decoded from
+	// a file with nothing under "products" would otherwise allocate its second
+	// shelf inside a copy, and the install would report a snapshot it then never
+	// recorded (#49 criterion 4).
+	book := Book{Sources: map[string]State{}, Products: map[string]map[string]State{}}
 	if err := json.Unmarshal(raw, &book); err != nil {
 		return empty, fmt.Sprintf("%s could not be parsed (%v); the cache will be asked as though nothing were installed", StateName, err)
 	}
 	// A record that names no file or no digest cannot be checked, so it is no
 	// record at all: the cache gets asked as though nothing were installed for
-	// that address rather than answering 304 to a claim nobody can prove.
+	// that address rather than answering 304 to a claim nobody can prove. This
+	// applies to a product's record exactly as it does to the first product's,
+	// because a record nobody can prove is the same liability whichever product it
+	// describes.
 	for base, one := range book.Sources {
 		if one.File == "" || one.Digest == "" {
 			delete(book.Sources, base)
 		}
 	}
-	if _, ok := book.Sources[book.Active]; !ok {
+	for base, per := range book.Products {
+		for key, one := range per {
+			if one.File == "" || one.Digest == "" {
+				delete(per, key)
+			}
+		}
+		if len(per) == 0 {
+			delete(book.Products, base)
+		}
+	}
+	if !book.holds(book.Active) {
 		book.Active = ""
 	}
 	return book, ""
+}
+
+// holds says whether any record of any product names this address, which is what
+// makes an address the directory's active one. An address whose records have all
+// aged out of the file is no longer describing what this machine answers with.
+func (book Book) holds(base string) bool {
+	if base == "" {
+		return false
+	}
+	if _, ok := book.Sources[base]; ok {
+		return true
+	}
+	return len(book.Products[base]) > 0
 }
 
 func writeBook(dir string, book Book) error {
