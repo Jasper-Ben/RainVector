@@ -282,9 +282,13 @@ class ScreenCopy(private val context: Context) {
         // says whose silence it is (issue #50 criterion 4).
         val answered = stretch.product?.let { str(R.string.stretch_answered, lower(productName(it))) }
         if (stretch.state == "unknown") {
-            return listOf(str(R.string.stretch_unknown), whenAlong, where)
-                .let { answered?.let { a -> it + a } ?: it }
-                .joinToString(" · ") + str(R.string.stretch_unknown_tail)
+            // One sentence per template: the silence, its place, and whose
+            // silence it is, stated by the resource and not joined in code.
+            return if (answered != null) {
+                str(R.string.stretch_unknown_line_answered, whenAlong, where, lower(productName(stretch.product!!)))
+            } else {
+                str(R.string.stretch_unknown_line, whenAlong, where)
+            }
         }
         // Minutes that recorded no rain at all are named by their state
         // alone: a zero is an answer of its own, and printing one beside
@@ -313,15 +317,15 @@ class ScreenCopy(private val context: Context) {
         str(R.string.saved_row, route.summary, route.segment.toString(), savedTravel(route))
 
     /** What a failed cache request of some kind means in the screen's words. */
-    private fun failurePhrase(kind: String?, message: String?): String = when (kind) {
-        "unavailable" -> str(R.string.fail_unavailable)
-        "unknown-host" -> str(R.string.fail_unknown_host)
-        "untrusted" -> str(R.string.fail_untrusted)
-        "unauthorized" -> str(R.string.fail_unauthorized)
-        "incompatible" -> str(R.string.fail_incompatible)
-        "digest", "too-large" -> str(R.string.fail_bytes)
-        "address" -> str(R.string.fail_address)
-        else -> message ?: str(R.string.fail_default)
+    private fun failureSentences(kind: String?, message: String?): List<String> = when (kind) {
+        "unavailable" -> listOf(str(R.string.fail_unavailable))
+        "unknown-host" -> listOf(str(R.string.fail_unknown_host))
+        "untrusted" -> listOf(str(R.string.fail_untrusted))
+        "unauthorized" -> listOf(str(R.string.fail_unauthorized))
+        "incompatible" -> listOf(str(R.string.fail_incompatible))
+        "digest", "too-large" -> listOf(str(R.string.fail_bytes))
+        "address" -> listOf(str(R.string.fail_address))
+        else -> listOf(message?.let { str(R.string.said_line, it) } ?: str(R.string.fail_default))
     }
 
     /** What one product's refresh attempt did, in the panel's words. */
@@ -340,7 +344,12 @@ class ScreenCopy(private val context: Context) {
             "current" -> str(R.string.outcome_current, product)
             "keeping" -> str(R.string.outcome_keeping, product)
             "absent" -> str(R.string.outcome_absent, product)
-            "failed" -> str(R.string.outcome_failed, product, failurePhrase(outcome.kind, outcome.message))
+            "failed" -> return ((
+                listOf(str(R.string.outcome_failed, product)) +
+                    failureSentences(outcome.kind, outcome.message) +
+                    outcome.notes.map { str(R.string.outcome_note_line, it) }
+                ).joinToString("\n")
+            )
             else -> str(R.string.outcome_status, product, outcome.status)
         }
         return (listOf(sentence) + outcome.notes.map { str(R.string.outcome_note_line, it) }).joinToString("\n")
@@ -356,7 +365,8 @@ class ScreenCopy(private val context: Context) {
         if (done.products.isEmpty()) {
             // An address-level failure: nothing was asked of any product.
             return (
-                listOf(str(R.string.refresh_failed_at, failurePhrase(done.kind, done.message))) +
+                listOf(str(R.string.refresh_headline_failed)) +
+                    failureSentences(done.kind, done.message) +
                     done.notes.map { str(R.string.outcome_note_line, it) }
                 ).joinToString("\n")
         }

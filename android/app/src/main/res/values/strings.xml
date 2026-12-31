@@ -118,11 +118,11 @@ locale, so no sentence depends on the device's ambient one.
     <string name="stretch_when">from %1$s to %2$s</string>
     <string name="stretch_where">%1$s km to %2$s km</string>
     <string name="stretch_answered">%1$s answered</string>
-    <string name="stretch_unknown">no forecast</string>
+    <string name="stretch_unknown_line">no forecast · %1$s · %2$s — the forecast says nothing there</string>
+    <string name="stretch_unknown_line_answered">no forecast · %1$s · %2$s · %3$s answered — the forecast says nothing there</string>
     <string name="stretch_state_dry">dry</string>
     <string name="stretch_state_wet">wet</string>
     <string name="stretch_state_below">below-wet-threshold</string>
-    <string name="stretch_unknown_tail">" — the forecast says nothing there"</string>
     <string name="stretch_depth">%1$s mm</string>
     <string name="stretch_peak">peak %1$s mm/h</string>
 
@@ -189,18 +189,18 @@ locale, so no sentence depends on the device's ambient one.
     <string name="outcome_current">The %1$s was already current — nothing newer stood at the cache.</string>
     <string name="outcome_keeping">Nothing newer was accepted for the %1$s — what stands came from elsewhere.</string>
     <string name="outcome_absent">This cache publishes nothing of the %1$s.</string>
-    <string name="outcome_failed">The %1$s failed — %2$s</string>
+    <string name="outcome_failed">The %1$s failed.</string>
+    <string name="said_line">It said: %1$s</string>
     <string name="outcome_status">The %1$s answered: %2$s</string>
     <string name="outcome_note_line">Its note said: %1$s</string>
-    <string name="refresh_failed_at">Refresh failed — %1$s</string>
-    <string name="fail_unavailable">nothing answered at the cache address.</string>
-    <string name="fail_unknown_host">the cache name did not resolve.</string>
-    <string name="fail_untrusted">the cache certificate is not one this device trusts.</string>
-    <string name="fail_unauthorized">the cache refused the credential saved for this address; check the user and password it was given.</string>
-    <string name="fail_incompatible">the cache speaks a protocol this build does not.</string>
-    <string name="fail_bytes">the cache\'s bytes were not what it promised.</string>
-    <string name="fail_address">the configured address is not one a cache may have.</string>
-    <string name="fail_default">the refresh could not be completed.</string>
+    <string name="fail_unavailable">Nothing answered at the cache address.</string>
+    <string name="fail_unknown_host">The cache name did not resolve.</string>
+    <string name="fail_untrusted">The cache certificate is not one this device trusts.</string>
+    <string name="fail_unauthorized">The cache refused the credential saved for this address; check the user and password it was given.</string>
+    <string name="fail_incompatible">The cache speaks a protocol this build does not.</string>
+    <string name="fail_bytes">The cache\'s bytes were not what it promised.</string>
+    <string name="fail_address">The configured address is not one a cache may have.</string>
+    <string name="fail_default">The refresh could not be completed.</string>
 
     <!-- Errors, each stated near the thing that failed -->
     <string name="err_refresh_confirm">Confirm the weather source before refreshing; nothing is contacted before that.</string>

@@ -303,7 +303,8 @@ class ComparisonTextTest {
         val line = copy.refreshLine(done)
         assertTrue(line, line.contains("The nowcast installed a newer forecast."))
         assertTrue("one failure stands out and does not swallow the success: $line",
-            line.contains("The longer-range model failed — nothing answered at the cache address."))
+            line.contains("The longer-range model failed.") &&
+                line.contains("Nothing answered at the cache address."))
         assertTrue("the aggregate verdict is there too: $line", line.startsWith("The cache answered"))
 
         val quiet = copy.refreshLine(RefreshState.Done(
