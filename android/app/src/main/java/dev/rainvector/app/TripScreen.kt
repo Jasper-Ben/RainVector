@@ -96,8 +96,7 @@ class MainActivity : ComponentActivity() {
         // navigation icons keep their contrast against it.
         enableEdgeToEdge()
         setContent {
-            RainVectorTheme {
-                TripScreen(model) { contentUri ->
+            RainVectorApp(model) { contentUri ->
                     contentUri?.let { uri ->
                         // The generation is taken at the pick, before any
                         // reading: if a second file is picked while this one
@@ -118,6 +117,7 @@ class MainActivity : ComponentActivity() {
                                     contentResolver.openInputStream(uri)?.use { readBounded(it, 32L shl 20) }
                                 }
                             } catch (cancelled: CancellationException) {
+                                model.importCancelled(generation)
                                 throw cancelled
                             } catch (e: Exception) {
                                 model.importFailed(e.message, generation)
@@ -128,7 +128,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-            }
         }
     }
 
@@ -186,6 +185,17 @@ fun readBounded(input: InputStream, maxBytes: Long): ByteArray {
 fun RainVectorTheme(content: @Composable () -> Unit) {
     val colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
     MaterialTheme(colorScheme = colorScheme, content = content)
+}
+
+/**
+ * The app's whole interface, in the one form the activity installs and the
+ * screenshot harness photographs: the same tree on both paths, so the
+ * picture shows the screen a device draws and not a harness's paraphrase
+ * of it (issue #42 criterion 1).
+ */
+@Composable
+fun RainVectorApp(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
+    RainVectorTheme { TripScreen(model, onPicked) }
 }
 
 /**
@@ -280,7 +290,11 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                 }
                 state.result?.let { ResultCard(it) }
                 state.comparison?.let { comparison ->
-                    ComparisonCard(comparison, onInspect = { departure -> model.inspectCandidate(departure, comparison.stamp) })
+                    ComparisonCard(
+                        comparison,
+                        inspecting = state.inspecting,
+                        onInspect = { departure -> model.inspectCandidate(departure, comparison.stamp) },
+                    )
                 }
             }
         }
@@ -530,11 +544,20 @@ fun RouteCard(
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(stringResource(R.string.route_title), style = MaterialTheme.typography.titleMedium)
-            OutlinedButton(onClick = onPick) { Text(stringResource(R.string.route_import)) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(onClick = onPick) { Text(stringResource(R.string.route_import)) }
+                WorkingIndicator(state.importing)
+            }
             val segments = state.segments
-            if (segments == null) {
+            if (segments == null && !state.importing) {
+                // While a picked file is still being read there is no
+                // answer yet, and "no route imported" would be the wrong
+                // one (issue #42 criterion 6).
                 Text(stringResource(R.string.route_none))
-            } else {
+            } else if (segments != null) {
                 Text(
                     stringResource(
                         if (segments.size > 1) R.string.route_select_multi else R.string.route_select_one,
@@ -790,7 +813,7 @@ fun WindowCard(
  * not promise, and a row can be tapped to be asked where its trip is wet.
  */
 @Composable
-fun ComparisonCard(comparison: Comparison, onInspect: (String) -> Unit) {
+fun ComparisonCard(comparison: Comparison, inspecting: String?, onInspect: (String) -> Unit) {
     val copy = rememberCopy()
     val recommendation = comparison.recommendation
     Card(Modifier.fillMaxWidth()) {
@@ -824,14 +847,25 @@ fun ComparisonCard(comparison: Comparison, onInspect: (String) -> Unit) {
             }
             Text(stringResource(R.string.comparison_all), fontWeight = FontWeight.Bold)
             comparison.candidates.forEach { candidate ->
-                Text(
-                    copy.candidateLine(candidate),
+                // A tapped row carries its own work sign: the traveler
+                // asked about this departure, and the answer is on its way
+                // to this line, not to a button elsewhere on the screen
+                // (issue #42 criterion 6).
+                Row(
                     Modifier
                         .fillMaxWidth()
                         .clickable { onInspect(candidate.departure) }
                         .padding(vertical = 4.dp),
-                    fontWeight = if (candidate.departure == recommendation?.departure) FontWeight.Bold else null,
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        copy.candidateLine(candidate),
+                        Modifier.weight(1f),
+                        fontWeight = if (candidate.departure == recommendation?.departure) FontWeight.Bold else null,
+                    )
+                    if (inspecting == candidate.departure) WorkingIndicator(true)
+                }
             }
             // What a comparison never can say belongs to the whole panel,
             // not to the branch that found a winner: candidates shown

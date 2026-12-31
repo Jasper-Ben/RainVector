@@ -157,6 +157,15 @@ data class UiState(
     // that asked shows it is working while the binding is reading.
     val evaluating: Boolean = false,
     val comparing: Boolean = false,
+    // Reading and parsing a picked file is the route card's work, and it
+    // says so (issue #42 criterion 6): the pick is not an empty route
+    // waiting for its bytes to appear out of nowhere.
+    val importing: Boolean = false,
+    // A tapped comparison row says on the row itself that its re-answer is
+    // on its way: the question was asked about that departure, so the sign
+    // belongs there, where the traveler's finger still is (issue #42
+    // criterion 6).
+    val inspecting: String? = null,
     // The bytes of the imported file travel inside the state and under the
     // same generation as the segments published for them, so an evaluation
     // and an answer can never pair newer bytes with an older file's list.
@@ -412,7 +421,10 @@ class TripViewModel(
      * the same by every input field (issue #42 criterion 6).
      */
     private fun mutate(block: (UiState) -> UiState) = _state.update {
-        block(it).copy(inputGeneration = it.inputGeneration + 1, evaluating = false, comparing = false)
+        block(it).copy(
+            inputGeneration = it.inputGeneration + 1,
+            evaluating = false, comparing = false, inspecting = null,
+        )
     }
 
     /**
@@ -420,7 +432,8 @@ class TripViewModel(
      * evaluated and the window that was compared both belong to the route and
      * the timings that produced them, not to the screen.
      */
-    private fun UiState.superseded() = copy(result = null, comparison = null, evaluating = false, comparing = false)
+    private fun UiState.superseded() =
+        copy(result = null, comparison = null, evaluating = false, comparing = false, inspecting = null)
 
 
     // Counted apart from the state so that two comparisons of the same
@@ -482,7 +495,15 @@ class TripViewModel(
      * when its bytes arrive, so two quick picks cannot finish out of order.
      * The returned token hands the read result back to exactly this pick.
      */
-    fun importStarted(): Long = _state.updateAndGet { it.openingAnotherFile() }.inputGeneration
+    fun importStarted(): Long =
+        _state.updateAndGet { it.openingAnotherFile().copy(importing = true) }.inputGeneration
+
+    /** A read the device dropped — a rotation, a cancel — without the file
+     *  failing: the sign retires, and nothing else moves (issue #42
+     *  criterion 6). */
+    fun importCancelled(generation: Long) {
+        _state.update { if (it.inputGeneration != generation) it else it.copy(importing = false) }
+    }
 
     /** Import reads the picked bytes through the binding — no network. */
     fun imported(bytes: ByteArray, generation: Long) {
@@ -495,13 +516,17 @@ class TripViewModel(
                             gpxBytes = bytes,
                             segments = segments,
                             selectedSegment = if (segments.size == 1) 1 else 0,
+                            importing = false,
                         )
                     }
                 }
                 .onFailure { e ->
                     _state.update {
                         if (it.inputGeneration != generation) it
-                        else it.copy(error = ScreenError(ErrorAt.Route, R.string.err_detail, e.message ?: e.javaClass.simpleName))
+                        else it.copy(
+                            importing = false,
+                            error = ScreenError(ErrorAt.Route, R.string.err_detail, e.message ?: e.javaClass.simpleName),
+                        )
                     }
                 }
         }
@@ -510,7 +535,8 @@ class TripViewModel(
     /** A picked file the device would not open at all. */
     fun importEmpty(generation: Long) {
         _state.update {
-            if (it.inputGeneration != generation) it else it.copy(error = ScreenError(ErrorAt.Route, R.string.err_import_empty))
+            if (it.inputGeneration != generation) it
+            else it.copy(importing = false, error = ScreenError(ErrorAt.Route, R.string.err_import_empty))
         }
     }
 
@@ -519,6 +545,7 @@ class TripViewModel(
         _state.update {
             if (it.inputGeneration != generation) it
             else it.copy(
+                importing = false,
                 error = if (detail != null) ScreenError(ErrorAt.Route, R.string.err_detail, detail)
                 else ScreenError(ErrorAt.Route, R.string.err_import_unreadable),
             )
@@ -623,6 +650,7 @@ class TripViewModel(
                     // retire with it, or "working…" would outlive the work.
                     evaluating = false,
                     comparing = false,
+                    inspecting = null,
                     refresh = RefreshState.Idle,
                 )
             }
@@ -1071,6 +1099,7 @@ class TripViewModel(
                         // outlives a call whose result will be discarded.
                         evaluating = if (replaced || quietlyChanged) false else it.evaluating,
                         comparing = if (replaced || quietlyChanged) false else it.comparing,
+                        inspecting = if (replaced || quietlyChanged) null else it.inspecting,
                     )
                 }
                 refreshStatusNow()
@@ -1168,6 +1197,7 @@ class TripViewModel(
             else it.copy(
                 inputGeneration = it.inputGeneration + 1,
                 evaluating = true, comparing = false,
+                inspecting = if (fromComparison != null) departure else null,
             )
         }
         if (fromComparison != null && registration.comparison?.stamp != fromComparison) {
@@ -1224,6 +1254,7 @@ class TripViewModel(
                         if (superseded(it)) it else it.copy(
                             result = null,
                             evaluating = false,
+                            inspecting = null,
                             error = ScreenError(
                                 if (fromComparison != null) ErrorAt.Window else ErrorAt.Timing,
                                 R.string.err_no_forecast,
@@ -1247,6 +1278,7 @@ class TripViewModel(
                         superseded(it) -> it
                         fromComparison != null && fromAnotherForecast -> it.copy(
                             evaluating = false,
+                            inspecting = null,
                             error = ScreenError(ErrorAt.Window, R.string.err_weather_changed),
                         )
 
@@ -1254,6 +1286,7 @@ class TripViewModel(
                             result = result.copy(fromComparison = fromComparison != null),
                             timedRoute = timed,
                             evaluating = false,
+                            inspecting = null,
                             error = null,
                         )
                     }
@@ -1263,6 +1296,7 @@ class TripViewModel(
                     if (superseded(it)) it
                     else it.copy(
                         evaluating = false,
+                        inspecting = null,
                         error = ScreenError(
                             if (fromComparison != null) ErrorAt.Window else ErrorAt.Timing,
                             R.string.err_detail, e.message ?: e.javaClass.simpleName,
@@ -1295,7 +1329,7 @@ class TripViewModel(
             // another's screen (DESIGN.md 4.3.1).
             it.copy(
                 inputGeneration = it.inputGeneration + 1,
-                comparing = true, evaluating = false,
+                comparing = true, evaluating = false, inspecting = null,
             )
         }
         val mine = registration.inputGeneration

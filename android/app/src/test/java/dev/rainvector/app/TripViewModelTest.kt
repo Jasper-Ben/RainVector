@@ -1433,18 +1433,21 @@ class TripViewModelTest {
         val fake = Fake()
         val dirs = kotlin.io.path.createTempDirectory("rainvector-rotation").toFile()
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val provider = androidx.lifecycle.ViewModelProvider(
-            androidx.lifecycle.ViewModelStore(),
-            object : androidx.lifecycle.ViewModelProvider.Factory {
-                @Suppress("UNCHECKED_CAST")
-                override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T = TripViewModel(
-                    fake, Gate(hostedConfirmed = true), Secrets(),
-                    java.io.File(dirs, "weather").also { it.mkdirs() }.absolutePath,
-                    java.io.File(dirs, "routes").also { it.mkdirs() }.absolutePath,
-                    backgroundScope, dispatcher,
-                ) as T
-            },
-        )
+        // The store is what outlives the activity; the factory is not. A
+        // recreation arrives with a freshly built one, exactly as the
+        // recreated activity's own delegate does, and retention must not
+        // depend on the factory's identity.
+        val store = androidx.lifecycle.ViewModelStore()
+        val newFactory = object : androidx.lifecycle.ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T = TripViewModel(
+                fake, Gate(hostedConfirmed = true), Secrets(),
+                java.io.File(dirs, "weather").also { it.mkdirs() }.absolutePath,
+                java.io.File(dirs, "routes").also { it.mkdirs() }.absolutePath,
+                backgroundScope, dispatcher,
+            ) as T
+        }
+        val provider = androidx.lifecycle.ViewModelProvider(store, newFactory)
         val model = provider.get(TripViewModel::class.java)
         withWindow(model)
         runCurrent()
@@ -1455,9 +1458,11 @@ class TripViewModelTest {
         assertNotNull(model.state.value.comparison)
         assertFalse(model.state.value.comparing)
 
-        // The activity a rotation brings back asks the same store again,
-        // and is answered by this very model rather than a new empty one.
-        val again = provider.get(TripViewModel::class.java)
+        // The activity a rotation brings back is a different object with a
+        // different delegate and a new factory of its own, asking the same
+        // store — and is answered by this very model, not a new empty one.
+        val recreated = androidx.lifecycle.ViewModelProvider(store, newFactory)
+        val again = recreated.get(TripViewModel::class.java)
         assertSame(model, again)
         assertNotNull("the compared window survives the re-obtain", again.state.value.comparison)
         assertEquals(7, again.state.value.spacingMinutes)

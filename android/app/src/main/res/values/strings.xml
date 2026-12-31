@@ -137,14 +137,17 @@ locale, so no sentence depends on the device's ambient one.
 
     <!-- A compared window -->
     <string name="comparison_title">Departure comparison</string>
-    <string name="comparison_line">%1$s .. %2$s every %3$s · %4$s per trip%5$s</string>
-    <string name="comparison_by_timings">" by %1$s timings"</string>
+    <string name="comparison_line">%1$s .. %2$s every %3$s · %4$s per trip</string>
+    <string name="comparison_line_by_speed">%1$s .. %2$s every %3$s · %4$s per trip, timed by speed</string>
+    <string name="comparison_line_by_recorded">%1$s .. %2$s every %3$s · %4$s per trip, timed by the recorded trip</string>
+    <!-- Each recommendation is one complete sentence per branch: the
+         ranking basis is part of every template rather than a clause
+         spliced onto the end in code (issue #42 criterion 4). -->
     <plurals name="rec_sole">
-        <item quantity="one">Recommended %1$s — the only candidate tested, fully covered%3$s</item>
-        <item quantity="other">Recommended %1$s — the only fully covered candidate of the %2$s tested%3$s</item>
+        <item quantity="one">Recommended %1$s — the only candidate tested, fully covered, ranked by rain depth, then wet duration, then earliest departure</item>
+        <item quantity="other">Recommended %1$s — the only fully covered candidate of the %2$s tested, ranked by rain depth, then wet duration, then earliest departure</item>
     </plurals>
-    <string name="rec_best">Recommended %1$s — best of the %2$s fully covered candidates%3$s</string>
-    <string name="rec_by">" by rain depth, then wet duration, then earliest departure"</string>
+    <string name="rec_best">Recommended %1$s — best of the %2$s fully covered candidates, ranked by rain depth, then wet duration, then earliest departure</string>
     <string name="rank_sole_none">The one departure tested had its whole trip covered; nothing here is claimed about the instants around it.</string>
     <plurals name="rank_sole_others">
         <item quantity="one">It was not ranked ahead of the other one — it had no complete trip to rank — and nothing is claimed about the instants between them.</item>

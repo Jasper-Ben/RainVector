@@ -115,11 +115,11 @@ class TripScreenScreenshotTest {
 
         lateinit var scene: View
         compose.setContent {
-            RainVectorTheme {
-                TripScreen(model) { }
-                val view = LocalView.current
-                LaunchedEffect(view) { scene = view }
-            }
+            // The activity's own tree, harness and device photographing
+            // the same composable the window installs (issue #42 criterion 1).
+            RainVectorApp(model) { }
+            val view = LocalView.current
+            LaunchedEffect(view) { scene = view }
         }
         compose.waitForIdle()
 
@@ -176,6 +176,45 @@ class TripScreenScreenshotTest {
         writePng(bitmap, picture)
         bitmap.recycle()
         assertTrue("the harness wrote no picture to $picture", picture.isFile && picture.length() > 0)
+        println("screenshot: ${picture.absolutePath}")
+    }
+
+    // The same tree in the dark half of the system's day-or-night pair:
+    // the picture is the night screen itself, and what changes underneath
+    // it is the theme split in resources (issue #42 criterion 5). The
+    // physical bars and their icon contrast live outside the app window
+    // and outside anything Robolectric can draw; resources carry their
+    // half of the proof (ManifestPolicyTest), a device carries the rest.
+    @Config(sdk = [35], qualifiers = "w411dp-h891dp-night-xhdpi")
+    @Test
+    fun `the night screen leaves its own picture on disk`() {
+        val fake = TripViewModelTest.Fake()
+        val dirs = createTempDirectory("rainvector-night-harness").toFile()
+        val model = TripViewModel(
+            backend = fake,
+            gate = TripViewModelTest.Gate(hostedConfirmed = true),
+            secrets = TripViewModelTest.Secrets(),
+            weatherDir = File(dirs, "weather/knmi").also { it.mkdirs() }.absolutePath,
+            routesDir = File(dirs, "saved-routes").also { it.mkdirs() }.absolutePath,
+            scope = scope,
+            io = Dispatchers.Unconfined,
+        )
+        lateinit var scene: View
+        compose.setContent {
+            RainVectorApp(model) { }
+            val view = LocalView.current
+            LaunchedEffect(view) { scene = view }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText(compose.activity.getString(R.string.app_name)).assertIsDisplayed()
+        val picture = File(
+            System.getProperty("rainvector.screenshot.dir", "build/reports/screenshots"),
+            "trip-screen-night.png",
+        ).apply { parentFile?.mkdirs() }
+        val bitmap = capturedFrame(scene)
+        writePng(bitmap, picture)
+        bitmap.recycle()
+        assertTrue("the harness wrote no night picture to $picture", picture.isFile && picture.length() > 0)
         println("screenshot: ${picture.absolutePath}")
     }
 

@@ -155,13 +155,17 @@ class ScreenCopy(private val context: Context) {
     /** The window as the instants it was asked with, dates and all: two
      *  endpoints on either side of midnight are not the same window their
      *  clock times would describe. */
-    fun comparisonLine(comparison: Comparison): String =
-        str(
-            R.string.comparison_line,
-            comparison.earliest, comparison.latest,
-            formatDuration(comparison.spacingSeconds), formatDuration(comparison.travelSeconds),
-            comparison.travel?.let { str(R.string.comparison_by_timings, it) } ?: "",
-        )
+    fun comparisonLine(comparison: Comparison): String {
+        val from = comparison.earliest
+        val to = comparison.latest
+        val every = formatDuration(comparison.spacingSeconds)
+        val perTrip = formatDuration(comparison.travelSeconds)
+        return when (comparison.travel) {
+            "speed" -> str(R.string.comparison_line_by_speed, from, to, every, perTrip)
+            "recorded" -> str(R.string.comparison_line_by_recorded, from, to, every, perTrip)
+            else -> str(R.string.comparison_line, from, to, every, perTrip)
+        }
+    }
 
     /**
      * The recommendation's one sentence: how many it was chosen among,
@@ -172,13 +176,12 @@ class ScreenCopy(private val context: Context) {
      */
     fun recommendationLine(comparison: Comparison): String {
         val departure = comparison.recommendation?.departure ?: "?"
-        val by = str(R.string.rec_by)
         return when {
             comparison.covered == 1 -> plural(
                 R.plurals.rec_sole, comparison.candidates.size,
-                departure, comparison.candidates.size.toString(), by,
+                departure, comparison.candidates.size.toString(),
             )
-            else -> str(R.string.rec_best, departure, comparison.covered.toString(), by)
+            else -> str(R.string.rec_best, departure, comparison.covered.toString())
         }
     }
 
