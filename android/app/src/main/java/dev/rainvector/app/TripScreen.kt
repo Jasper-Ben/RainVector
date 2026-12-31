@@ -30,6 +30,7 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -108,16 +109,22 @@ class MainActivity : ComponentActivity() {
                         // (DESIGN.md 8).
                         val generation = model.importStarted()
                         readScope.launch {
-                            runCatching {
+                            // A rotation or a cancel drops this read in
+                            // silence: the file itself did not fail, and a
+                            // cancellation is no news to the screen that
+                            // outlives the activity whose read it stopped.
+                            val bytes = try {
                                 withContext(Dispatchers.IO) {
                                     contentResolver.openInputStream(uri)?.use { readBounded(it, 32L shl 20) }
                                 }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (e: Exception) {
+                                model.importFailed(e.message, generation)
+                                return@launch
                             }
-                                .onSuccess { bytes ->
-                                    if (bytes != null) model.imported(bytes, generation)
-                                    else model.importEmpty(generation)
-                                }
-                                .onFailure { model.importFailed(it.message, generation) }
+                            if (bytes != null) model.imported(bytes, generation)
+                            else model.importEmpty(generation)
                         }
                     }
                 }

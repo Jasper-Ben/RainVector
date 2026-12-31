@@ -1153,16 +1153,23 @@ class TripViewModel(
             _state.update { it.copy(error = ScreenError(ErrorAt.Timing, R.string.err_import_first)) }
             return
         }
-        val mine = _state.updateAndGet {
+        val registration = _state.updateAndGet {
             // Asking evaluates the same inputs a comparison would rank: an
             // evaluation asked for supersedes — and silences — a compare
-            // still in flight, and the other way round.
-            it.copy(inputGeneration = it.inputGeneration + 1, evaluating = true, comparing = false)
-        }.inputGeneration
-        // The snapshot generation rides in the same read as the source the
-        // request will name: one answer, one moment behind it, never an
-        // older source paired with a newer guard.
-        val weather = current.snapshotGeneration
+            // still in flight, and the other way round. The snapshot the
+            // call will answer against is read in this same update: a
+            // refresh that published between the read above and this
+            // registration is a refresh this call saw, not one that
+            // supersedes it — otherwise its sign would retire before the
+            // call even registered, and its answer would be discarded for
+            // weather that predates the ask.
+            it.copy(
+                inputGeneration = it.inputGeneration + 1,
+                evaluating = true, comparing = false,
+            )
+        }
+        val mine = registration.inputGeneration
+        val weather = registration.snapshotGeneration
         // The one test every publication of this call makes, answered or not.
         // An answer that arrived after its inputs moved says nothing — and
         // the weather it read counts as an input: a source switch moves the
@@ -1268,10 +1275,17 @@ class TripViewModel(
             _state.update { it.copy(error = ScreenError(ErrorAt.Window, R.string.err_import_first)) }
             return
         }
-        val mine = _state.updateAndGet {
-            it.copy(inputGeneration = it.inputGeneration + 1, comparing = true, evaluating = false)
-        }.inputGeneration
-        val weather = current.snapshotGeneration
+        val registration = _state.updateAndGet {
+            // The snapshot is registered with the request in one update, as
+            // in evaluateAt: what a comparison answers against is the
+            // weather standing when it was asked, never an earlier reading.
+            it.copy(
+                inputGeneration = it.inputGeneration + 1,
+                comparing = true, evaluating = false,
+            )
+        }
+        val mine = registration.inputGeneration
+        val weather = registration.snapshotGeneration
         // One comparison answers from one snapshot, so both of its answers —
         // the list and its absence — and any failure of the call belong to the
         // inputs and the snapshot they were read from, and not to the screen
