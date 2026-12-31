@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
 package dev.rainvector.app
 
+import androidx.lifecycle.ViewModel
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -69,7 +72,18 @@ sealed class WeatherSource(val base: String) {
 sealed class ConnectionState {
     data object Idle : ConnectionState()
     data object Running : ConnectionState()
-    data class Done(val status: String, val kind: String?, val message: String?, val forecasts: List<String>) : ConnectionState()
+
+    /** [key] names the answer's own sentence in resources when one fits
+     *  (the editor's guards); otherwise the screen reads [kind] and
+     *  [message], which are what the endpoint itself said (issue #42
+     *  criterion 4). */
+    data class Done(
+        val status: String,
+        val kind: String?,
+        val message: String?,
+        val forecasts: List<String>,
+        val key: Int = 0,
+    ) : ConnectionState()
 }
 
 data class UiState(
@@ -123,7 +137,17 @@ data class UiState(
     val latest: String = "",
     val spacingMinutes: Int = 5,
     val comparison: Comparison? = null,
-    val error: String? = null,
+    // The last action that failed, stated by the section it failed in and
+    // the sentence that names it (issue #42 criterion 6): the screen says
+    // it near the thing that failed, not at the top of a scroll the
+    // traveler has already left behind. The words themselves live in
+    // resources; the ViewModel can hold an id and one detail value, and
+    // nothing else (issue #42 criterion 4).
+    val error: ScreenError? = null,
+    // An answer on its way says so (issue #42 criterion 6): the section
+    // that asked shows it is working while the binding is reading.
+    val evaluating: Boolean = false,
+    val comparing: Boolean = false,
     // The bytes of the imported file travel inside the state and under the
     // same generation as the segments published for them, so an evaluation
     // and an answer can never pair newer bytes with an older file's list.
@@ -140,6 +164,17 @@ data class UiState(
     // compare-and-set.
     val shelfGeneration: Long = 0,
 )
+
+/** The part of the screen an action belongs to, and a failure of it is
+ *  stated in (issue #42 criterion 6). */
+enum class ErrorAt { Weather, Source, Route, Saved, Timing, Window }
+
+/**
+ * A failure as the state carries it: the section it happened in, the
+ * resource that names it, and one detail the action learned (issue #42
+ * criterion 4 — the sentence itself never lives in interface code).
+ */
+data class ScreenError(val at: ErrorAt, val key: Int, val detail: String? = null)
 
 /** One kept route as the store states it: a name, a segment and a clock. */
 data class SavedRouteInfo(
@@ -331,15 +366,28 @@ data class TripResult(
     val fromComparison: Boolean = false,
 )
 
+/**
+ * The screen's view model, and — since issue #42 — a retained one: the
+ * activity holds it through the viewModels() delegate, so a rotation costs
+ * the traveler nothing. The imported route, the chosen segment and timing,
+ * the departure window and any answer already published ride out the
+ * configuration change inside this state alone; nothing is written to app
+ * storage to achieve it.
+ */
 class TripViewModel(
     private val backend: RainvectorBackend,
     private val gate: ConfirmationGate,
     private val secrets: CredentialStore,
     private val weatherDir: String,
     private val routesDir: String,
-    private val scope: CoroutineScope,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val io: CoroutineDispatcher = Dispatchers.Default,
-) {
+) : ViewModel() {
+
+    override fun onCleared() {
+        scope.cancel()
+    }
+
     /** One input change, counted, whatever the change was. */
     private fun mutate(block: (UiState) -> UiState) = _state.update {
         block(it).copy(inputGeneration = it.inputGeneration + 1)
@@ -350,7 +398,7 @@ class TripViewModel(
      * evaluated and the window that was compared both belong to the route and
      * the timings that produced them, not to the screen.
      */
-    private fun UiState.superseded() = copy(result = null, comparison = null)
+    private fun UiState.superseded() = copy(result = null, comparison = null, evaluating = false, comparing = false)
 
 
     // Counted apart from the state so that two comparisons of the same
@@ -431,16 +479,24 @@ class TripViewModel(
                 .onFailure { e ->
                     _state.update {
                         if (it.inputGeneration != generation) it
-                        else it.copy(error = e.message ?: e.javaClass.simpleName)
+                        else it.copy(error = ScreenError(ErrorAt.Route, R.string.err_detail, e.message ?: e.javaClass.simpleName))
                     }
                 }
         }
     }
 
-    /** A file the picker named but the device would not hand over. */
-    fun importFailed(message: String, generation: Long) {
+    /** A picked file the device would not open at all. */
+    fun importEmpty(generation: Long) {
         _state.update {
-            if (it.inputGeneration != generation) it else it.copy(error = message)
+            if (it.inputGeneration != generation) it else it.copy(error = ScreenError(ErrorAt.Route, R.string.err_import_empty))
+        }
+    }
+
+    /** A file the picker named but the device would not hand over. */
+    fun importFailed(detail: String?, generation: Long) {
+        _state.update {
+            if (it.inputGeneration != generation) it
+            else it.copy(error = ScreenError(ErrorAt.Route, R.string.err_detail, detail))
         }
     }
 
@@ -472,15 +528,15 @@ class TripViewModel(
     fun setDeparture(at: String) {
         // A result belongs to the departure it was evaluated for; editing
         // the instant supersedes it like any other input.
-        mutate { it.copy(departure = at, result = null) }
+        mutate { it.copy(departure = at, result = null, evaluating = false) }
     }
 
     fun setEarliest(at: String) {
-        mutate { it.copy(earliest = at, comparison = null) }
+        mutate { it.copy(earliest = at, comparison = null, comparing = false) }
     }
 
     fun setLatest(at: String) {
-        mutate { it.copy(latest = at, comparison = null) }
+        mutate { it.copy(latest = at, comparison = null, comparing = false) }
     }
 
     fun setSpacing(minutes: Int) {
@@ -488,7 +544,7 @@ class TripViewModel(
         // comparison would refuse anything under it: the field states the
         // interval that will actually be asked for rather than one that would
         // be turned into something else.
-        mutate { it.copy(spacingMinutes = minutes.coerceAtLeast(1), comparison = null) }
+        mutate { it.copy(spacingMinutes = minutes.coerceAtLeast(1), comparison = null, comparing = false) }
     }
 
     /** Confirming the hosted source is the only thing that makes a hosted
@@ -618,9 +674,12 @@ class TripViewModel(
         if (typed.isBlank()) {
             // The button is never disabled for an empty field; the empty
             // field itself is the answer, as the actionable kind the
-            // screen explains (issue #17 criterion 1).
+            // screen explains (issue #17 criterion 1). The sentence
+            // belongs to the screen's resources, so the state states the
+            // kind and no detail, and the editor names it (issue #42
+            // criterion 4).
             _state.update {
-                it.copy(connection = ConnectionState.Done("failed", "address", "No cache address was given.", emptyList()))
+                it.copy(connection = ConnectionState.Done("failed", "address", null, emptyList()))
             }
             return
         }
@@ -650,9 +709,7 @@ class TripViewModel(
                     if (it.draftBase != typed) it
                     else it.copy(
                         connection = ConnectionState.Done(
-                            "failed", "address",
-                            "That is the RainVector hosted cache. Leave this editor and press “Use the RainVector cache” to choose it.",
-                            emptyList(),
+                            "failed", "address", null, emptyList(), R.string.conn_hosted_guard,
                         ),
                     )
                 }
@@ -667,9 +724,7 @@ class TripViewModel(
                     if (it.draftBase != typed) it
                     else it.copy(
                         connection = ConnectionState.Done(
-                            "failed", "address",
-                            "That address is the KNMI Open Data API, not a RainVector cache. Choose the hosted cache or enter a cache address.",
-                            emptyList(),
+                            "failed", "address", null, emptyList(), R.string.conn_knmi_guard,
                         ),
                     )
                 }
@@ -723,13 +778,19 @@ class TripViewModel(
             val validated = try {
                 JSONObject(backend.validateCacheAddress(JSONObject().put("base", typed).toString()))
             } catch (e: Exception) {
-                _state.update { if (it.draftBase != typed) it else it.copy(error = e.localizedMessage) }
+                _state.update {
+                    if (it.draftBase != typed) it
+                    else it.copy(error = ScreenError(ErrorAt.Source, R.string.err_detail, e.localizedMessage))
+                }
                 return@launch
             }
             if (!validated.optBoolean("ok")) {
                 _state.update {
                     if (it.draftBase != typed) it
-                    else it.copy(draftProblem = validated.optString("error"), error = "The cache address was not saved: ${validated.optString("error")}")
+                    else it.copy(
+                        draftProblem = validated.optString("error"),
+                        error = ScreenError(ErrorAt.Source, R.string.err_save_rejected, validated.optString("error")),
+                    )
                 }
                 return@launch
             }
@@ -742,10 +803,7 @@ class TripViewModel(
                 // address happens to use.
                 _state.update {
                     if (it.draftBase != typed) it
-                    else it.copy(
-                        draftProblem = "That is the RainVector hosted cache.",
-                        error = "That address is the RainVector hosted cache. Choose “Use the RainVector cache” instead of saving it.",
-                    )
+                    else it.copy(error = ScreenError(ErrorAt.Source, R.string.err_save_is_hosted))
                 }
                 return@launch
             }
@@ -756,10 +814,7 @@ class TripViewModel(
                 // kept by issue #52).
                 _state.update {
                     if (it.draftBase != typed) it
-                    else it.copy(
-                        draftProblem = "That is the KNMI Open Data API.",
-                        error = "That address is the KNMI Open Data API, not a RainVector cache. Choose the hosted cache or enter a cache address.",
-                    )
+                    else it.copy(error = ScreenError(ErrorAt.Source, R.string.err_save_is_knmi))
                 }
                 return@launch
             }
@@ -838,14 +893,14 @@ class TripViewModel(
         val weather = current.snapshotGeneration
         if (!current.confirmed) {
             _state.update {
-                it.copy(error = "Confirm the weather source before refreshing; nothing is contacted before that.")
+                it.copy(error = ScreenError(ErrorAt.Weather, R.string.err_refresh_confirm))
             }
             return
         }
         // Older versions could save the hosted host under another path or port.
         // That is not consent to use the hosted server as a private source.
         if (source is WeatherSource.SelfHosted && namesHostedCache(source.base)) {
-            _state.update { it.copy(error = "Choose the hosted cache before refreshing this address; nothing was contacted.") }
+            _state.update { it.copy(error = ScreenError(ErrorAt.Weather, R.string.err_refresh_hosted_address)) }
             return
         }
         _state.update { it.copy(refresh = RefreshState.Running, error = null) }
@@ -964,7 +1019,10 @@ class TripViewModel(
             } catch (e: Exception) {
                 // An error says the same kind of thing an answer would: an
                 // old source's failure is no news after a switch.
-                _state.update { if (it.snapshotGeneration != weather) it else it.copy(error = e.message ?: e.javaClass.simpleName) }
+                _state.update {
+                    if (it.snapshotGeneration != weather) it
+                    else it.copy(error = ScreenError(ErrorAt.Weather, R.string.err_detail, e.message ?: e.javaClass.simpleName))
+                }
             }
         }
     }
@@ -1017,7 +1075,7 @@ class TripViewModel(
     fun inspectCandidate(at: String, from: Long) {
         if (_state.value.comparison?.stamp != from) {
             _state.update {
-                it.copy(error = "That comparison was replaced. Compare the window again.")
+                it.copy(error = ScreenError(ErrorAt.Window, R.string.err_comparison_replaced))
             }
             return
         }
@@ -1034,10 +1092,12 @@ class TripViewModel(
         val current = _state.value
         val bytes = current.gpxBytes
         if (bytes == null || current.selectedSegment < 1) {
-            _state.update { it.copy(error = "Import a GPX and select one continuous segment first.") }
+            _state.update { it.copy(error = ScreenError(ErrorAt.Timing, R.string.err_import_first)) }
             return
         }
-        val mine = _state.updateAndGet { it.copy(inputGeneration = it.inputGeneration + 1) }.inputGeneration
+        val mine = _state.updateAndGet {
+            it.copy(inputGeneration = it.inputGeneration + 1, evaluating = true)
+        }.inputGeneration
         // The snapshot generation rides in the same read as the source the
         // request will name: one answer, one moment behind it, never an
         // older source paired with a newer guard.
@@ -1082,7 +1142,11 @@ class TripViewModel(
                     _state.update {
                         if (superseded(it)) it else it.copy(
                             result = null,
-                            error = "No forecast is installed yet. Use Refresh — nothing else contacts the weather source.",
+                            evaluating = false,
+                            error = ScreenError(
+                                if (fromComparison != null) ErrorAt.Window else ErrorAt.Timing,
+                                R.string.err_no_forecast,
+                            ),
                         )
                     }
                     return@launch
@@ -1101,19 +1165,29 @@ class TripViewModel(
                     when {
                         superseded(it) -> it
                         fromComparison != null && fromAnotherForecast -> it.copy(
-                            error = "The weather changed while that departure was being read. " +
-                                "Compare the window again.",
+                            evaluating = false,
+                            error = ScreenError(ErrorAt.Window, R.string.err_weather_changed),
                         )
 
                         else -> it.copy(
                             result = result.copy(fromComparison = fromComparison != null),
                             timedRoute = timed,
+                            evaluating = false,
                             error = null,
                         )
                     }
                 }
             } catch (e: Exception) {
-                _state.update { if (superseded(it)) it else it.copy(error = e.message ?: e.javaClass.simpleName) }
+                _state.update {
+                    if (superseded(it)) it
+                    else it.copy(
+                        evaluating = false,
+                        error = ScreenError(
+                            if (fromComparison != null) ErrorAt.Window else ErrorAt.Timing,
+                            R.string.err_detail, e.message ?: e.javaClass.simpleName,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -1130,10 +1204,12 @@ class TripViewModel(
         val current = _state.value
         val bytes = current.gpxBytes
         if (bytes == null || current.selectedSegment < 1) {
-            _state.update { it.copy(error = "Import a GPX and select one continuous segment first.") }
+            _state.update { it.copy(error = ScreenError(ErrorAt.Window, R.string.err_import_first)) }
             return
         }
-        val mine = _state.updateAndGet { it.copy(inputGeneration = it.inputGeneration + 1) }.inputGeneration
+        val mine = _state.updateAndGet {
+            it.copy(inputGeneration = it.inputGeneration + 1, comparing = true)
+        }.inputGeneration
         val weather = current.snapshotGeneration
         // One comparison answers from one snapshot, so both of its answers —
         // the list and its absence — and any failure of the call belong to the
@@ -1163,7 +1239,8 @@ class TripViewModel(
                     _state.update {
                         if (superseded(it)) it else it.copy(
                             comparison = null,
-                            error = "No forecast is installed yet. Use Refresh — nothing else contacts the weather source.",
+                            comparing = false,
+                            error = ScreenError(ErrorAt.Window, R.string.err_no_forecast),
                         )
                     }
                     return@launch
@@ -1176,11 +1253,18 @@ class TripViewModel(
                             answerTime = now,
                         ),
                         timedRoute = timed,
+                        comparing = false,
                         error = null,
                     )
                 }
             } catch (e: Exception) {
-                _state.update { if (superseded(it)) it else it.copy(error = e.message ?: e.javaClass.simpleName) }
+                _state.update {
+                    if (superseded(it)) it
+                    else it.copy(
+                        comparing = false,
+                        error = ScreenError(ErrorAt.Window, R.string.err_detail, e.message ?: e.javaClass.simpleName),
+                    )
+                }
             }
         }
     }
@@ -1229,11 +1313,11 @@ class TripViewModel(
         val bytes = current.gpxBytes
         val name = current.savedName.trim()
         if (bytes == null || current.selectedSegment < 1) {
-            _state.update { it.copy(error = "There is nothing to save yet: import a GPX and select one continuous segment.") }
+            _state.update { it.copy(error = ScreenError(ErrorAt.Saved, R.string.err_saved_nothing)) }
             return
         }
         if (name.isEmpty()) {
-            _state.update { it.copy(error = "Give the saved route a name you will look for it under.") }
+            _state.update { it.copy(error = ScreenError(ErrorAt.Saved, R.string.err_saved_name)) }
             return
         }
         scope.launch(io) {
@@ -1309,7 +1393,10 @@ class TripViewModel(
                     )
                 }
             } catch (e: Exception) {
-                _state.update { if (it.inputGeneration != mine) it else it.copy(error = e.message ?: e.javaClass.simpleName) }
+                _state.update {
+                    if (it.inputGeneration != mine) it
+                    else it.copy(error = ScreenError(ErrorAt.Saved, R.string.err_detail, e.message ?: e.javaClass.simpleName))
+                }
             }
         }
     }
@@ -1361,12 +1448,15 @@ class TripViewModel(
             val status = parseSnapshot(JSONObject(backend.snapshotStatus(request)))
             _state.update { if (it.snapshotGeneration != weather) it else it.copy(snapshot = status) }
         } catch (e: Exception) {
-            _state.update { if (it.snapshotGeneration != weather) it else it.copy(error = e.message ?: e.javaClass.simpleName) }
+            _state.update {
+                if (it.snapshotGeneration != weather) it
+                else it.copy(error = ScreenError(ErrorAt.Weather, R.string.err_detail, e.message ?: e.javaClass.simpleName))
+            }
         }
     }
 
     private fun fail(e: Throwable) {
-        _state.update { it.copy(error = e.message ?: e.javaClass.simpleName) }
+        _state.update { it.copy(error = ScreenError(ErrorAt.Saved, R.string.err_detail, e.message ?: e.javaClass.simpleName)) }
     }
 }
 

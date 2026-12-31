@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 package dev.rainvector.app
 
-import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -16,80 +19,110 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import androidx.compose.foundation.clickable
 import java.io.File
 import java.io.InputStream
-import java.time.Duration
 import java.time.Instant
-import kotlin.math.floor
 
 
 class MainActivity : ComponentActivity() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private lateinit var model: TripViewModel
+    // The activity's own scope reads picked files only: the view model holds
+    // every answer, and a rotation retires this scope while the state it fed
+    // survives in the retained view model (issue #42 criterion 3). A read
+    // still on its way at rotation is simply re-importable — no state of
+    // mine is lost but the bytes that had not arrived yet.
+    private val readScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    // The one way the screen gets its view model (issue #42 criterion 3): a
+    // viewModels() delegate hands out the same instance across a rotation,
+    // and nothing is written to app storage to achieve it. The directories
+    // and the vault are read from the application context, which outlives
+    // any activity, so the factory costs nothing to run again.
+    private val model: TripViewModel by viewModels {
+        viewModelFactory {
+            initializer {
+                val app = this[AndroidViewModelFactory.APPLICATION_KEY]
+                    ?: error("the view model factory needs the application context")
+                val dir = File(app.filesDir, "weather/knmi").also { it.mkdirs() }
+                // Saved routes live beside the weather and not inside it:
+                // deleting one cannot move the other, and neither travels
+                // with the other's clearing (issue #16 criterion 3).
+                // filesDir is app-private, and the manifest keeps all of it
+                // out of cloud backup (DESIGN.md 7.1).
+                val routes = File(app.filesDir, "saved-routes").also { it.mkdirs() }
+                // Cache credentials live in one Keystore-backed vault file
+                // outside every backup set: no cloud sync, no device-to-
+                // device transfer, no export carries a password off the
+                // device that was given it (issue #1 story 42; issue #17
+                // criterion 2).
+                val credentials = SecretVault(
+                    File(app.noBackupFilesDir, "cache-credentials.bin"),
+                    KeystoreCipherBox(),
+                )
+                TripViewModel(
+                    backend = GoBackend(),
+                    gate = SettingsStore(app),
+                    secrets = credentials,
+                    weatherDir = dir.absolutePath,
+                    routesDir = routes.absolutePath,
+                )
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val dir = File(filesDir, "weather/knmi").also { it.mkdirs() }
-        // Saved routes live beside the weather and not inside it: deleting
-        // one cannot move the other, and neither travels with the other's
-        // clearing (issue #16 criterion 3). filesDir is app-private, and the
-        // manifest keeps all of it out of cloud backup (DESIGN.md 7.1).
-        val routes = File(filesDir, "saved-routes").also { it.mkdirs() }
-        // Cache credentials live in one Keystore-backed vault file outside
-        // every backup set: no cloud sync, no device-to-device transfer, no
-        // export carries a password off the device that was given it (issue
-        // #1 story 42; issue #17 criterion 2).
-        val credentials = SecretVault(
-            File(noBackupFilesDir, "cache-credentials.bin"),
-            KeystoreCipherBox(),
-        )
-        model = TripViewModel(
-            backend = GoBackend(),
-            gate = SettingsStore(applicationContext),
-            secrets = credentials,
-            weatherDir = dir.absolutePath,
-            routesDir = routes.absolutePath,
-            scope = scope,
-        )
-        setContent { MaterialTheme { TripScreen(model) { contentUri ->
-            contentUri?.let { uri ->
-                // The generation is taken at the pick, before any reading:
-                // if a second file is picked while this one is still being
-                // read, this read's answer can no longer be published. The
-                // file itself is read off the main thread and bounded while
-                // reading, so the binding's 32 MiB limit holds even for a
-                // file that would exhaust memory before Go would check it
-                // (DESIGN.md 8).
-                val generation = model.importStarted()
-                scope.launch {
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            contentResolver.openInputStream(uri)?.use { readBounded(it, 32L shl 20) }
+        // Edge to edge is kept, not declined (issue #42): the system bars
+        // stay visible exactly where Android puts them, the scaffold lays
+        // content into the space that is actually on screen, and the auto
+        // bar styles follow the day-or-night theme so the status and
+        // navigation icons keep their contrast against it.
+        enableEdgeToEdge()
+        setContent {
+            RainVectorTheme {
+                TripScreen(model) { contentUri ->
+                    contentUri?.let { uri ->
+                        // The generation is taken at the pick, before any
+                        // reading: if a second file is picked while this one
+                        // is still being read, this read's answer can no
+                        // longer be published. The file itself is read off
+                        // the main thread and bounded while reading, so the
+                        // binding's 32 MiB limit holds even for a file that
+                        // would exhaust memory before Go would check it
+                        // (DESIGN.md 8).
+                        val generation = model.importStarted()
+                        readScope.launch {
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    contentResolver.openInputStream(uri)?.use { readBounded(it, 32L shl 20) }
+                                }
+                            }
+                                .onSuccess { bytes ->
+                                    if (bytes != null) model.imported(bytes, generation)
+                                    else model.importEmpty(generation)
+                                }
+                                .onFailure { model.importFailed(it.message, generation) }
                         }
                     }
-                        .onSuccess { bytes ->
-                            if (bytes != null) model.imported(bytes, generation)
-                            else model.importFailed("the picker offered no contents", generation)
-                        }
-                        .onFailure { model.importFailed(it.message ?: "the picked file could not be read", generation) }
                 }
             }
-        } } }
+        }
     }
 
     override fun onResume() {
@@ -103,7 +136,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        scope.cancel()
+        readScope.cancel()
         super.onDestroy()
     }
 }
@@ -135,7 +168,28 @@ fun readBounded(input: InputStream, maxBytes: Long): ByteArray {
     return if (size == buffer.size) buffer else buffer.copyOf(size)
 }
 
+/**
+ * The day-or-night split, followed from the device (issue #42 criterion 5):
+ * the Material 3 baseline schemes and nothing else — a RainVector palette
+ * is a separate decision — so the window matches the system bars in both,
+ * and it changes the moment the system or the traveler's display schedule
+ * changes.
+ */
+@Composable
+fun RainVectorTheme(content: @Composable () -> Unit) {
+    val colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+    MaterialTheme(colorScheme = colorScheme, content = content)
+}
 
+/**
+ * The screen. It lives inside the system bars: a scaffold carries a top app
+ * bar with the app's name, the bar takes the status-bar inset itself, and
+ * the content it frames takes the rest — including the navigation bar at
+ * the bottom (issue #42 criteria 1 and 2). A failure states itself inside
+ * the section that failed, and a section at work says so where the work was
+ * asked for (issue #42 criterion 6).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
     val state by model.state.collectAsState()
@@ -143,79 +197,81 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
         uri?.let(onPicked)
     }
 
-    if (!state.confirmed) {
-        ConfirmPage(
-            state = state,
-            onConfirm = model::confirmHosted,
-            onSetUpPrivate = model::startCacheSetup,
-            onCancelPrivate = model::cancelCacheSetup,
-            onBase = model::setDraftBase,
-            onUser = model::setDraftUser,
-            onPassword = model::setDraftPassword,
-            onTest = model::testConnection,
-            onSave = model::savePrivateSource,
-            onClearCredential = model::clearCredential,
-        )
-        return
-    }
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text("RainVector", style = MaterialTheme.typography.titleLarge)
-        state.error?.let {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                Text(it, Modifier.padding(12.dp))
-            }
-        }
-        SnapshotCard(state, onRefresh = model::refresh, onChangeSource = model::startCacheSetup)
-        if (state.editingSource) {
-            SourceEditor(
+    Scaffold(
+        topBar = {
+            TopAppBar(title = { Text(stringResource(R.string.app_name)) })
+        },
+    ) { insets ->
+        if (!state.confirmed) {
+            ConfirmPage(
+                insets = insets,
                 state = state,
+                onConfirm = model::confirmHosted,
+                onSetUpPrivate = model::startCacheSetup,
+                onCancelPrivate = model::cancelCacheSetup,
                 onBase = model::setDraftBase,
                 onUser = model::setDraftUser,
                 onPassword = model::setDraftPassword,
                 onTest = model::testConnection,
                 onSave = model::savePrivateSource,
-                onCancel = model::cancelCacheSetup,
                 onClearCredential = model::clearCredential,
-                onChooseHosted = model::confirmHosted,
             )
-        }
-        RouteCard(state, onPick = { picker.launch(arrayOf("*/*")) }, onSelect = model::selectSegment,
-            onSpeed = model::setSpeed, onRecorded = model::setUseRecorded)
-        SavedRoutesCard(state, onName = model::setSavedName, onSave = model::saveRoute,
-            onOpen = model::openSaved, onDelete = model::deleteSaved)
-        if (state.segments != null && state.selectedSegment >= 1) {
-            OutlinedTextField(
-                value = state.departure,
-                onValueChange = model::setDeparture,
-                label = { Text("Departure (RFC 3339, blank = now)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Button(onClick = model::evaluate) { Text("Evaluate trip") }
-            WindowCard(
-                state,
-                onEarliest = model::setEarliest,
-                onLatest = model::setLatest,
-                onSpacing = model::setSpacing,
-                onCompare = model::compare,
-            )
-        }
-        state.result?.let { ResultCard(it) }
-        state.comparison?.let { comparison ->
-            ComparisonCard(comparison, onInspect = { departure -> model.inspectCandidate(departure, comparison.stamp) })
+        } else {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(insets)
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SnapshotCard(state, onRefresh = model::refresh, onChangeSource = model::startCacheSetup)
+                if (state.editingSource) {
+                    SourceEditor(
+                        state = state,
+                        onBase = model::setDraftBase,
+                        onUser = model::setDraftUser,
+                        onPassword = model::setDraftPassword,
+                        onTest = model::testConnection,
+                        onSave = model::savePrivateSource,
+                        onCancel = model::cancelCacheSetup,
+                        onClearCredential = model::clearCredential,
+                        onChooseHosted = model::confirmHosted,
+                    )
+                }
+                RouteCard(state, onPick = { picker.launch(arrayOf("*/*")) }, onSelect = model::selectSegment,
+                    onSpeed = model::setSpeed, onRecorded = model::setUseRecorded)
+                SavedRoutesCard(state, onName = model::setSavedName, onSave = model::saveRoute,
+                    onOpen = model::openSaved, onDelete = model::deleteSaved)
+                if (state.segments != null && state.selectedSegment >= 1) {
+                    SectionError(ErrorAt.Timing, state)
+                    OutlinedTextField(
+                        value = state.departure,
+                        onValueChange = model::setDeparture,
+                        label = { Text(stringResource(R.string.departure_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(onClick = model::evaluate) { Text(stringResource(R.string.evaluate_button)) }
+                        WorkingIndicator(state.evaluating)
+                    }
+                }
+                state.result?.let { ResultCard(it) }
+                state.comparison?.let { comparison ->
+                    ComparisonCard(comparison, onInspect = { departure -> model.inspectCandidate(departure, comparison.stamp) })
+                }
+            }
         }
     }
 }
 
 @Composable
 fun ConfirmPage(
+    insets: PaddingValues,
     state: UiState,
     onConfirm: () -> Unit,
     onSetUpPrivate: () -> Unit,
@@ -228,23 +284,19 @@ fun ConfirmPage(
     onClearCredential: () -> Unit,
 ) {
     Column(
-        Modifier.padding(24.dp).fillMaxSize().verticalScroll(rememberScrollState()),
+        Modifier
+            .fillMaxSize()
+            .padding(insets)
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Choose the weather source", style = MaterialTheme.typography.headlineSmall)
-        Text(
-            "RainVector evaluates trips entirely on this device. A forecast only arrives when you " +
-                "press Refresh, and the request says nothing about any route, departure or position. " +
-                "Until you choose, this app contacts nothing at all."
-        )
-        Text("Hosted cache: ${state.hostedBase}", fontWeight = FontWeight.Bold)
-        Text(
-            "The hosted cache redistributes KNMI forecasts (CC BY 4.0) and never receives travel " +
-                "plans. You can run or use a RainVector-compatible cache of your own instead; " +
-                "nothing you type here is contacted until you test or refresh it."
-        )
-        Button(onClick = onConfirm) { Text("Use the hosted cache") }
-        OutlinedButton(onClick = onSetUpPrivate) { Text("Use a cache of my own") }
+        Text(stringResource(R.string.confirm_title), style = MaterialTheme.typography.headlineSmall)
+        Text(stringResource(R.string.confirm_privacy))
+        Text(stringResource(R.string.hosted_cache_line, state.hostedBase), fontWeight = FontWeight.Bold)
+        Text(stringResource(R.string.confirm_hosted_body))
+        Button(onClick = onConfirm) { Text(stringResource(R.string.confirm_use_hosted)) }
+        OutlinedButton(onClick = onSetUpPrivate) { Text(stringResource(R.string.confirm_use_own)) }
         if (state.editingSource) {
             SourceEditor(
                 state = state,
@@ -283,16 +335,16 @@ fun SourceEditor(
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Your own cache", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.source_own_title), style = MaterialTheme.typography.titleMedium)
             // The way back to the hosted cache lives here as well as on
             // the first screen: a source is changeable at any time, and
             // whoever is editing a self-hosted address is the person most
             // likely to want it (DESIGN.md 4.3.1; issue #1 story 18).
-            TextButton(onClick = onChooseHosted) { Text("Use the RainVector cache instead") }
+            TextButton(onClick = onChooseHosted) { Text(stringResource(R.string.source_use_hosted_instead)) }
             OutlinedTextField(
                 value = state.draftBase,
                 onValueChange = onBase,
-                label = { Text("Cache address (https://host:port/prefix)") },
+                label = { Text(stringResource(R.string.source_address)) },
                 singleLine = true,
                 isError = state.draftProblem != null,
                 supportingText = state.draftProblem?.let { { Text(it) } },
@@ -301,7 +353,7 @@ fun SourceEditor(
             OutlinedTextField(
                 value = state.draftUser,
                 onValueChange = onUser,
-                label = { Text("User (optional)") },
+                label = { Text(stringResource(R.string.source_user)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -309,8 +361,10 @@ fun SourceEditor(
                 value = state.draftPassword,
                 onValueChange = onPassword,
                 label = {
-                    Text(if (state.hasSavedCredential) "Replace password (blank keeps the saved one)"
-                    else "Password (optional)")
+                    Text(stringResource(
+                        if (state.hasSavedCredential) R.string.source_password_replace
+                        else R.string.source_password,
+                    ))
                 },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
@@ -318,27 +372,37 @@ fun SourceEditor(
                 modifier = Modifier.fillMaxWidth(),
             )
             if (state.hasSavedCredential) {
-                TextButton(onClick = onClearCredential) { Text("Delete the saved credential") }
+                TextButton(onClick = onClearCredential) { Text(stringResource(R.string.source_delete_credential)) }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onTest, enabled = state.connection != ConnectionState.Running) {
-                    Text("Test connection")
+                    Text(stringResource(R.string.source_test))
                 }
-                Button(onClick = onSave, enabled = state.validatedDraftBase != null) { Text("Save & use") }
-                TextButton(onClick = onCancel) { Text("Cancel") }
+                Button(onClick = onSave, enabled = state.validatedDraftBase != null) {
+                    Text(stringResource(R.string.source_save))
+                }
+                TextButton(onClick = onCancel) { Text(stringResource(R.string.source_cancel)) }
             }
             when (val connection = state.connection) {
-                ConnectionState.Running -> CircularProgressIndicator(Modifier.size(20.dp))
-                is ConnectionState.Done -> when (connection.status) {
-                    "ok" -> {
-                        Text("Reachable, speaks protocol ${connection.message ?: "?"} — serves ${connection.forecasts.joinToString()}",
-                            color = MaterialTheme.colorScheme.primary)
-                    }
-                    else -> Text("Would not refresh here (${connection.kind ?: "?"}): ${connection.message ?: ""}",
-                        color = MaterialTheme.colorScheme.error)
+                ConnectionState.Running -> WorkingIndicator(true)
+                is ConnectionState.Done -> when {
+                    connection.status == "ok" -> Text(
+                        stringResource(R.string.conn_ok, connection.message ?: "?", connection.forecasts.joinToString()),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    // The editor's own guards name their sentence; what the
+                    // endpoint answered is quoted beside its kind.
+                    connection.key != 0 -> Text(stringResource(connection.key), color = MaterialTheme.colorScheme.error)
+                    connection.kind == "address" && connection.message == null ->
+                        Text(stringResource(R.string.conn_no_address), color = MaterialTheme.colorScheme.error)
+                    else -> Text(
+                        stringResource(R.string.conn_fail, connection.kind ?: "?", connection.message ?: ""),
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
                 else -> {}
             }
+            SectionError(ErrorAt.Source, state)
         }
     }
 }
@@ -349,61 +413,45 @@ fun SnapshotCard(
     onRefresh: () -> Unit,
     onChangeSource: () -> Unit,
 ) {
+    val copy = rememberCopy()
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Weather source", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.weather_title), style = MaterialTheme.typography.titleMedium)
             val snapshot = state.snapshot
             when (val source = state.source) {
-                is WeatherSource.Hosted -> Text("Hosted cache: ${source.base}")
-                is WeatherSource.SelfHosted -> Text("Your cache: ${source.base}")
+                is WeatherSource.Hosted -> Text(stringResource(R.string.hosted_cache_line, source.base))
+                is WeatherSource.SelfHosted -> Text(stringResource(R.string.weather_self_line, source.base))
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = onChangeSource) { Text("Change weather source") }
+                TextButton(onClick = onChangeSource) { Text(stringResource(R.string.weather_change)) }
             }
             when {
-                snapshot == null -> Text("Reading local weather…")
-                !snapshot.installed -> Text("No forecast installed from this source yet. Refreshing downloads one for offline use.")
+                snapshot == null -> Text(stringResource(R.string.weather_reading))
+                !snapshot.installed -> Text(stringResource(R.string.weather_none))
                 else -> {
                     // Each product states its own verdict, age and reach: a
                     // cache that publishes no longer-range model says so as
                     // an absence, not as a failure, and the model's own age
                     // is never aged against the nowcast's fifteen minutes
                     // (issue #50 criteria 1 and 3).
-                    snapshot.products.forEach { product -> ProductBlock(product) }
+                    snapshot.products.forEach { product -> ProductBlock(copy, product) }
                     snapshot.notes.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onRefresh, enabled = state.refresh != RefreshState.Running) {
-                    Text("Refresh weather")
+                    Text(stringResource(R.string.weather_refresh))
                 }
                 when (val refresh = state.refresh) {
-                    RefreshState.Running -> CircularProgressIndicator(Modifier.size(20.dp))
-                    is RefreshState.Done -> Text(refreshLine(refresh))
+                    RefreshState.Running -> WorkingIndicator(true)
+                    is RefreshState.Done -> Text(copy.refreshLine(refresh))
                     else -> {}
                 }
             }
+            SectionError(ErrorAt.Weather, state)
         }
     }
 }
-
-/** The product's own name, as the panel and every answer row spell it. */
-fun productName(key: String): String = when (key) {
-    "nowcast" -> "Nowcast"
-    "longer-range" -> "Longer-range model"
-    else -> key
-}
-
-/** How finely this product answers, in its own units — never another
- *  product's: quoting the radar's five minutes for the model's hour would
- *  claim a precision the forecast does not have (issue #48 criterion 5). */
-fun resolutionLine(product: ProductInfo): String =
-    "Answers " + (when (product.intervalSeconds) {
-        null -> "at unstated intervals"
-        300L -> "every 5 min"
-        3600L -> "hourly"
-        else -> "every ${formatDuration(product.intervalSeconds)}"
-    }) + (product.cellSize?.let { " · cells ${it[0]}×${it[1]} ${product.cellUnits}" } ?: "")
 
 /**
  * One product of an answer or of the installed forecast. [live] ages it
@@ -413,23 +461,25 @@ fun resolutionLine(product: ProductInfo): String =
  * answers at once (issue #50 criterion 5).
  */
 @Composable
-fun ProductBlock(product: ProductInfo, live: Boolean = true) {
+fun ProductBlock(copy: ScreenCopy, product: ProductInfo, live: Boolean = true) {
     Column(Modifier, Arrangement.spacedBy(2.dp)) {
-        Text(productName(product.product), fontWeight = FontWeight.Bold)
+        Text(copy.productName(product.product), fontWeight = FontWeight.Bold)
         when {
-            !product.installed -> Text("Nothing is installed from this source.")
+            !product.installed -> Text(stringResource(R.string.product_uninstalled))
             !product.usable -> Text(
-                "Installed, but it could not be read (${product.failure ?: product.reason ?: "?"}) — " +
-                    "refreshing re-reads what the cache has.",
+                stringResource(
+                    R.string.product_unreadable,
+                    product.failure ?: product.reason ?: "?",
+                ),
             )
             else -> {
                 val (age, stale) = if (live) liveAge(product, nowTick())
                 else (product.ageSeconds ?: 0L) to (product.stale == true)
-                Text(snapshotLine(product.reference, age, stale, product.staleAfterSeconds))
-                Text("Predicted: ${product.validFrom} .. ${product.validTo}")
-                Text("Measured:  ${product.measuredFrom} .. ${product.measuredTo}")
-                Text(resolutionLine(product), style = MaterialTheme.typography.bodySmall)
-                Text("From: ${product.base}")
+                Text(copy.snapshotLine(product.reference, age, stale, product.staleAfterSeconds))
+                Text(stringResource(R.string.product_predicted, product.validFrom ?: "?", product.validTo ?: "?"))
+                Text(stringResource(R.string.product_measured, product.measuredFrom ?: "?", product.measuredTo ?: "?"))
+                Text(copy.resolutionLine(product), style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.product_from, product.base ?: "?"))
                 // Whichever minutes this product did or did not answer of
                 // the trip being asked about — an installed forecast that
                 // spoke nothing must not read as if it had (issue #50
@@ -437,8 +487,8 @@ fun ProductBlock(product: ProductInfo, live: Boolean = true) {
                 // which describe no trip.
                 product.coveredSeconds?.let { covered ->
                     Text(
-                        if (covered > 0) "Answered ${formatDuration(covered)} of this trip"
-                        else "Answered none of this trip",
+                        if (covered > 0) stringResource(R.string.product_answered, copy.formatDuration(covered))
+                        else stringResource(R.string.product_answered_none),
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -455,35 +505,42 @@ fun RouteCard(
     onSpeed: (Double) -> Unit,
     onRecorded: (Boolean) -> Unit,
 ) {
+    val copy = rememberCopy()
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Route", style = MaterialTheme.typography.titleMedium)
-            OutlinedButton(onClick = onPick) { Text("Import GPX") }
+            Text(stringResource(R.string.route_title), style = MaterialTheme.typography.titleMedium)
+            OutlinedButton(onClick = onPick) { Text(stringResource(R.string.route_import)) }
             val segments = state.segments
             if (segments == null) {
-                Text("No route imported yet. Importing asks no permission and sends nothing anywhere.")
+                Text(stringResource(R.string.route_none))
             } else {
-                Text(if (segments.size > 1) "Select one continuous segment:" else "One continuous segment:")
+                Text(
+                    stringResource(
+                        if (segments.size > 1) R.string.route_select_multi else R.string.route_select_one,
+                    ),
+                )
                 segments.forEach { segment ->
                     Row(
                         Modifier.selectable(
                             selected = state.selectedSegment == segment.index,
                             onClick = { onSelect(segment.index) },
                         ).padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         RadioButton(selected = state.selectedSegment == segment.index, onClick = { onSelect(segment.index) })
-                        Text("  ${segment.summary}")
+                        Text(segment.summary)
                     }
                 }
                 if (state.selectedSegment >= 1) {
                     val chosen = segments.firstOrNull { it.index == state.selectedSegment }
-                    Text("Timing:")
+                    Text(stringResource(R.string.route_timing))
                     Row(Modifier, Arrangement.Start) {
                         RadioButton(
                             selected = !state.useRecorded,
                             onClick = { onSpeed(state.speedKMH) },
                         )
-                        Text("speed")
+                        Text(stringResource(R.string.route_speed))
                         OutlinedTextField(
                             value = state.speedKMH.toString(),
                             onValueChange = { it.toDoubleOrNull()?.let(onSpeed) },
@@ -491,7 +548,7 @@ fun RouteCard(
                             modifier = Modifier.width(110.dp),
                             singleLine = true,
                         )
-                        Text(" km/h")
+                        Text(stringResource(R.string.route_kmh))
                     }
                     Row(
                         Modifier.selectable(selected = state.useRecorded, enabled = chosen?.recordedUsable == true,
@@ -503,10 +560,16 @@ fun RouteCard(
                             enabled = chosen?.recordedUsable == true,
                             onClick = { onRecorded(true) },
                         )
-                        Text("recorded timings" + if (chosen?.recordedUsable == false) " (this segment has none)" else "")
+                        Text(
+                            stringResource(
+                                if (chosen?.recordedUsable == false) R.string.route_recorded_none
+                                else R.string.route_recorded,
+                            ),
+                        )
                     }
                 }
             }
+            SectionError(ErrorAt.Route, state)
         }
     }
 }
@@ -525,11 +588,12 @@ fun SavedRoutesCard(
     onOpen: (String) -> Unit,
     onDelete: (String) -> Unit,
 ) {
+    val copy = rememberCopy()
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Saved routes", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.saved_title), style = MaterialTheme.typography.titleMedium)
             if (state.saved.isEmpty()) {
-                Text("Nothing saved yet. An imported route stays on this screen until you save it.")
+                Text(stringResource(R.string.saved_empty))
             }
             state.saved.forEach { route ->
                 Row(
@@ -539,26 +603,16 @@ fun SavedRoutesCard(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(route.name, fontWeight = FontWeight.Bold)
-                        Text(
-                            route.summary + " — segment ${route.segment}, " +
-                                when (route.travel) {
-                                    "recorded" -> "recorded timings"
-                                    "speed" -> "${route.speedKMH} km/h"
-                                    // A route saved without a preference says so,
-                                    // rather than wearing the screen's default.
-                                    else -> "clock chosen when used"
-                                },
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        Text(copy.savedRow(route), style = MaterialTheme.typography.bodySmall)
                     }
-                    TextButton(onClick = { onOpen(route.id) }) { Text("Open") }
-                    TextButton(onClick = { onDelete(route.id) }) { Text("Delete") }
+                    TextButton(onClick = { onOpen(route.id) }) { Text(stringResource(R.string.saved_open)) }
+                    TextButton(onClick = { onDelete(route.id) }) { Text(stringResource(R.string.saved_delete)) }
                 }
             }
             OutlinedTextField(
                 value = state.savedName,
                 onValueChange = onName,
-                label = { Text("Name this route") },
+                label = { Text(stringResource(R.string.saved_name_label)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -566,48 +620,66 @@ fun SavedRoutesCard(
                 onClick = onSave,
                 enabled = state.gpxBytes != null && state.selectedSegment >= 1,
             ) {
-                Text("Save this route")
+                Text(stringResource(R.string.saved_button))
             }
             Text(
-                "Saving, opening and deleting contact nothing: they read and write " +
-                    "this device's own store, excluded from cloud backup.",
+                stringResource(R.string.saved_privacy),
                 style = MaterialTheme.typography.bodySmall,
             )
+            SectionError(ErrorAt.Saved, state)
         }
     }
 }
 
 @Composable
 fun ResultCard(result: TripResult) {
+    val copy = rememberCopy()
     val metrics = result.metrics
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Trip at ${result.departure}", style = MaterialTheme.typography.titleMedium)
-            if (result.travel != null) Text("Timed by ${result.travel}")
+            Text(stringResource(R.string.result_title, result.departure), style = MaterialTheme.typography.titleMedium)
+            result.travel?.let { Text(stringResource(R.string.result_timed, it)) }
             if (!metrics.estimate) {
-                Text("No estimate", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
-                Text(metrics.noEstimateReason
-                    ?: "the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride")
-            } else {
-                Text("Rain: ${metrics.rainMM?.let { String.format("%.2f", it) } ?: "?"} mm")
-                Text("Wet: ${formatDuration(metrics.wetSeconds)}   Peak: ${metrics.peakMMPerHour?.let { String.format("%.1f", it) } ?: "?"} mm/h")
                 Text(
-                    "Coverage: " + coveragePhrase(metrics) +
-                        if (metrics.complete) " — complete" else "",
+                    stringResource(R.string.result_no_estimate),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.error,
                 )
+                Text(
+                    metrics.noEstimateReason
+                        ?: stringResource(R.string.result_no_estimate_default),
+                )
+            } else {
+                Text(stringResource(R.string.metrics_rain, metrics.rainMM?.let { copy.fixed2(it) } ?: "?"))
+                Text(
+                    stringResource(
+                        R.string.metrics_wet_peak,
+                        copy.formatDuration(metrics.wetSeconds),
+                        metrics.peakMMPerHour?.let { copy.fixed1(it) } ?: "?",
+                    ),
+                )
+                Text(copy.resultCoverage(metrics))
             }
             TimelineBlock(result.timeline, result.timelineTruncated)
             // A candidate row's timeline stands at its comparison's answer
             // time — re-aging it live would pair a frozen verdict with a
             // fresh clock; the trip panel's own evaluation lives on (issue
             // #50 criterion 5).
-            result.products.forEach { product -> ProductBlock(product, live = !result.fromComparison) }
-            mixedSourceNote(result.products)?.let { Text(it) }
-            if (result.weather.provenance.isNotEmpty()) {
-                Text("Provenance:", fontWeight = FontWeight.Bold)
-                result.weather.provenance.forEach { Text("  $it", style = MaterialTheme.typography.bodySmall) }
-            }
+            result.products.forEach { product -> ProductBlock(copy, product, live = !result.fromComparison) }
+            copy.mixedSourceNote(result.products)?.let { Text(it) }
+            ProvenanceBlock(result.weather.provenance)
         }
+    }
+}
+
+@Composable
+fun ProvenanceBlock(provenance: List<String>) {
+    if (provenance.isEmpty()) return
+    Text(stringResource(R.string.provenance_title), fontWeight = FontWeight.Bold)
+    // The indent belongs to the layout, not to leading spaces in the
+    // sentence, so a right-to-left translation indents on its own edge.
+    provenance.forEach {
+        Text(it, Modifier.padding(start = 16.dp), style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -625,25 +697,26 @@ fun WindowCard(
     onSpacing: (Int) -> Unit,
     onCompare: () -> Unit,
 ) {
+    val copy = rememberCopy()
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Departure window", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.window_title), style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
                 value = state.earliest,
                 onValueChange = onEarliest,
-                label = { Text("Earliest (RFC 3339, blank = now)") },
+                label = { Text(stringResource(R.string.window_earliest_label)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = state.latest,
                 onValueChange = onLatest,
-                label = { Text("Latest (RFC 3339, blank = now)") },
+                label = { Text(stringResource(R.string.window_latest_label)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Every")
+                Text(stringResource(R.string.window_every))
                 OutlinedTextField(
                     value = state.spacingMinutes.toString(),
                     onValueChange = { it.toIntOrNull()?.let(onSpacing) },
@@ -651,36 +724,26 @@ fun WindowCard(
                     modifier = Modifier.width(80.dp),
                     singleLine = true,
                 )
-                Text("min — both ends included")
+                Text(stringResource(R.string.window_min_both))
             }
             // Departures are weighed at the spacing chosen here, whatever
             // the coarser forecasts answer in: the limitation of the
             // hourly model belongs beside the choice of a 5-minute spacing,
             // not only in the answer it may later produce (issue #50
             // criterion 4).
-            coarseAnsweredNote(state.snapshot, state.spacingMinutes.toLong())?.let {
+            copy.coarseAnsweredNote(state.snapshot, state.spacingMinutes.toLong())?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall)
             }
-            Button(onClick = onCompare) { Text("Compare departures") }
+            SectionError(ErrorAt.Window, state)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(onClick = onCompare) { Text(stringResource(R.string.window_compare)) }
+                WorkingIndicator(state.comparing)
+            }
         }
     }
-}
-
-/**
- * The coarse product the installed forecast contains, if any: a name for
- * the note that departures are weighed finer than that product answers.
- * The weighing stated is the spacing actually chosen, not some product's
- * interval — with only the model installed, five-minute spacing is still
- * five-minute spacing, answered against hourly totals (issue #50 criterion 3).
- */
-fun coarseAnsweredNote(snapshot: SnapshotInfo?, spacingMinutes: Long): String? {
-    val coarse = snapshot?.products?.firstOrNull { (it.intervalSeconds ?: 0L) > 300L && it.installed }
-        ?: return null
-    return "Departures are weighed every ${formatDuration(spacingMinutes * 60)}" +
-        " — but ${productName(coarse.product).lowercase()} answers ${when (coarse.intervalSeconds) {
-            3600L -> "hourly"
-            else -> "every ${formatDuration(coarse.intervalSeconds)}"
-        }}: its minutes stand for that whole span, so a finer spacing does not make them finer."
 }
 
 /**
@@ -690,43 +753,41 @@ fun coarseAnsweredNote(snapshot: SnapshotInfo?, spacingMinutes: Long): String? {
  */
 @Composable
 fun ComparisonCard(comparison: Comparison, onInspect: (String) -> Unit) {
+    val copy = rememberCopy()
     val recommendation = comparison.recommendation
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Departure comparison", style = MaterialTheme.typography.titleMedium)
-            // The window is stated as the instants it was asked with, dates
-            // and all: two endpoints on either side of midnight are not the
-            // same window their clock times would describe.
-            Text(
-                "${comparison.earliest} .. ${comparison.latest} every " +
-                    "${formatDuration(comparison.spacingSeconds)} · ${formatDuration(comparison.travelSeconds)} per trip" +
-                    (comparison.travel?.let { " by $it timings" } ?: "")
-            )
+            Text(stringResource(R.string.comparison_title), style = MaterialTheme.typography.titleMedium)
+            Text(copy.comparisonLine(comparison))
             // The products this whole window was answered from, each with
             // its own age against its own limit — one set at one answer
             // time, which is what keeps every row comparable with every
-            // other (issue #50 criterion 5).
-            // Each at its answer-time age, not this screen's clock: the
-            // ranking below was computed at that instant, and the panel
-            // sits on one frozen answer (issue #50 criterion 5).
-            comparison.weather.products.forEach { product -> ProductBlock(product, live = false) }
+            // other (issue #50 criterion 5). Each at its answer-time age,
+            // not this screen's clock: the ranking below was computed at
+            // that instant, and the panel sits on one frozen answer
+            // (issue #50 criterion 5).
+            comparison.weather.products.forEach { product -> ProductBlock(copy, product, live = false) }
             if (recommendation != null) {
-                Text(recommendationLine(comparison), fontWeight = FontWeight.Bold)
-                Text(rankingScopeNote(comparison))
-                mixedSourceNote(recommendation.products)?.let { Text(it) }
+                Text(copy.recommendationLine(comparison), fontWeight = FontWeight.Bold)
+                Text(copy.rankingScopeNote(comparison))
+                copy.mixedSourceNote(recommendation.products)?.let { Text(it) }
                 TimelineBlock(recommendation.timeline, recommendation.timelineTruncated)
             } else {
-                Text("No recommendation", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+                Text(
+                    stringResource(R.string.comparison_no_rec),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
                 Text(
                     comparison.noRecommendationReason
-                        ?: "every candidate has travel time the forecast cannot speak for, which is not evidence of a dry ride"
+                        ?: stringResource(R.string.comparison_no_rec_default),
                 )
-                Text("Covered: ${comparison.covered} of ${comparison.candidates.size} candidates.")
+                Text(copy.comparisonCovered(comparison))
             }
-            Text("All candidates", fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.comparison_all), fontWeight = FontWeight.Bold)
             comparison.candidates.forEach { candidate ->
                 Text(
-                    candidateLine(candidate),
+                    copy.candidateLine(candidate),
                     Modifier
                         .fillMaxWidth()
                         .clickable { onInspect(candidate.departure) }
@@ -734,228 +795,58 @@ fun ComparisonCard(comparison: Comparison, onInspect: (String) -> Unit) {
                     fontWeight = if (candidate.departure == recommendation?.departure) FontWeight.Bold else null,
                 )
             }
-            // What a comparison never can say belongs to the whole panel, not
-            // to the branch that found a winner: candidates shown without one
-            // are still deterministic answers about minutes between the ones
-            // tested.
-            Text(
-                "Every answer here is a deterministic nowcast over the ${comparison.candidates.size} departures " +
-                    "tested — minutes between them are not answered, and no rain probabilities or promise of " +
-                    "staying dry is implied."
-            )
-            Text(
-                "Tap a departure for where and when its trip is wet.",
-                style = MaterialTheme.typography.bodySmall,
-            )
+            // What a comparison never can say belongs to the whole panel,
+            // not to the branch that found a winner: candidates shown
+            // without one are still deterministic answers about minutes
+            // between the ones tested.
+            Text(copy.comparisonNote(comparison))
+            Text(stringResource(R.string.comparison_tap), style = MaterialTheme.typography.bodySmall)
             // The comparison answered from one snapshot, so its source is
             // stated once here rather than left to the weather card, which
             // can come back describing a newer forecast.
-            comparison.weather.provenance.takeIf { it.isNotEmpty() }?.let { provenance ->
-                Text("Provenance:", fontWeight = FontWeight.Bold)
-                provenance.forEach { Text("  $it", style = MaterialTheme.typography.bodySmall) }
-            }
+            ProvenanceBlock(comparison.weather.provenance)
         }
     }
 }
 
 /**
- * The stretches of one trip in the order they are met: when they fall and how
- * far along the route, with the depth and peak of those minutes. Minutes the
- * forecast cannot speak for are named as such, because a gap in the evidence
- * is the one thing a traveler must not read as a dry stretch.
+ * The stretches of one trip in the order they are met: when they fall and
+ * how far along the route, with the depth and peak of those minutes.
+ * Minutes the forecast cannot speak for are named as such, because a gap in
+ * the evidence is the one thing a traveler must not read as a dry stretch.
  */
 @Composable
 fun TimelineBlock(timeline: List<Stretch>, truncated: Boolean) {
     if (timeline.isEmpty()) return
-    Text("Where and when", fontWeight = FontWeight.Bold)
-    timeline.forEach { Text(stretchLine(it), style = MaterialTheme.typography.bodySmall) }
+    val copy = rememberCopy()
+    Text(stringResource(R.string.timeline_title), fontWeight = FontWeight.Bold)
+    timeline.forEach { Text(copy.stretchLine(it), style = MaterialTheme.typography.bodySmall) }
     if (truncated) {
-        Text(
-            "The list stops here; the totals above counted every minute anyway.",
-            style = MaterialTheme.typography.bodySmall,
-        )
+        Text(stringResource(R.string.timeline_truncated), style = MaterialTheme.typography.bodySmall)
     }
 }
 
-/** One candidate row, as it is read: the numbers, and how much of the trip they describe. */
-fun candidateLine(candidate: Candidate): String {
-    val metrics = candidate.metrics
-    val suffix = if (candidate.products.size > 1) " · [${productSuffix(candidate.products)}]" else ""
-    if (!metrics.estimate) {
-        return "${candidate.departure} · no estimate: " +
-            (metrics.noEstimateReason ?: "the forecast gives no rate anywhere on this trip") + suffix
-    }
-    val depth = metrics.rainMM?.let { String.format("%.2f", it) } ?: "?"
-    val peak = metrics.peakMMPerHour?.let { String.format("%.1f", it) } ?: "?"
-    return "${candidate.departure} · $depth mm · ${formatDuration(metrics.wetSeconds)} wet · " +
-        "peak $peak mm/h · ${coveragePhrase(metrics)}" + suffix
-}
-
-/**
- * What the products of one trip's answer contributed, in order: named with
- * their own verdict — fresh or stale at their own limit when they spoke,
- * unused when the trip never reached past another product's horizon, and
- * absent when this machine holds no such forecast at all (issue #50
- * criterion 4 — a row that leaned on the model must not read as a
- * nowcast).
- */
-fun productSuffix(products: List<ProductInfo>): String = products.joinToString(" + ") { product ->
-    when {
-        !product.installed -> "${productName(product.product).lowercase()} absent"
-        !product.spoke -> "${productName(product.product).lowercase()} unused"
-        product.stale == true -> "${productName(product.product).lowercase()} stale"
-        else -> "${productName(product.product).lowercase()} fresh"
+/** The failure the ViewModel named, stated inside the section that failed
+ *  (issue #42 criterion 6) — never at the top of a scroll the traveler has
+ *  already left behind. */
+@Composable
+fun SectionError(at: ErrorAt, state: UiState) {
+    val error = state.error?.takeIf { it.at == at } ?: return
+    val copy = rememberCopy()
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+        Text(copy.errorText(error), Modifier.padding(12.dp))
     }
 }
 
-/**
- * The recommendation's one sentence: how many it was chosen among, stated
- * as what that number is. A single covered candidate is not "best of"
- * anything — it is the only candidate the forecast could answer for at all,
- * and saying "best" there would imply a comparison that never happened.
- */
-fun recommendationLine(comparison: Comparison): String {
-    val departure = comparison.recommendation?.departure ?: "?"
-    val by = " by rain depth, then wet duration, then earliest departure"
-    return when {
-        comparison.covered == 1 ->
-            "Recommended $departure — the only fully covered candidate of the " +
-                "${comparison.candidates.size} tested$by"
-        else ->
-            "Recommended $departure — best of the ${comparison.covered} fully " +
-                "covered candidates$by"
+/** A section that is at work says so, beside the button that asked for it
+ *  (issue #42 criterion 6): an answer on its way is never a frozen screen. */
+@Composable
+fun WorkingIndicator(working: Boolean) {
+    if (!working) return
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        CircularProgressIndicator(Modifier.size(20.dp))
+        Text(stringResource(R.string.working))
     }
-}
-
-/**
- * The ranking sentence's other half: what the comparison did not do. A
- * sole fully covered candidate was not beaten by anyone — the others were
- * never eligible to be ranked at all — and no sentence here may imply the
- * ranking saw the instants between the ones it tested (issue #50 criterion 4).
- */
-fun rankingScopeNote(comparison: Comparison): String {
-    if (comparison.covered == 1) {
-        val others = comparison.candidates.size - 1
-        return if (others <= 0) {
-            "The one departure tested had its whole trip covered; nothing here is claimed " +
-                "about the instants around it."
-        } else {
-            "It was not ranked ahead of the other $others — they had no complete trip to rank — " +
-                "and nothing is claimed about the instants between them."
-        }
-    }
-    return "That is the best among the ${comparison.candidates.size} departures tested here, " +
-        "not a claim about every instant between them."
-}
-
-/**
- * When a trip's minutes were answered by more than one product, say so and
- * name how much each answered — a recommendation that rests half on the
- * model must not read like a radar nowcast (issue #50 criterion 4). Null
- * when one product spoke for every minute. Products may speak in any
- * order or interleave, so nothing here assumes which filled which gap.
- */
-fun mixedSourceNote(products: List<ProductInfo>): String? {
-    val spoke = products.filter { it.spoke }
-    if (spoke.size < 2) return null
-    val parts = spoke.map {
-        "${productName(it.product).lowercase()} answering ${formatDuration(it.coveredSeconds)}"
-    }
-    return "Answered from more than one forecast: " + parts.joinToString(", ") +
-        " — a product whose answers are coarser than a minute speaks for its whole span, " +
-        "however finely the departures were weighed."
-}
-
-/** One stretch of a trip, said by when and by where at once. */
-fun stretchLine(stretch: Stretch): String {
-    val whenAlong = "from ${formatDuration(stretch.fromNanos / 1_000_000_000)} to " +
-        formatDuration(stretch.toNanos / 1_000_000_000)
-    val where = "${String.format("%.1f", stretch.fromMetres / 1000)} km to " +
-        String.format("%.1f", stretch.toMetres / 1000) + " km"
-    // Whichever product was asked about these minutes is named whatever its
-    // answer, so a stretch the forecast could not speak for still says whose
-    // silence it is (issue #50 criterion 4).
-    val answered = stretch.product?.let { productName(it).lowercase() + " answered" }
-    if (stretch.state == "unknown") {
-        return listOfNotNull(
-            "no forecast", answered, whenAlong, where,
-        ).joinToString(" · ") + " — the forecast says nothing there"
-    }
-    // Minutes that recorded no rain at all are named by their state alone: a
-    // zero is an answer of its own, and printing one beside "dry" would make
-    // the state look like an inference from it.
-    val measured = listOfNotNull(
-        stretch.rainMM?.takeIf { it > 0.0 }?.let { String.format("%.2f mm", it) },
-        stretch.peakMMPerHour?.takeIf { it > 0.0 }?.let { "peak " + String.format("%.1f mm/h", it) },
-    ).joinToString(", ")
-    return listOfNotNull("${stretch.state} · $whenAlong · $where", measured, answered)
-        .filter { it.isNotEmpty() }
-        .joinToString(" · ")
-}
-
-
-/** What a failed cache request of some kind means in the screen's words. */
-private fun failurePhrase(kind: String?, message: String?): String = when (kind) {
-    "unavailable" -> "nothing answered at the cache address."
-    "unknown-host" -> "the cache name did not resolve."
-    "untrusted" -> "the cache certificate is not one this device trusts."
-    "unauthorized" -> "the cache refused the credential saved for this address; check the user and password it was given."
-    "incompatible" -> "the cache speaks a protocol this build does not."
-    "digest", "too-large" -> "the cache's bytes were not what it promised."
-    "address" -> "the configured address is not one a cache may have."
-    else -> message ?: "the refresh could not be completed."
-}
-
-/** What one product's refresh attempt did, in the panel's words. */
-private fun outcomePhrase(outcome: RefreshOutcome): String =
-    productName(outcome.product).lowercase() + ": " + when (outcome.status) {
-        "refreshed" -> "newer forecast installed"
-        "current" -> "already current — nothing newer at the cache"
-        // Neutral about whose file is kept: the binding suppresses a
-        // snapshot belonging to another cache and says so in a note, so
-        // this line must not promise one the chosen cache has (issue #17
-        // criterion 3).
-        "keeping" -> "nothing newer was accepted; what stands came from elsewhere"
-        // A cache that publishes no longer-range model is not failing to
-        // deliver one: an absence is said as an absence (issue #49
-        // criterion 3), and it is the whole reason this line exists.
-        "absent" -> "this cache publishes nothing of it"
-        "failed" -> "failed — " + failurePhrase(outcome.kind, outcome.message)
-        else -> outcome.status
-    } + (outcome.notes.firstOrNull()?.let { " ($it)" } ?: "")
-
-/**
- * The refresh panel's line: the aggregate verdict, then what each product
- * itself did. One product's failure never stands for the other's success,
- * and the aggregate never smooths the two into one word (issue #50
- * criterion 2).
- */
-fun refreshLine(done: RefreshState.Done): String {
-    if (done.products.isEmpty()) {
-        // An address-level failure: nothing was asked of any product.
-        return ("Refresh failed: " + failurePhrase(done.kind, done.message)) +
-            (done.notes.firstOrNull()?.let { " ($it)" } ?: "")
-    }
-    val headline = when (done.status) {
-        "ok" -> "Refresh finished."
-        "partial" -> "The cache answered, but not for every product."
-        "failed" -> "Refresh failed."
-        else -> done.status
-    }
-    return headline + " " + done.products.joinToString("; ") { outcomePhrase(it) }
-}
-
-/**
- * The age as of *now*, not as of the last status call, judged against this
- * product's own limit — the nowcast stales at fifteen minutes and the
- * model's hours of validity age at their own, and judging either by the
- * other's clock would be a verdict the forecast never gave (ADR 0014).
- */
-fun liveAge(product: ProductInfo, now: Instant): Pair<Long?, Boolean> {
-    val reference = product.reference?.let { runCatching { Instant.parse(it) }.getOrNull() }
-        ?: return product.ageSeconds to (product.stale == true)
-    val age = maxOf(product.ageSeconds ?: 0L, Duration.between(reference, now).seconds)
-    return age to (age > (product.staleAfterSeconds ?: 15L * 60))
 }
 
 /** A clock the screen recomposes against, so age and staleness advance on an
@@ -970,49 +861,4 @@ fun nowTick(): Instant {
         }
     }
     return now
-}
-
-fun formatDuration(seconds: Long?): String = when {
-    seconds == null -> "?"
-    seconds < 60 -> "$seconds s"
-    seconds % 60 == 0L -> "${seconds / 60} min"
-    // The odd seconds stay on the duration: a wet stretch of 10 min 40 s and
-    // one of 11 min are different answers, and both print "10 min" the moment
-    // the seconds are dropped.
-    else -> "${seconds / 60} min ${seconds % 60} s"
-}
-
-/**
- * The forecast an answer came from: which one, how old, and whether its age
- * passed the freshness limit. A snapshot older than that limit but still
- * covering the trip keeps its recommendation (DESIGN.md 6.4), so the age is
- * stated beside the answer rather than replacing it — and named, because
- * "stale" without the limit it staled against is a warning nobody can check.
- */
-fun snapshotLine(reference: String?, ageSeconds: Long?, stale: Boolean, staleAfterSeconds: Long? = null): String =
-    when {
-        !stale -> "Forecast $reference — age ${formatDuration(ageSeconds)}"
-        staleAfterSeconds == null -> "Forecast $reference — age ${formatDuration(ageSeconds)} — stale"
-        else -> "Forecast $reference — age ${formatDuration(ageSeconds)} — stale: older than the " +
-            "${formatDuration(staleAfterSeconds)} freshness limit"
-    }
-
-/**
- * How much of a trip an answer speaks for, led by the share: that is the
- * number which survives the durations arriving in whole seconds, and it is
- * only ever rounded down, because a partial answer whose fractions rounded its
- * percentage up to 100% would state a covered trip (DESIGN.md 6.3) — the one
- * thing coverage exists to keep apart.
- */
-fun coveragePhrase(metrics: TripMetrics): String {
-    if (metrics.complete) return "all of the trip covered"
-    val share = String.format("%.1f", floor(metrics.coveragePercent * 10.0) / 10.0)
-    val covered = formatDuration(metrics.coveredSeconds)
-    val total = formatDuration(metrics.totalSeconds)
-    // Where the truncated durations do differ they are worth setting out, and
-    // named as what they are: the binding floors each duration at a whole
-    // second, so 0.9 s of answered travel arrives as 0 s and never as the
-    // second nearest to it.
-    val where = if (covered == total) "" else " ($covered of $total, whole seconds rounded down)"
-    return "$share% of the trip covered$where — the numbers describe that part only"
 }

@@ -115,7 +115,7 @@ class TripScreenScreenshotTest {
 
         lateinit var scene: View
         compose.setContent {
-            MaterialTheme {
+            RainVectorTheme {
                 TripScreen(model) { }
                 val view = LocalView.current
                 LaunchedEffect(view) { scene = view }
@@ -123,26 +123,39 @@ class TripScreenScreenshotTest {
         }
         compose.waitForIdle()
 
+        // A word on screen is a word in the resources (issue #42 criterion
+        // 4), so the harness asks the resources what to look for rather
+        // than repeating a sentence of its own.
+        fun text(id: Int, vararg args: Any): String =
+            if (args.isEmpty()) compose.activity.getString(id) else compose.activity.getString(id, *args)
+
+        // The screen carries its name in a top app bar on both routes it
+        // can take (issue #42 criterion 2), before and after confirmation.
+        compose.onNodeWithText(text(R.string.app_name)).assertIsDisplayed()
+
         // The screen as it stands today, on a machine that has never chosen
         // a source: first launch asks for the weather source.
-        compose.onNodeWithText("Choose the weather source").assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.confirm_title)).assertIsDisplayed()
 
         // One interaction: confirm the hosted cache, which lands on the
         // main screen the traveler lives on.
-        compose.onNodeWithText("Use the hosted cache").performClick()
+        compose.onNodeWithText(text(R.string.confirm_use_hosted)).performClick()
         compose.waitForIdle()
-        compose.onNodeWithText("Choose the weather source").assertDoesNotExist()
-        compose.onNodeWithText("Nowcast").assertExists()
+        compose.onNodeWithText(text(R.string.confirm_title)).assertDoesNotExist()
+        compose.onNodeWithText(text(R.string.app_name)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.prod_nowcast)).assertExists()
         // The cell sizes render as the binding carries them — decimal
         // doubles — which is exactly the wording on screen today.
-        compose.onNodeWithText("Answers every 5 min · cells 1.0×1.0 KM,KM").assertExists()
+        compose.onNodeWithText(
+            text(R.string.resolution_5min) + text(R.string.resolution_cells, "1.0", "1.0", "KM,KM"),
+        ).assertExists()
 
         // A second interaction: a refresh through the fake binding, so the
         // frame captured is a frame after an acted-on answer, not just
         // after a state switch.
-        compose.onNodeWithText("Refresh weather").performScrollTo().performClick()
+        compose.onNodeWithText(text(R.string.weather_refresh)).performScrollTo().performClick()
         compose.waitForIdle()
-        compose.onNode(hasText("Refresh finished.", substring = true)).assertIsDisplayed()
+        compose.onNode(hasText(text(R.string.refresh_headline_ok), substring = true)).assertIsDisplayed()
 
         val picture = File(
             System.getProperty("rainvector.screenshot.dir", "build/reports/screenshots"),

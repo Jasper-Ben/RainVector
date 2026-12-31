@@ -394,6 +394,14 @@ script, no cache left behind — is
 takes to run and what a pass proves is under
 [Three shells, three toolchains](#three-shells-three-toolchains).
 
+On a machine whose project directory is a shared filesystem (virtiofs, 9p —
+typical of VMs and containers), a resource task can fail with
+`AAPT: error: failed to open file`: the pinned aapt2 maps files with
+`MAP_SHARED`, which such a filesystem refuses with `ENODEV`. The binary is
+fine; the mount is. A build on a local disk needs nothing else; otherwise
+run Gradle under a one-function `LD_PRELOAD` shim that retries the failed
+read-only mapping as `MAP_PRIVATE` — it changes no artifact and none of the pins.
+
 The screen itself can be rendered, tapped and photographed on a development
 machine — no emulator, no device, no network at test time:
 

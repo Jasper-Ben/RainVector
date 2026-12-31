@@ -28,6 +28,37 @@ class ManifestPolicyTest {
     }
 
     @Test
+    fun `the theme follows the device day or night and keeps bar-icon contrast`() {
+        // The screen consumes the system bars through a scaffold, and the
+        // bars' icons must follow whichever half of the day the device is
+        // in (issue #42 criterion 5). The first-frame theme is where that
+        // promise starts, before Compose settles, so it is checked as
+        // strictly as the manifest.
+        assertTrue(manifest.contains("android:theme=\"@style/Theme.RainVector\""))
+        val day = File("src/main/res/values/themes.xml").readText()
+        val night = File("src/main/res/values-night/themes.xml").readText()
+        assertTrue("day is a light Material theme", day.contains("Theme.Material.Light.NoActionBar"))
+        assertTrue("day puts dark icons on the light bars", day.contains("windowLightStatusBar\">true"))
+        assertTrue("night is a dark Material theme", night.contains("\"@android:style/Theme.Material.NoActionBar\""))
+        assertFalse("night must not claim light bars", night.contains("windowLightStatusBar\">true"))
+        assertTrue("night puts light icons on the dark bars", night.contains("windowLightStatusBar\">false"))
+    }
+
+    @Test
+    fun `no interface string is composed in interface code`() {
+        // The screen's sentences live in res/values/strings.xml (issue #42
+        // criterion 4); what remains in the UI sources is names of data,
+        // parameters, and layout — never a sentence typed at a Text call.
+        for (source in listOf("TripScreen.kt", "ScreenCopy.kt")) {
+            val text = File("src/main/java/dev/rainvector/app/$source").readText()
+            assertFalse(
+                "$source composes an interface string in code",
+                Regex("Text\\s*\\(\\s*\"").containsMatchIn(text),
+            )
+        }
+    }
+
+    @Test
     fun `the only network surface is an explicit one`() {
         assertTrue(manifest.contains("android.permission.INTERNET"))
         assertFalse(manifest.contains("usesCleartextTraffic=\"true\""))

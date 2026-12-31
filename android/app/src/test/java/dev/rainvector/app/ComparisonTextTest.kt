@@ -1,18 +1,30 @@
 // SPDX-License-Identifier: MIT
 package dev.rainvector.app
 
+import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.util.Locale
 
 /**
  * The sentences a comparison is read through. They are here because what a
  * traveler must not be able to misread — that an unanswered minute is not a
  * dry one, and that a partial number describes only part of a trip — is
- * decided by the wording, not by the numbers.
+ * decided by the wording, not by the numbers. Since issue #42 the wording
+ * lives in the app's resources, so these tests read the same resource file
+ * the screen reads: a sentence cannot be reworded in one place without
+ * failing here.
  */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
 class ComparisonTextTest {
+    private val copy = ScreenCopy(ApplicationProvider.getApplicationContext())
+
     private fun candidate(
         departure: String,
         estimate: Boolean = true,
@@ -67,7 +79,7 @@ class ComparisonTextTest {
 
     @Test
     fun `a candidate row says what was measured and how much of the trip it measured`() {
-        val line = candidateLine(candidate("2026-12-13T06:00:00Z"))
+        val line = copy.candidateLine(candidate("2026-12-13T06:00:00Z"))
         assertTrue(line, line.contains("06:00"))
         assertTrue(line, line.contains("0.40 mm"))
         assertTrue(line, line.contains("2 min wet"))
@@ -75,14 +87,15 @@ class ComparisonTextTest {
         assertTrue("full coverage has to be said, not assumed: $line", line.contains("all of the trip covered"))
     }
 
-    /** The share as the screen's own formatter would write it, in this locale. */
-    private fun shareOf(percent: Double) = String.format("%.1f", percent)
+    /** The share as the screen's own formatter writes it: no ambient
+     *  locale, whatever the device believes it is (issue #42 criterion 4). */
+    private fun shareOf(percent: Double) = String.format(Locale.ROOT, "%.1f", percent)
 
     @Test
     fun `a stale snapshot names the age and the limit it staled against`() {
-        val fresh = snapshotLine("2026-12-13T06:00:00Z", 120, stale = false, staleAfterSeconds = 900)
+        val fresh = copy.snapshotLine("2026-12-13T06:00:00Z", 120, stale = false, staleAfterSeconds = 900)
         assertFalse(fresh, fresh.contains("stale"))
-        val stale = snapshotLine("2026-12-13T04:00:00Z", 7200, stale = true, staleAfterSeconds = 900)
+        val stale = copy.snapshotLine("2026-12-13T04:00:00Z", 7200, stale = true, staleAfterSeconds = 900)
         assertTrue(stale, stale.contains("stale"))
         assertTrue("the limit is what makes the age mean something: $stale", stale.contains("15 min"))
         assertTrue(stale, stale.contains("120 min"))
@@ -90,7 +103,7 @@ class ComparisonTextTest {
 
     @Test
     fun `a partial row qualifies every number on it`() {
-        val line = candidateLine(candidate("2026-12-13T06:10:00Z", complete = false, rainMM = 0.2, coveragePercent = 45.8))
+        val line = copy.candidateLine(candidate("2026-12-13T06:10:00Z", complete = false, rainMM = 0.2, coveragePercent = 45.8))
         assertTrue("the share, as this locale writes it: $line",
             line.contains(shareOf(45.8) + "% of the trip covered"))
         assertTrue("the durations are truncated, and are named as such: $line",
@@ -100,7 +113,7 @@ class ComparisonTextTest {
 
     @Test
     fun `a partial row that almost covers the trip still says it does not`() {
-        val line = candidateLine(
+        val line = copy.candidateLine(
             candidate("2026-12-13T06:10:00Z", complete = false, rainMM = 0.2, coveredSeconds = 654,
                 coveragePercent = 99.96),
         )
@@ -114,7 +127,7 @@ class ComparisonTextTest {
 
     @Test
     fun `an uncovered row says nothing was measured rather than measuring nothing`() {
-        val line = candidateLine(
+        val line = copy.candidateLine(
             candidate(
                 "2026-12-13T06:15:00Z", estimate = false, complete = false, rainMM = null,
                 wetSeconds = null, peak = null, coveragePercent = 0.0,
@@ -127,8 +140,8 @@ class ComparisonTextTest {
 
     @Test
     fun `two departures half a second apart are two rows`() {
-        val first = candidateLine(candidate("2026-12-13T06:00:00Z"))
-        val second = candidateLine(candidate("2026-12-13T06:00:00.5Z"))
+        val first = copy.candidateLine(candidate("2026-12-13T06:00:00Z"))
+        val second = copy.candidateLine(candidate("2026-12-13T06:00:00.5Z"))
         assertTrue(first, first.contains("2026-12-13T06:00:00Z"))
         assertTrue("both endpoints of a window must stay two rows: $second",
             second.contains("2026-12-13T06:00:00.5Z"))
@@ -136,7 +149,7 @@ class ComparisonTextTest {
 
     @Test
     fun `a partial answer whose durations read alike still says how little it covers`() {
-        val line = candidateLine(
+        val line = copy.candidateLine(
             candidate("2026-12-13T06:10:00Z", complete = false, rainMM = 0.2, coveredSeconds = 600,
                 totalSeconds = 600, coveragePercent = 99.96),
         )
@@ -148,7 +161,7 @@ class ComparisonTextTest {
 
     @Test
     fun `a stretch says when and where its rain is`() {
-        val line = stretchLine(
+        val line = copy.stretchLine(
             Stretch(
                 fromNanos = 720_000_000_000, toNanos = 1_860_000_000_000,
                 fromMetres = 6_400.0, toMetres = 14_900.0,
@@ -164,7 +177,7 @@ class ComparisonTextTest {
 
     @Test
     fun `an unknown stretch says nothing is known there`() {
-        val line = stretchLine(
+        val line = copy.stretchLine(
             Stretch(
                 fromNanos = 600_000_000_000, toNanos = 1_200_000_000_000,
                 fromMetres = 0.0, toMetres = 0.0, state = "unknown", rainMM = null, peakMMPerHour = null,
@@ -176,7 +189,7 @@ class ComparisonTextTest {
 
     @Test
     fun `a stretch says which product was asked about it`() {
-        val answered = stretchLine(
+        val answered = copy.stretchLine(
             Stretch(
                 fromNanos = 900_000_000_000, toNanos = 1_860_000_000_000,
                 fromMetres = 1_000.0, toMetres = 2_732.0, state = "dry", rainMM = 0.0, peakMMPerHour = 0.0,
@@ -186,7 +199,7 @@ class ComparisonTextTest {
         assertTrue("past the radar's horizon the model answered, and says so: $answered",
             answered.contains("longer-range model answered"))
 
-        val silent = stretchLine(
+        val silent = copy.stretchLine(
             Stretch(
                 fromNanos = 900_000_000_000, toNanos = 1_860_000_000_000,
                 fromMetres = 1_000.0, toMetres = 2_732.0, state = "unknown", rainMM = null, peakMMPerHour = null,
@@ -202,26 +215,26 @@ class ComparisonTextTest {
     // a model must not read like the model was asked and refused.
     @Test
     fun `a candidate row credits its minutes to the products that spoke`() {
-        val line = candidateLine(
+        val line = copy.candidateLine(
             candidate("2026-12-13T06:05:00Z", products = pair(nowcastSeconds = 655)),
         )
         assertTrue(line, line.contains("nowcast fresh"))
         assertTrue("an installed model that spoke nothing of this trip is said unused: $line",
             line.contains("longer-range model unused"))
 
-        val beyond = candidateLine(
+        val beyond = copy.candidateLine(
             candidate("2026-12-13T06:05:00Z", products = pair(nowcastSeconds = 600, modelSeconds = 55)),
         )
         assertTrue("both products spoke, each named: $beyond",
             beyond.contains("nowcast fresh") && beyond.contains("longer-range model fresh"))
 
-        val missing = candidateLine(
+        val missing = copy.candidateLine(
             candidate("2026-12-13T06:05:00Z", products = pair(modelInstalled = false)),
         )
         assertTrue("a machine with no model says the model is absent, not unused: $missing",
             missing.contains("longer-range model absent"))
 
-        val aging = candidateLine(
+        val aging = copy.candidateLine(
             candidate("2026-12-13T06:05:00Z", products = pair(nowcastStale = true)),
         )
         assertTrue("a stale product speaks as itself: $aging", aging.contains("nowcast stale"))
@@ -229,29 +242,29 @@ class ComparisonTextTest {
 
     @Test
     fun `the only covered candidate is not called the best of many`() {
-        val alone = recommendationLine(comparison(covered = 1, tested = 4))
+        val alone = copy.recommendationLine(comparison(covered = 1, tested = 4))
         assertTrue(alone, alone.contains("the only fully covered candidate of the 4 tested"))
         assertFalse("one candidate is not a ranking: $alone", alone.contains("best of"))
 
-        val among = recommendationLine(comparison(covered = 2, tested = 4))
+        val among = copy.recommendationLine(comparison(covered = 2, tested = 4))
         assertTrue(among, among.contains("best of the 2 fully covered candidates"))
     }
 
     @Test
     fun `the sentence beside the recommendation never claims a ranking that did not happen`() {
-        val alone = rankingScopeNote(comparison(covered = 1, tested = 4))
+        val alone = copy.rankingScopeNote(comparison(covered = 1, tested = 4))
         assertTrue("the ineligible candidates are said to be ineligible, not beaten: $alone",
             alone.contains("no complete trip to rank"))
         assertFalse("one covered candidate is not 'best among' anything: $alone",
             alone.contains("best among"))
 
-        val among = rankingScopeNote(comparison(covered = 2, tested = 4))
+        val among = copy.rankingScopeNote(comparison(covered = 2, tested = 4))
         assertTrue(among, among.contains("best among the 4 departures tested"))
     }
 
     @Test
     fun `a recommendation resting on both forecasts says so`() {
-        val mixed = mixedSourceNote(pair(nowcastSeconds = 600, modelSeconds = 55))
+        val mixed = copy.mixedSourceNote(pair(nowcastSeconds = 600, modelSeconds = 55))
         assertTrue("the note exists when both spoke: $mixed", mixed != null)
         assertTrue("each product is credited with the minutes it answered: $mixed",
             mixed!!.contains("nowcast answering 10 min") &&
@@ -261,9 +274,9 @@ class ComparisonTextTest {
         assertFalse("the note states no spacing it did not learn: $mixed",
             mixed.contains("5 min"))
 
-        assertNull("a wholly-nowcast answer needs no such note", mixedSourceNote(pair()))
+        assertNull("a wholly-nowcast answer needs no such note", copy.mixedSourceNote(pair()))
         assertNull("and neither does one with no model installed",
-            mixedSourceNote(pair(modelInstalled = false)))
+            copy.mixedSourceNote(pair(modelInstalled = false)))
     }
 
     @Test
@@ -275,11 +288,23 @@ class ComparisonTextTest {
                 RefreshOutcome("longer-range", "failed", "unavailable", null, emptyList()),
             ),
         )
-        val line = refreshLine(done)
+        val line = copy.refreshLine(done)
         assertTrue(line, line.contains("nowcast: newer forecast installed"))
         assertTrue("one failure stands out and does not swallow the success: $line",
             line.contains("longer-range model: failed — nothing answered"))
         assertTrue("the aggregate verdict is there too: $line", line.startsWith("The cache answered"))
+
+        val quiet = copy.refreshLine(RefreshState.Done(
+            status = "ok", kind = null, message = null, notes = emptyList(),
+            products = listOf(
+                RefreshOutcome("nowcast", "current", null, null, emptyList()),
+                RefreshOutcome("longer-range", "absent", null, null, listOf("the cache publishes no longer-range")),
+            ),
+        ))
+        assertTrue("an absence must be said as an absence: $quiet",
+            quiet.contains("longer-range model: this cache publishes nothing of it") &&
+                quiet.contains("the cache publishes no longer-range"))
+        assertTrue("a current product says so plainly: $quiet", quiet.contains("nowcast: already current"))
     }
 
     @Test
@@ -291,7 +316,7 @@ class ComparisonTextTest {
                 ProductInfo("longer-range", intervalSeconds = 3600),
             ),
         )
-        val note = coarseAnsweredNote(withModel, 5L)
+        val note = copy.coarseAnsweredNote(withModel, 5L)
         assertTrue("the hourly limit is stated beside the 5-minute spacing: $note",
             note != null && note.contains("hourly") && note.contains("weighed every 5 min"))
 
@@ -299,7 +324,7 @@ class ComparisonTextTest {
             installed = true, usable = true, notes = emptyList(),
             products = listOf(ProductInfo("nowcast", intervalSeconds = 300)),
         )
-        assertNull("a purely five-minute forecast needs no such warning", coarseAnsweredNote(radarOnly, 5L))
+        assertNull("a purely five-minute forecast needs no such warning", copy.coarseAnsweredNote(radarOnly, 5L))
 
         // The weighing named is the spacing chosen, never a product's own
         // interval: with only the model installed, five-minute spacing is
@@ -308,7 +333,7 @@ class ComparisonTextTest {
             installed = true, usable = true, notes = emptyList(),
             products = listOf(ProductInfo("longer-range", intervalSeconds = 3600)),
         )
-        val coarse = coarseAnsweredNote(modelOnly, 5L)
+        val coarse = copy.coarseAnsweredNote(modelOnly, 5L)
         assertTrue("the chosen spacing stands even with no radar: $coarse",
             coarse != null && coarse.contains("weighed every 5 min") && !coarse.contains("weighed every 1 h"))
     }

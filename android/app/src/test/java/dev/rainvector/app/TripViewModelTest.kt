@@ -337,7 +337,7 @@ class TripViewModelTest {
             runCurrent()
             val done = model.state.value.refresh as RefreshState.Done
             assertEquals("failed", done.status)
-            assertTrue(refreshLine(done).contains("nothing answered"))
+            assertEquals("unavailable", done.products[0].kind)
             assertTrue(fake.calls.any { it.startsWith("refresh") && it.contains("https://cache.rainvector.fancydomain.eu") })
         }
     }
@@ -361,10 +361,10 @@ class TripViewModelTest {
             assertEquals(listOf("nowcast", "longer-range"), done.products.map { it.product })
             assertEquals("refreshed", done.products[0].status)
             assertEquals("absent", done.products[1].status)
-            val line = refreshLine(done)
-            assertTrue(line, line.contains("nowcast: newer forecast installed"))
-            assertTrue("an absence must be said as an absence: $line",
-                line.contains("longer-range model: this cache publishes nothing of it"))
+            // The sentence itself — the absence said as an absence — is
+            // the refresh line's test in ComparisonTextTest, where the
+            // wording lives in resources; the state's own account is what
+            // is under test here.
         }
     }
 
@@ -549,7 +549,7 @@ class TripViewModelTest {
             model.evaluate()
             runCurrent()
             assertNull(model.state.value.result)
-            assertTrue(model.state.value.error!!.contains("Refresh"))
+            assertEquals(R.string.err_no_forecast, model.state.value.error?.key)
         }
     }
 
@@ -727,7 +727,7 @@ class TripViewModelTest {
             model.compare()
             runCurrent()
             assertNull(model.state.value.comparison)
-            assertTrue(model.state.value.error!!.contains("Refresh"))
+            assertEquals(R.string.err_no_forecast, model.state.value.error?.key)
         }
     }
 
@@ -800,7 +800,7 @@ class TripViewModelTest {
             runCurrent()
             assertNull("the timeline came from a snapshot the comparison never described",
                 model.state.value.result)
-            assertTrue(model.state.value.error!!.contains("Compare"))
+            assertEquals(R.string.err_weather_changed, model.state.value.error?.key)
         }
     }
 
@@ -856,7 +856,7 @@ class TripViewModelTest {
             runCurrent()
             assertEquals("a stale row is refused before anything is read", asked,
                 fake.calls.count { it.startsWith("evaluate") })
-            assertTrue(model.state.value.error!!.contains("replaced"))
+            assertEquals(R.string.err_comparison_replaced, model.state.value.error?.key)
         }
     }
 
@@ -1301,8 +1301,8 @@ class TripViewModelTest {
                 fake.validate = """{"ok":true,"canonical":"$spelling"}"""
                 model.savePrivateSource()
                 runCurrent()
-                assertTrue("the screen says what to press instead, for $spelling",
-                    model.state.value.error!!.contains("hosted cache"))
+                assertEquals("the screen says what to press instead, for $spelling",
+                    R.string.err_save_is_hosted, model.state.value.error?.key)
             }
             assertEquals(SettingsStore.KIND_HOSTED, gate.sourceKind)
             assertEquals("", gate.cacheBase)
@@ -1326,7 +1326,7 @@ class TripViewModelTest {
                 val done = model.state.value.connection as ConnectionState.Done
                 assertEquals("failed", done.status)
                 assertEquals("address", done.kind)
-                assertTrue(done.message!!.contains("hosted cache"))
+                assertEquals(R.string.conn_hosted_guard, done.key)
             }
             assertFalse("the hosted service received no test", fake.calls.any { it.startsWith("test(") })
         }
@@ -1362,8 +1362,8 @@ class TripViewModelTest {
             val done = model.state.value.connection as ConnectionState.Done
             assertEquals("failed", done.status)
             assertEquals("address", done.kind)
-            assertTrue("the answer says why the address is refused",
-                done.message!!.contains("not a RainVector cache"))
+            assertEquals("the answer says why the address is refused",
+                R.string.conn_knmi_guard, done.key)
             assertTrue("the password never goes there", fake.calls.none { it.startsWith("test(") })
             model.savePrivateSource()
             runCurrent()
@@ -1417,5 +1417,57 @@ class TripViewModelTest {
             assertTrue("an empty field reaches neither the validator nor the network",
                 fake.calls.none { it.startsWith("test(") || it.startsWith("validate(") })
         }
+    }
+
+    /**
+     * A rotation is a ViewModelStore outliving its activities (issue #42
+     * criterion 3): the recreated activity asks the same store for the
+     * screen's model and is answered by this instance, with the imported
+     * route, the chosen segment and timing, the window and the published
+     * comparison still standing in its state. The retention is the
+     * framework's own — the directories the model was pointed at stay
+     * empty, because nothing on disk may stand behind a rotation.
+     */
+    @Test
+    fun `a rotation keeps route timing window and answer with nothing written to disk`() = runTest {
+        val fake = Fake()
+        val dirs = kotlin.io.path.createTempDirectory("rainvector-rotation").toFile()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val provider = androidx.lifecycle.ViewModelProvider(
+            androidx.lifecycle.ViewModelStore(),
+            object : androidx.lifecycle.ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T = TripViewModel(
+                    fake, Gate(hostedConfirmed = true), Secrets(),
+                    java.io.File(dirs, "weather").also { it.mkdirs() }.absolutePath,
+                    java.io.File(dirs, "routes").also { it.mkdirs() }.absolutePath,
+                    backgroundScope, dispatcher,
+                ) as T
+            },
+        )
+        val model = provider.get(TripViewModel::class.java)
+        withWindow(model)
+        runCurrent()
+        model.setSpacing(7)
+        model.setDeparture("2026-12-13T06:00:00Z")
+        model.compare()
+        runCurrent()
+        assertNotNull(model.state.value.comparison)
+        assertFalse(model.state.value.comparing)
+
+        // The activity a rotation brings back asks the same store again,
+        // and is answered by this very model rather than a new empty one.
+        val again = provider.get(TripViewModel::class.java)
+        assertSame(model, again)
+        assertNotNull("the compared window survives the re-obtain", again.state.value.comparison)
+        assertEquals(7, again.state.value.spacingMinutes)
+        assertEquals("2026-12-13T06:00:00Z", again.state.value.departure)
+        assertEquals(1, again.state.value.selectedSegment)
+        assertNotNull("the imported bytes ride along", again.state.value.gpxBytes)
+        assertFalse(
+            "retention reached for app storage, which criterion 3 forbids",
+            dirs.walkTopDown().any { it.isFile },
+        )
+        dirs.deleteRecursively()
     }
 }

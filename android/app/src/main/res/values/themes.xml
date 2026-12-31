@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-License-Identifier: MIT
+
+The activity's first-frame theme, split by the device's day-or-night setting
+(issue #42). The composed screen follows this same split through the Material
+3 baseline schemes, and the status-bar icon appearance stated here is what
+enableEdgeToEdge() keeps after the first frame: dark icons on the light bars
+of the day theme, light icons on the dark bars of the night theme, so the
+clock and the battery never lose contrast against the app.
+-->
+<resources>
+    <style name="Theme.RainVector" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

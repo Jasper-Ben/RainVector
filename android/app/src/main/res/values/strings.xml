@@ -1,0 +1,206 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-License-Identifier: MIT
+
+Every interface string the screen speaks (issue #42 criterion 4). Number
+formatting never lives here: values arrive pre-formatted through a fixed
+locale, so no sentence depends on the device's ambient one.
+-->
+<resources>
+    <string name="app_name">RainVector</string>
+
+    <!-- First run: choosing the weather source -->
+    <string name="confirm_title">Choose the weather source</string>
+    <string name="confirm_privacy">RainVector evaluates trips entirely on this device. A forecast only arrives when you press Refresh, and the request says nothing about any route, departure or position. Until you choose, this app contacts nothing at all.</string>
+    <string name="hosted_cache_line">Hosted cache: %1$s</string>
+    <string name="confirm_hosted_body">The hosted cache redistributes KNMI forecasts (CC BY 4.0) and never receives travel plans. You can run or use a RainVector-compatible cache of your own instead; nothing you type here is contacted until you test or refresh it.</string>
+    <string name="confirm_use_hosted">Use the hosted cache</string>
+    <string name="confirm_use_own">Use a cache of my own</string>
+
+    <!-- The self-hosted cache editor -->
+    <string name="source_own_title">Your own cache</string>
+    <string name="source_use_hosted_instead">Use the RainVector cache instead</string>
+    <string name="source_address">Cache address (https://host:port/prefix)</string>
+    <string name="source_user">User (optional)</string>
+    <string name="source_password_replace">Replace password (blank keeps the saved one)</string>
+    <string name="source_password">Password (optional)</string>
+    <string name="source_delete_credential">Delete the saved credential</string>
+    <string name="source_test">Test connection</string>
+    <string name="source_save">Save &amp; use</string>
+    <string name="source_cancel">Cancel</string>
+    <string name="conn_ok">Reachable, speaks protocol %1$s — serves %2$s</string>
+    <string name="conn_fail">Would not refresh here (%1$s): %2$s</string>
+    <string name="conn_no_address">No cache address was given.</string>
+    <string name="conn_hosted_guard">That is the RainVector hosted cache. Leave this editor and press “Use the RainVector cache” to choose it.</string>
+    <string name="conn_knmi_guard">That address is the KNMI Open Data API, not a RainVector cache. Choose the hosted cache or enter a cache address.</string>
+
+    <!-- The weather card -->
+    <string name="weather_title">Weather source</string>
+    <string name="weather_self_line">Your cache: %1$s</string>
+    <string name="weather_change">Change weather source</string>
+    <string name="weather_reading">Reading local weather…</string>
+    <string name="weather_none">No forecast installed from this source yet. Refreshing downloads one for offline use.</string>
+    <string name="weather_refresh">Refresh weather</string>
+    <string name="working">Working…</string>
+
+    <!-- Products, as the panel and every answer row spell them -->
+    <string name="prod_nowcast">Nowcast</string>
+    <string name="prod_longer_range">Longer-range model</string>
+    <string name="product_uninstalled">Nothing is installed from this source.</string>
+    <string name="product_unreadable">Installed, but it could not be read (%1$s) — refreshing re-reads what the cache has.</string>
+    <string name="product_predicted">Predicted: %1$s .. %2$s</string>
+    <string name="product_measured">"Measured:  %1$s .. %2$s"</string>
+    <string name="product_from">From: %1$s</string>
+    <string name="product_answered">Answered %1$s of this trip</string>
+    <string name="product_answered_none">Answered none of this trip</string>
+    <string name="resolution_unstated">Answers at unstated intervals</string>
+    <string name="resolution_5min">Answers every 5 min</string>
+    <string name="resolution_hourly">Answers hourly</string>
+    <string name="resolution_every">Answers %1$s</string>
+    <string name="resolution_cells">" · cells %1$s×%2$s %3$s"</string>
+    <string name="res_word_hourly">hourly</string>
+    <string name="res_word_every">every %1$s</string>
+    <string name="snapshot_fresh">Forecast %1$s — age %2$s</string>
+    <string name="snapshot_stale">Forecast %1$s — age %2$s — stale</string>
+    <string name="snapshot_stale_limit">Forecast %1$s — age %2$s — stale: older than the %3$s freshness limit</string>
+
+    <!-- Durations, whole seconds in, traveler's words out -->
+    <string name="dur_seconds">%1$d s</string>
+    <string name="dur_minutes">%1$d min</string>
+    <string name="dur_min_sec">%1$d min %2$d s</string>
+
+    <!-- The route card -->
+    <string name="route_title">Route</string>
+    <string name="route_import">Import GPX</string>
+    <string name="route_none">No route imported yet. Importing asks no permission and sends nothing anywhere.</string>
+    <string name="route_select_multi">Select one continuous segment:</string>
+    <string name="route_select_one">One continuous segment:</string>
+    <string name="route_timing">Timing:</string>
+    <string name="route_speed">speed</string>
+    <string name="route_kmh">km/h</string>
+    <string name="route_recorded">recorded timings</string>
+    <string name="route_recorded_none">recorded timings (this segment has none)</string>
+
+    <!-- The shelf -->
+    <string name="saved_title">Saved routes</string>
+    <string name="saved_empty">Nothing saved yet. An imported route stays on this screen until you save it.</string>
+    <string name="saved_travel_recorded">recorded timings</string>
+    <string name="saved_travel_speed">%1$s km/h</string>
+    <string name="saved_travel_none">clock chosen when used</string>
+    <string name="saved_row">%1$s — segment %2$d, %3$s</string>
+    <string name="saved_open">Open</string>
+    <string name="saved_delete">Delete</string>
+    <string name="saved_name_label">Name this route</string>
+    <string name="saved_button">Save this route</string>
+    <string name="saved_privacy">Saving, opening and deleting contact nothing: they read and write this device\'s own store, excluded from cloud backup.</string>
+
+    <!-- The trip panel: one departure, one answer -->
+    <string name="departure_label">Departure (RFC 3339, blank = now)</string>
+    <string name="evaluate_button">Evaluate trip</string>
+    <string name="result_title">Trip at %1$s</string>
+    <string name="result_timed">Timed by %1$s</string>
+    <string name="result_no_estimate">No estimate</string>
+    <string name="result_no_estimate_default">the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride</string>
+    <string name="metrics_rain">Rain: %1$s mm</string>
+    <string name="metrics_wet_peak">"Wet: %1$s   Peak: %2$s mm/h"</string>
+    <string name="result_coverage">Coverage: %1$s</string>
+    <string name="result_coverage_complete">Coverage: all of the trip covered — complete</string>
+    <string name="cov_complete">all of the trip covered</string>
+    <string name="cov_partial">%1$s%% of the trip covered%2$s — the numbers describe that part only</string>
+    <string name="cov_durations">" (%1$s of %2$s, whole seconds rounded down)"</string>
+
+    <!-- Where and when a trip is wet -->
+    <string name="timeline_title">Where and when</string>
+    <string name="timeline_truncated">The list stops here; the totals above counted every minute anyway.</string>
+    <string name="stretch_when">from %1$s to %2$s</string>
+    <string name="stretch_where">%1$s km to %2$s km</string>
+    <string name="stretch_answered">%1$s answered</string>
+    <string name="stretch_unknown">no forecast</string>
+    <string name="stretch_unknown_tail">" — the forecast says nothing there"</string>
+    <string name="stretch_depth">%1$s mm</string>
+    <string name="stretch_peak">peak %1$s mm/h</string>
+
+    <!-- The departure window -->
+    <string name="window_title">Departure window</string>
+    <string name="window_earliest_label">Earliest (RFC 3339, blank = now)</string>
+    <string name="window_latest_label">Latest (RFC 3339, blank = now)</string>
+    <string name="window_every">Every</string>
+    <string name="window_min_both">min — both ends included</string>
+    <string name="window_compare">Compare departures</string>
+    <string name="coarse_note">Departures are weighed every %1$s — but %2$s answers %3$s: its minutes stand for that whole span, so a finer spacing does not make them finer.</string>
+
+    <!-- A compared window -->
+    <string name="comparison_title">Departure comparison</string>
+    <string name="comparison_line">%1$s .. %2$s every %3$s · %4$s per trip%5$s</string>
+    <string name="comparison_by_timings">" by %1$s timings"</string>
+    <plurals name="rec_sole">
+        <item quantity="one">Recommended %1$s — the only candidate tested, fully covered%3$s</item>
+        <item quantity="other">Recommended %1$s — the only fully covered candidate of the %2$d tested%3$s</item>
+    </plurals>
+    <string name="rec_best">Recommended %1$s — best of the %2$d fully covered candidates%3$s</string>
+    <string name="rec_by">" by rain depth, then wet duration, then earliest departure"</string>
+    <string name="rank_sole_none">The one departure tested had its whole trip covered; nothing here is claimed about the instants around it.</string>
+    <plurals name="rank_sole_others">
+        <item quantity="one">It was not ranked ahead of the other one — it had no complete trip to rank — and nothing is claimed about the instants between them.</item>
+        <item quantity="other">It was not ranked ahead of the other %1$d — they had no complete trip to rank — and nothing is claimed about the instants between them.</item>
+    </plurals>
+    <string name="rank_scope">That is the best among the %1$d departures tested here, not a claim about every instant between them.</string>
+    <string name="comparison_no_rec">No recommendation</string>
+    <string name="comparison_no_rec_default">every candidate has travel time the forecast cannot speak for, which is not evidence of a dry ride</string>
+    <plurals name="comparison_covered">
+        <item quantity="one">Covered: %1$d of %2$d candidate.</item>
+        <item quantity="other">Covered: %1$d of %2$d candidates.</item>
+    </plurals>
+    <string name="comparison_all">All candidates</string>
+    <plurals name="comparison_note">
+        <item quantity="one">Every answer here is a deterministic nowcast over the %1$d departure tested — minutes around it are not answered, and no rain probabilities or promise of staying dry is implied.</item>
+        <item quantity="other">Every answer here is a deterministic nowcast over the %1$d departures tested — minutes between them are not answered, and no rain probabilities or promise of staying dry is implied.</item>
+    </plurals>
+    <string name="comparison_tap">Tap a departure for where and when its trip is wet.</string>
+    <string name="cand_no_estimate">%1$s · no estimate: %2$s%3$s</string>
+    <string name="cand_suffix">" · [%1$s]"</string>
+    <string name="cand_line">%1$s · %2$s mm · %3$s wet · peak %4$s mm/h · %5$s%6$s</string>
+    <string name="cand_no_estimate_default">the forecast gives no rate anywhere on this trip</string>
+    <string name="suffix_absent">%1$s absent</string>
+    <string name="suffix_unused">%1$s unused</string>
+    <string name="suffix_stale">%1$s stale</string>
+    <string name="suffix_fresh">%1$s fresh</string>
+    <string name="mixed_note">Answered from more than one forecast: %1$s — a product whose answers are coarser than a minute speaks for its whole span, however finely the departures were weighed.</string>
+    <string name="mixed_part">%1$s answering %2$s</string>
+    <string name="provenance_title">Provenance:</string>
+
+    <!-- What a refresh said, aggregate and per product -->
+    <string name="refresh_headline_ok">Refresh finished.</string>
+    <string name="refresh_headline_partial">The cache answered, but not for every product.</string>
+    <string name="refresh_headline_failed">Refresh failed.</string>
+    <string name="outcome_line">%1$s: %2$s</string>
+    <string name="outcome_refreshed">newer forecast installed</string>
+    <string name="outcome_current">already current — nothing newer at the cache</string>
+    <string name="outcome_keeping">nothing newer was accepted; what stands came from elsewhere</string>
+    <string name="outcome_absent">this cache publishes nothing of it</string>
+    <string name="outcome_failed">failed — %1$s</string>
+    <string name="outcome_note">" (%1$s)"</string>
+    <string name="fail_unavailable">nothing answered at the cache address.</string>
+    <string name="fail_unknown_host">the cache name did not resolve.</string>
+    <string name="fail_untrusted">the cache certificate is not one this device trusts.</string>
+    <string name="fail_unauthorized">the cache refused the credential saved for this address; check the user and password it was given.</string>
+    <string name="fail_incompatible">the cache speaks a protocol this build does not.</string>
+    <string name="fail_bytes">the cache\'s bytes were not what it promised.</string>
+    <string name="fail_address">the configured address is not one a cache may have.</string>
+    <string name="fail_default">the refresh could not be completed.</string>
+
+    <!-- Errors, each stated near the thing that failed -->
+    <string name="err_refresh_confirm">Confirm the weather source before refreshing; nothing is contacted before that.</string>
+    <string name="err_refresh_hosted_address">Choose the hosted cache before refreshing this address; nothing was contacted.</string>
+    <string name="err_save_rejected">The cache address was not saved: %1$s</string>
+    <string name="err_save_is_hosted">That address is the RainVector hosted cache. Choose “Use the RainVector cache” instead of saving it.</string>
+    <string name="err_save_is_knmi">@string/conn_knmi_guard</string>
+    <string name="err_comparison_replaced">That comparison was replaced. Compare the window again.</string>
+    <string name="err_weather_changed">The weather changed while that departure was being read. Compare the window again.</string>
+    <string name="err_import_first">Import a GPX and select one continuous segment first.</string>
+    <string name="err_no_forecast">No forecast is installed yet. Use Refresh — nothing else contacts the weather source.</string>
+    <string name="err_saved_nothing">There is nothing to save yet: import a GPX and select one continuous segment.</string>
+    <string name="err_saved_name">Give the saved route a name you will look for it under.</string>
+    <string name="err_import_empty">The picker offered no contents.</string>
+    <string name="err_detail">%1$s</string>
+</resources>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-License-Identifier: MIT
+
+The night half of the theme pair (issue #42): the device picked dark, so the
+window starts dark rather than flashing light before Compose settles, and the
+system-bar icons are the light ones a dark background needs.
+-->
+<resources>
+    <style name="Theme.RainVector" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
