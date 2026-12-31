@@ -77,6 +77,18 @@ class ComparisonTextTest {
             digest = null, provenance = emptyList()),
     )
 
+    // The count in the caveat enters its sentence as preformatted text like
+    // every other number — and both plural branches must read, since a
+    // one-candidate window is exactly where a %d left to the resource's
+    // locale would crash instead of speaking (issue #42 criterion 4).
+    @Test
+    fun `the comparison caveat counts in preformatted words`() {
+        val one = copy.comparisonNote(comparison(covered = 1, tested = 1))
+        assertTrue(one, one.contains("over the 1 departure tested"))
+        val four = copy.comparisonNote(comparison(covered = 4, tested = 4))
+        assertTrue(four, four.contains("over the 4 departures tested"))
+    }
+
     @Test
     fun `a candidate row says what was measured and how much of the trip it measured`() {
         val line = copy.candidateLine(candidate("2026-12-13T06:00:00Z"))

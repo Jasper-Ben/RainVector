@@ -159,7 +159,7 @@ locale, so no sentence depends on the device's ambient one.
     </plurals>
     <string name="comparison_all">All candidates</string>
     <plurals name="comparison_note">
-        <item quantity="one">Every answer here is a deterministic nowcast over the %1$d departure tested — minutes around it are not answered, and no rain probabilities or promise of staying dry is implied.</item>
+        <item quantity="one">Every answer here is a deterministic nowcast over the %1$s departure tested — minutes around it are not answered, and no rain probabilities or promise of staying dry is implied.</item>
         <item quantity="other">Every answer here is a deterministic nowcast over the %1$s departures tested — minutes between them are not answered, and no rain probabilities or promise of staying dry is implied.</item>
     </plurals>
     <string name="comparison_tap">Tap a departure for where and when its trip is wet.</string>

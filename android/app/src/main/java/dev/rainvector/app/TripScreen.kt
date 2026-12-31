@@ -590,7 +590,7 @@ fun RouteCard(
                             )
                             Text(stringResource(R.string.route_kmh))
                         }
-                        if (state.speedText.toDoubleOrNull() == null) {
+                        if (parseSpeed(state.speedText) == null) {
                             Text(
                                 stringResource(R.string.route_speed_invalid),
                                 style = MaterialTheme.typography.bodySmall,

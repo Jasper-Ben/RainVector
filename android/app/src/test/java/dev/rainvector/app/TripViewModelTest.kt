@@ -262,7 +262,7 @@ class TripViewModelTest {
             runCurrent()
             assertEquals(listOf(2L, 1L).sorted(), model.state.value.segments?.map { it.index }?.sorted())
             model.selectSegment(2)
-            model.setSpeed(20.0)
+            model.setSpeedText("20")
             model.evaluate()
             runCurrent()
             val evaluated = fake.calls.filter { it.startsWith("evaluate") }
@@ -893,7 +893,7 @@ class TripViewModelTest {
             model.imported("gpx".toByteArray(), model.importStarted())
             runCurrent()
             model.selectSegment(1)
-            model.setSpeed(20.0)
+            model.setSpeedText("20")
             model.setSavedName("Commute")
             model.saveRoute()
             runCurrent()
@@ -937,7 +937,7 @@ class TripViewModelTest {
         fake.openResult = """{"id":"0123456789abcdef","name":"Someday","savedAt":"2026-12-24T00:00:00Z",
             "segment":1,"summary":"2 points, 2.73 km","gpxBase64":"Z3B4"}"""
         viewModel(fake, Gate()) { model, _ ->
-            model.setSpeed(9.0)
+            model.setSpeedText("9")
             model.openSaved("0123456789abcdef")
             runCurrent()
             assertNull(model.state.value.error)
@@ -995,7 +995,7 @@ class TripViewModelTest {
     fun `reopening a saved route restores its segment and clock and asks nobody anything`() {
         val fake = Fake()
         viewModel(fake, Gate()) { model, _ ->
-            model.setSpeed(9.0)
+            model.setSpeedText("9")
             model.openSaved("0123456789abcdef")
             runCurrent()
             assertEquals(listOf(1L, 2L), model.state.value.segments?.map { it.index })

@@ -185,6 +185,12 @@ enum class ErrorAt { Weather, Source, Route, Saved, Timing, Window }
  */
 data class ScreenError(val at: ErrorAt, val key: Int, val detail: String? = null)
 
+/** Whether typed text is a speed a trip can be timed with: a number that
+ *  is finite and above zero. One rule, read the same by the field's own
+ *  warning and by the timing that consumes it. */
+internal fun parseSpeed(raw: String): Double? =
+    raw.toDoubleOrNull()?.takeIf { one -> one.isFinite() && one > 0.0 }
+
 /** One kept route as the store states it: a name, a segment and a clock. */
 data class SavedRouteInfo(
     val id: String,
@@ -529,22 +535,13 @@ class TripViewModel(
         }
     }
 
-    fun setSpeed(kmh: Double) {
-        mutate {
-            it.copy(
-                speedKMH = kmh, speedText = kmh.toString(),
-                useRecorded = false, timingChosen = true, timedRoute = null,
-            ).superseded()
-        }
-    }
-
     /** The speed field's raw text. Text that is not yet a number stays on
      *  the field and changes no timing; the emptiness is stated beside the
      *  field by the screen, never as a silent return to the default
      *  (issue #38, timing controls). */
     fun setSpeedText(raw: String) {
         mutate {
-            val parsed = raw.toDoubleOrNull()?.takeIf { one -> one > 0.0 }
+            val parsed = parseSpeed(raw)
             if (parsed == null) it.copy(speedText = raw)
             else it.copy(
                 speedText = raw, speedKMH = parsed,
@@ -1055,6 +1052,12 @@ class TripViewModel(
                         comparison = if (replaced || quietlyChanged) null else it.comparison,
                         snapshotGeneration =
                             if (replaced || quietlyChanged) it.snapshotGeneration + 1 else it.snapshotGeneration,
+                        // Newer weather retires the answer an in-flight
+                        // call was going to publish under the old snapshot
+                        // — and its work sign with it, so "working…" never
+                        // outlives a call whose result will be discarded.
+                        evaluating = if (replaced || quietlyChanged) false else it.evaluating,
+                        comparing = if (replaced || quietlyChanged) false else it.comparing,
                     )
                 }
                 refreshStatusNow()
@@ -1138,7 +1141,10 @@ class TripViewModel(
             return
         }
         val mine = _state.updateAndGet {
-            it.copy(inputGeneration = it.inputGeneration + 1, evaluating = true)
+            // Asking evaluates the same inputs a comparison would rank: an
+            // evaluation asked for supersedes — and silences — a compare
+            // still in flight, and the other way round.
+            it.copy(inputGeneration = it.inputGeneration + 1, evaluating = true, comparing = false)
         }.inputGeneration
         // The snapshot generation rides in the same read as the source the
         // request will name: one answer, one moment behind it, never an
@@ -1250,7 +1256,7 @@ class TripViewModel(
             return
         }
         val mine = _state.updateAndGet {
-            it.copy(inputGeneration = it.inputGeneration + 1, comparing = true)
+            it.copy(inputGeneration = it.inputGeneration + 1, comparing = true, evaluating = false)
         }.inputGeneration
         val weather = current.snapshotGeneration
         // One comparison answers from one snapshot, so both of its answers —
