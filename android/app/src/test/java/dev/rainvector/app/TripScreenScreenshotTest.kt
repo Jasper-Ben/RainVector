@@ -8,8 +8,10 @@ import android.graphics.Canvas
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -30,6 +32,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.time.Instant
+import org.junit.Assert.assertEquals
 import java.time.temporal.ChronoUnit
 import kotlin.io.path.createTempDirectory
 import org.junit.Assert.assertTrue
@@ -129,21 +132,65 @@ class TripScreenScreenshotTest {
         fun text(id: Int, vararg args: Any): String =
             if (args.isEmpty()) compose.activity.getString(id) else compose.activity.getString(id, *args)
 
-        // The screen carries its name in a top app bar on both routes it
-        // can take (issue #42 criterion 2), before and after confirmation.
-        compose.onNodeWithText(text(R.string.app_name)).assertIsDisplayed()
-
-        // The screen as it stands today, on a machine that has never chosen
-        // a source: first launch asks for the weather source.
+        // The screen carries its name in a top app bar (issue #42 criterion
+        // 2); on a machine that has never chosen a source the bar already
+        // says Settings, because the first run is the Settings content
+        // doing its work (issue #43 criterion 3).
+        compose.onNodeWithText(text(R.string.settings_title)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.confirm_title)).assertIsDisplayed()
-
-        // One interaction: confirm the hosted cache, which lands on the
-        // main screen the traveler lives on.
+        // Pressing a choice is not Save: choosing your own cache opens the
+        // editor, and choosing the hosted cache back closes it again, with
+        // the source unmoved and the bar unchanged throughout — the same
+        // picker Settings will use, proved here on the first run itself
+        // (issue #43 criterion 2).
+        compose.onNodeWithText(text(R.string.confirm_use_own)).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.source_address)).assertExists()
+        compose.onNodeWithText(text(R.string.app_name)).assertDoesNotExist()
         compose.onNodeWithText(text(R.string.confirm_use_hosted)).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.source_address)).assertDoesNotExist()
+        // One act moves the source: Save beside the hosted choice lands on
+        // the main screen the traveler lives on.
+        compose.onNodeWithText(text(R.string.source_save)).performClick()
         compose.waitForIdle()
         compose.onNodeWithText(text(R.string.confirm_title)).assertDoesNotExist()
         compose.onNodeWithText(text(R.string.app_name)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.prod_nowcast)).assertExists()
+        // The card states where the installed weather came from, in its
+        // own words beside the product (issue #43 criterion 4).
+        compose.onNodeWithText(text(R.string.product_from, "https://cache.example/"))
+            .performScrollTo().assertExists()
+
+        // The way into Settings stands in the bar after the first run, and
+        // the card the source left behind offers that same one way; the
+        // inline source editor is gone from the card (issue #43 criterion
+        // 4). Opening Settings shows the bar naming the screen it opened
+        // (issue #43 criterion 1), holding the same source choice the
+        // first run used (issue #43 criterion 3) plus the appearance
+        // choice (issue #43 criterion 6).
+        compose.onNodeWithText(text(R.string.source_address)).assertDoesNotExist()
+        compose.onAllNodesWithText(text(R.string.settings_entry)).assertCountEquals(2)
+        compose.onAllNodesWithText(text(R.string.settings_entry))[0].performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.settings_back)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.confirm_use_hosted)).performScrollTo().assertExists()
+        compose.onNodeWithText(text(R.string.confirm_use_own)).assertExists()
+        compose.onNodeWithText(text(R.string.appearance_follow_system)).performScrollTo().assertExists()
+        compose.onNodeWithText(text(R.string.appearance_dark)).assertExists()
+        compose.onNodeWithText(text(R.string.settings_title)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.settings_back)).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.weather_refresh)).performScrollTo().assertExists()
+        // The device's own Back leaves Settings the same way the bar's
+        // does: reopened, pressed, and the trip screen stands again
+        // (issue #43, #38's swapped-content decision).
+        compose.onAllNodesWithText(text(R.string.settings_entry))[0].performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.appearance_title)).assertExists()
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.weather_refresh)).performScrollTo().assertExists()
         // The cell sizes render as the binding carries them — decimal
         // doubles — which is exactly the wording on screen today.
         compose.onNodeWithText(
@@ -177,6 +224,85 @@ class TripScreenScreenshotTest {
         bitmap.recycle()
         assertTrue("the harness wrote no picture to $picture", picture.isFile && picture.length() > 0)
         println("screenshot: ${picture.absolutePath}")
+    }
+
+    // The traveler's own dark, chosen over a light device: the screen the
+    // choice draws is photographed and measured, not asserted by a
+    // description of it. The frame before the press is the light screen;
+    // pressing Dark must darken the whole window at once, and the choice
+    // must be written through to the store the next launch reads — a
+    // relaunched model itself is proved in TripViewModelTest (issue #43
+    // criterion 6).
+    @Test
+    fun `the appearance choice darkens the screen at once and keeps it dark`() {
+        val fake = TripViewModelTest.Fake()
+        val gate = TripViewModelTest.Gate(hostedConfirmed = true)
+        val dirs = createTempDirectory("rainvector-appearance-harness").toFile()
+        val model = TripViewModel(
+            backend = fake,
+            gate = gate,
+            secrets = TripViewModelTest.Secrets(),
+            weatherDir = File(dirs, "weather/knmi").also { it.mkdirs() }.absolutePath,
+            routesDir = File(dirs, "saved-routes").also { it.mkdirs() }.absolutePath,
+            scope = scope,
+            io = Dispatchers.Unconfined,
+        )
+        lateinit var scene: View
+        compose.setContent {
+            RainVectorApp(model) { }
+            val view = LocalView.current
+            LaunchedEffect(view) { scene = view }
+        }
+        compose.waitForIdle()
+
+        fun text(id: Int): String = compose.activity.getString(id)
+        fun luminance(): Double {
+            val frame = capturedFrame(scene)
+            // A grid across the whole drawn frame: the screen sits on the
+            // scheme's surface colour, and that is the half of the day.
+            val sample = ArrayList<Int>(1024)
+            var y = 0
+            while (y < frame.height) {
+                var x = 0
+                while (x < frame.width) {
+                    val argb = frame.getPixel(x, y)
+                    sample.add((((argb shr 16) and 0xFF) + ((argb shr 8) and 0xFF) + (argb and 0xFF)) / 3)
+                    x += 16
+                }
+                y += 16
+            }
+            frame.recycle()
+            println("appearance: ${sample.size} samples, luminance=${sample.average()}, max=${sample.max()}")
+            return sample.average()
+        }
+
+        val dayBefore = luminance()
+        compose.onAllNodesWithText(text(R.string.settings_entry))[0].performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.appearance_dark)).performScrollTo().performClick()
+        compose.waitForIdle()
+        val dayAfter = luminance()
+        assertTrue(
+            "choosing Dark on a light device did not darken the screen ($dayBefore before, $dayAfter after)",
+            dayAfter < dayBefore / 2,
+        )
+        // The picture, so a reviewer can see it too.
+        val picture = File(
+            System.getProperty("rainvector.screenshot.dir", "build/reports/screenshots"),
+            "trip-screen-forced-dark.png",
+        ).apply { parentFile?.mkdirs() }
+        val bitmap = capturedFrame(scene)
+        writePng(bitmap, picture)
+        bitmap.recycle()
+        assertTrue("the harness wrote no picture to $picture", picture.isFile && picture.length() > 0)
+        println("screenshot: ${picture.absolutePath}")
+
+        // And the choice is standing in the store the next launch reads:
+        // the press wrote through to the gate, not just to the frame
+        // (issue #43 criterion 6's survival half; a relaunched model opens
+        // with it — proved in TripViewModelTest).
+        assertEquals(Appearance.Dark, model.state.value.appearance)
+        assertEquals(SettingsStore.APPEARANCE_DARK, gate.appearance)
     }
 
     // The same tree in the dark half of the system's day-or-night pair:

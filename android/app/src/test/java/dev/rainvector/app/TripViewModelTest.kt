@@ -190,6 +190,7 @@ class TripViewModelTest {
         override var hostedConfirmed: Boolean = false,
         override var sourceKind: String = SettingsStore.KIND_HOSTED,
         override var cacheBase: String = "",
+        override var appearance: String = SettingsStore.APPEARANCE_SYSTEM,
     ) : ConfirmationGate, SourceChoice
 
     /** The Keystore vault as a map, with the lookups recorded: which
@@ -1494,6 +1495,200 @@ class TripViewModelTest {
             )
             assertNull(model.state.value.error)
         }
+    }
+
+    // --- Settings: the screen the first run also uses (issue #43). Opening
+    // it, editing inside it and leaving it are local acts; the only paths
+    // in it that can contact anything are Test and Save, both explicit.
+
+    @Test
+    fun `opening settings, editing inside it and leaving contacts no network`() {
+        val fake = Fake()
+        viewModel(fake, Gate(hostedConfirmed = true)) { model, _ ->
+            model.openSettings()
+            runCurrent()
+            assertTrue(model.state.value.settingsOpen)
+            model.startCacheSetup()
+            model.setDraftBase("https://private.example/rainvector")
+            model.setDraftUser("cyclist")
+            model.setDraftPassword("rain-gates")
+            runCurrent()
+            model.closeSettings()
+            runCurrent()
+            assertFalse(model.state.value.settingsOpen)
+            assertFalse("a settings visit dialed nothing",
+                fake.calls.any { it.startsWith("refresh(") || it.startsWith("test(") })
+            assertTrue(
+                "the only calls a settings visit makes are reads of this machine — the weather " +
+                    "book and the route shelf — and its local address check, saw: " +
+                    fake.calls.map { it.substringBefore("(") },
+                fake.calls.all {
+                    it.startsWith("status(") || it.startsWith("validate(") || it.startsWith("listSaved")
+                },
+            )
+            assertEquals("the typed password retires with leaving the screen",
+                "", model.state.value.draftPassword)
+        }
+    }
+
+    @Test
+    fun `opening settings leaves an unrelated failure standing where it belongs`() {
+        val fake = Fake()
+        fake.refresh = "{not even json"
+        viewModel(fake, Gate(hostedConfirmed = true)) { model, _ ->
+            model.refresh()
+            runCurrent()
+            val failure = model.state.value.error
+            assertEquals("the weather card states its own failure first",
+                ErrorAt.Weather, failure?.at)
+            model.openSettings()
+            runCurrent()
+            assertEquals("a Settings visit does not swallow it: it shows again when the screen it concerns returns",
+                failure, model.state.value.error)
+        }
+    }
+
+    @Test
+    fun `saving a login for the address already selected keeps the picker on it`() {
+        val (gate, secrets) = privateGate("rain-gates")
+        val fake = Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.openSettings()
+            runCurrent()
+            assertTrue(model.state.value.editingSource)
+            model.setDraftPassword("new-gates")
+            model.savePrivateSource()
+            runCurrent()
+            assertEquals("the source stands where it was",
+                WeatherSource.SelfHosted(privateCanonical), model.state.value.source)
+            assertTrue("a credential save does not slide the picker to the hosted draft",
+                model.state.value.editingSource)
+            assertTrue("the typed login was written for that address",
+                secrets.calls.any { it.startsWith("save-credential") })
+        }
+    }
+
+    @Test
+    fun `reopening settings drops a rejection that belonged to the abandoned draft`() {
+        val fake = Fake()
+        viewModel(fake, Gate(hostedConfirmed = true)) { model, _ ->
+            fake.refresh = "{not even json"
+            model.refresh()
+            runCurrent()
+            assertEquals(ErrorAt.Weather, model.state.value.error?.at)
+            model.openSettings()
+            runCurrent()
+            assertEquals("the weather failure stands through a settings visit",
+                ErrorAt.Weather, model.state.value.error?.at)
+            model.startCacheSetup()
+            model.setDraftBase("https://half.a.url/")
+            runCurrent()
+            fake.validate = """{"ok":false,"error":"that address cannot be parsed"}"""
+            model.savePrivateSource()
+            runCurrent()
+            assertEquals("the save states its own rejection",
+                ErrorAt.Source, model.state.value.error?.at)
+            model.closeSettings()
+            model.openSettings()
+            runCurrent()
+            assertNull("the reopened screen says nothing about a draft it abandoned",
+                model.state.value.error?.at)
+        }
+    }
+
+    @Test
+    fun `choosing in the picker is a draft and only Save moves the source`() {
+        val (gate, secrets) = privateGate()
+        val fake = Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.openSettings()
+            runCurrent()
+            assertTrue("settings opens on the kind of cache that stands selected",
+                model.state.value.editingSource)
+            assertEquals("with its address prefilled",
+                privateCanonical, model.state.value.draftBase)
+            model.cancelCacheSetup()
+            runCurrent()
+            assertFalse(model.state.value.editingSource)
+            assertTrue("selecting the hosted draft moved nothing",
+                model.state.value.source is WeatherSource.SelfHosted)
+            assertFalse("and contacted nothing",
+                fake.calls.any { it.startsWith("refresh(") || it.startsWith("test(") })
+            model.confirmHosted()
+            runCurrent()
+            assertEquals("Save moves it", WeatherSource.Hosted(SettingsStore.HOSTED_BASE), model.state.value.source)
+        }
+    }
+
+    @Test
+    fun `a source change contacts nothing and the status names the new source`() {
+        val (gate, secrets) = privateGate("rain-gates")
+        val fake = Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.confirmHosted()
+            runCurrent()
+            assertEquals(WeatherSource.Hosted(SettingsStore.HOSTED_BASE), model.state.value.source)
+            assertFalse("the switch itself dialed nothing",
+                fake.calls.any { it.startsWith("refresh(") || it.startsWith("test(") })
+            assertFalse("a source change deletes no credential",
+                secrets.calls.any { it.startsWith("clear") })
+            val asked = fake.calls.last { it.startsWith("status(") }
+            assertTrue("the weather is re-read naming the new source",
+                asked.contains(SettingsStore.HOSTED_BASE))
+            assertFalse("and naming it alone, not the source the traveler left",
+                asked.contains(privateCanonical))
+        }
+    }
+
+    @Test
+    fun `after a source change the evaluation names the new source and weather answers`() {
+        val (gate, secrets) = privateGate()
+        val fake = Fake()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.confirmHosted()
+            runCurrent()
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.evaluate()
+            runCurrent()
+            val asked = fake.calls.last { it.startsWith("evaluate") }
+            assertTrue("the trip names the source the traveler now stands on",
+                asked.contains(SettingsStore.HOSTED_BASE))
+            assertFalse("answering after a switch dialed nothing",
+                fake.calls.any { it.startsWith("refresh(") || it.startsWith("test(") })
+            assertNotNull("the installed weather answers the trip offline", model.state.value.result)
+        }
+    }
+
+    @Test
+    fun `an appearance choice applies at once and survives a relaunch`() {
+        val gate = Gate(hostedConfirmed = true)
+        viewModel(Fake(), gate) { model, _ ->
+            val before = model.state.value.inputGeneration
+            assertEquals(Appearance.System, model.state.value.appearance)
+            model.setAppearance(Appearance.Dark)
+            runCurrent()
+            assertEquals("the choice is not an input: no answer retires over it",
+                before, model.state.value.inputGeneration)
+            assertEquals("the running screen moves with the press", Appearance.Dark, model.state.value.appearance)
+            assertEquals(SettingsStore.APPEARANCE_DARK, gate.appearance)
+        }
+        // The relaunch reads the same store, before any action of its own.
+        viewModel(Fake(), gate) { model, _ ->
+            assertEquals("the next launch opens the way the last one closed",
+                Appearance.Dark, model.state.value.appearance)
+        }
+    }
+
+    @Test
+    fun `a forced appearance wins over the device and system defers to it`() {
+        assertFalse(isDark(Appearance.System, systemDark = false))
+        assertTrue(isDark(Appearance.System, systemDark = true))
+        assertFalse("a light choice stands over a dark device", isDark(Appearance.Light, systemDark = true))
+        assertTrue("a dark choice stands over a light device", isDark(Appearance.Dark, systemDark = false))
+        assertEquals(Appearance.System, Appearance.parse("sepia"))
+        assertEquals(Appearance.Dark, Appearance.parse("dark"))
     }
 
     @Test

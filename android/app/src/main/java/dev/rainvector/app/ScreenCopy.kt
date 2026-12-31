@@ -205,6 +205,25 @@ class ScreenCopy(private val context: Context) {
     }
 
     /**
+     * The fallback disclosure of an answer (issue #43 criterion 5; ADR 0012
+     * as amended): every cache named by a product's own record that
+     * actually answered — spoke some minute where it was asked, or belongs
+     * to a block that describes weather rather than one trip — and is not
+     * the cache the traveler stands on, stated once beside the selected
+     * one. A product installed and readable but silent on this trip
+     * delivered none of it and is named by its block, not by this line
+     * (ADR 0014). No such name, no sentence.
+     */
+    fun fallbackNotes(products: List<ProductInfo>, selectedBase: String): List<String> =
+        products.filter { one ->
+            one.coveredSeconds?.let { one.installed && one.usable && it > 0L } ?: (one.installed && one.usable)
+        }
+            .mapNotNull { it.base }
+            .distinct()
+            .filter { it.trimEnd('/') != selectedBase.trimEnd('/') }
+            .map { str(R.string.answer_from_other, it, selectedBase) }
+
+    /**
      * When a trip's minutes were answered by more than one product, say so
      * and name how much each answered — a recommendation that rests half on
      * the model must not read like a radar nowcast (issue #50 criterion 4).

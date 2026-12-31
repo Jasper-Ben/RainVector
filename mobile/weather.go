@@ -177,16 +177,17 @@ func reportRefreshState(out map[string]any, base string, state cacheclient.State
 // build knows, each with its installed file and provenance, its reference
 // time and age, its verdict against its own freshness limit, and its
 // forecast interval, resolution and predicted and measured spans — and each
-// product the source never delivered named as not installed rather than
+// product no record proves installed named as not installed rather than
 // left out, so a short answer never has to be read as dry weather (issue
 // #50 criterion 3, issue #48 criterion 1). The base names the source the
-// answer is about, and every block is read from that source's record alone —
-// a directory that holds another operator's forecast says nothing is
-// installed for this one, because the traveler's source was never asked for
-// it (issue #1 story 40; issue #17 criterion 3). Each product's own limit
-// travels beside its own verdict: the model run is not stale for being
-// older than the radar, and no screen may re-age one product against the
-// other's clock.
+// screen stands on: each block answers from the newest usable payload any
+// record proves — the same rule the CLI's installed snapshot reads by —
+// so a payload left by an earlier source is named as coming from there
+// rather than reported as this source's weather (issue #43 criterion 5;
+// ADR 0012 as amended). Each product's own limit travels beside its own
+// verdict: the model run is not stale for being older than the radar, and
+// no screen may re-age one product against the other's clock.
+
 func SnapshotStatus(request string) (string, error) {
 	var req struct {
 		Dir  string `json:"dir"`
@@ -211,6 +212,11 @@ func SnapshotStatus(request string) (string, error) {
 	out := map[string]any{
 		"installed": products.anyInstalled(),
 		"products":  products.statuses(now),
+	}
+	if where := products.provenances(); len(where) > 0 {
+		// Where the weather on this machine came from, stated once for the
+		// panel and not only inside each product (issue #43 criterion 4).
+		out["provenance"] = where
 	}
 	appendNotes(out, notes)
 	return answer(out), nil

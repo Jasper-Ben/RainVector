@@ -77,6 +77,18 @@ class SettingsStoreTest {
     }
 
     @Test
+    fun `the appearance choice survives a reopening and unknown spellings follow the system`() {
+        val prefs = preferences()
+        assertEquals(SettingsStore.APPEARANCE_SYSTEM, SettingsStore(prefs).appearance)
+        SettingsStore(prefs).appearance = SettingsStore.APPEARANCE_DARK
+        assertEquals(SettingsStore.APPEARANCE_DARK, SettingsStore(prefs).appearance)
+        assertEquals(Appearance.Dark, Appearance.parse(SettingsStore(prefs).appearance))
+        // A value this build does not know names no appearance: the device's
+        // own schedule answers, as it did before anyone chose (issue #43 criterion 6).
+        assertEquals(Appearance.System, Appearance.parse("sepia"))
+    }
+
+    @Test
     fun `legacy confirmation migration preserves a private source`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val gate = SettingsStore(preferences(

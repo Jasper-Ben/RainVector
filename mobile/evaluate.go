@@ -15,12 +15,16 @@ import (
 )
 
 // EvaluateTrip places one timed route at one departure and integrates the
-// weather along it — from every product the named cache installed on the
-// machine, each minute credited to the one product that spoke for it
-// (ADR 0014), read with no network access of any kind (DESIGN.md 4.3; issue
-// #14 criteria 1 and 3, issue #50 criterion 4). It is the binding's only
-// trip answer, and the same code answers it as the CLI's trip command: same
-// product priority, same coverage rule, same refusal of unknowns.
+// weather along it — from the installed snapshot, each product answering
+// from the newest usable payload any record proves and each minute credited
+// to the one product that spoke for it (ADR 0014) — read with no network
+// access of any kind (DESIGN.md 4.3; issue #14 criteria 1 and 3, issue #50
+// criterion 4). Weather an earlier source installed keeps answering after a
+// source change, named as coming from there rather than vouched for by the
+// selected address (issue #43 criterion 5; ADR 0012 as amended). It is the
+// binding's only trip answer, and the same code answers it as the CLI's
+// trip command: same product priority, same coverage rule, same refusal of
+// unknowns.
 //
 // The answer carries everything criterion 3 asks to show: the metrics, the
 // coverage both as fraction and as covered-over-total, the age and stale
@@ -50,11 +54,11 @@ func EvaluateTrip(request string) (string, error) {
 	if req.Dir == "" {
 		return "", errors.New("an evaluation names the directory holding the installed forecast")
 	}
-	// The answer is read from the selected source's record alone: a trip
-	// evaluated after switching caches describes the weather the selected
-	// cache delivered, or it says there is none — never whichever snapshot
-	// a previous source happened to have left in the same directory
-	// (issue #1 story 40; issue #17 criterion 3).
+	// The answer is read from the installed snapshot: the newest usable
+	// payload any record proves answers, and weather a previous source
+	// installed keeps answering until an explicit refresh moves it, named
+	// as coming from there rather than vouched for by the selected address
+	// (issue #43 criterion 5; ADR 0012 as amended, issue #49 criterion 5).
 	base, err := canonicalBase(req.Base)
 	if err != nil {
 		return "", fmt.Errorf("base: %w", err)

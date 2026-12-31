@@ -46,9 +46,19 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
         get() = prefs.getString("cache_base", "") ?: ""
         set(value) = prefs.edit().putString("cache_base", value).apply()
 
+    // The day-or-night choice, read again on every launch so a picked
+    // appearance survives a relaunch (issue #43 criterion 6). "system" is
+    // the absence of a choice: the device's own schedule answers.
+    override var appearance: String
+        get() = prefs.getString("appearance", APPEARANCE_SYSTEM) ?: APPEARANCE_SYSTEM
+        set(value) = prefs.edit().putString("appearance", value).apply()
+
     companion object {
         const val KIND_HOSTED = "hosted"
         const val KIND_CACHE = "cache"
+        const val APPEARANCE_SYSTEM = "system"
+        const val APPEARANCE_LIGHT = "light"
+        const val APPEARANCE_DARK = "dark"
 
         /** The provider's own API host, named here for one purpose only: so
          *  the cache editor can refuse to aim a cache password at it (issue
@@ -72,13 +82,19 @@ interface SourceChoice {
     var cacheBase: String
 }
 
+/** The traveler's day-or-night choice, kept across launches: "system",
+ *  "light" or "dark" (issue #43 criterion 6). */
+interface AppearanceChoice {
+    var appearance: String
+}
+
 /**
- * The gate as the ViewModel sees it: the store on a device, two remembered
+ * The gate as the ViewModel sees it: the store on a device, a few remembered
  * values in a JVM test. The rule under test is the ViewModel's refusal, not
  * SharedPreferences'. Which source was chosen travels with the hosted
  * confirmation: the gate knows both what was confirmed and what was last
- * chosen (issue #17 criterion 1).
+ * chosen (issue #17 criterion 1), and what the screen should look like.
  */
-interface ConfirmationGate : SourceChoice {
+interface ConfirmationGate : SourceChoice, AppearanceChoice {
     var hostedConfirmed: Boolean
 }

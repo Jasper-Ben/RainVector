@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 package dev.rainvector.app
 
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.enableEdgeToEdge
@@ -21,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -95,6 +98,13 @@ class MainActivity : ComponentActivity() {
         // bar styles follow the day-or-night theme so the status and
         // navigation icons keep their contrast against it.
         enableEdgeToEdge()
+        // The stored appearance is honoured from the first frame, before
+        // Compose settles, so the bars the traveler sees when the window
+        // opens are the bars their choice asked for (issue #43 criterion 6).
+        val stored = Appearance.parse(SettingsStore(applicationContext).appearance)
+        val nightIn = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        applySystemBarAppearance(window, isDark(stored, nightIn))
         setContent {
             RainVectorApp(model) { contentUri ->
                     contentUri?.let { uri ->
@@ -175,15 +185,44 @@ fun readBounded(input: InputStream, maxBytes: Long): ByteArray {
 }
 
 /**
- * The day-or-night split, followed from the device (issue #42 criterion 5):
+ * Carry the screen's half of the day into the system bars (issue #43
+ * criterion 6): the status and navigation icons follow the scheme the
+ * screen actually draws in, whether the verdict came from the device or
+ * from the traveler's own appearance choice.
+ */
+internal fun applySystemBarAppearance(window: android.view.Window, dark: Boolean) {
+    applySystemBarAppearance(window.decorView, dark)
+}
+
+/**
+ * The same verdict read to the view the window draws with — the decor
+ * view from an activity, and the same view under a harness that composes
+ * the screen onto one.
+ */
+internal fun applySystemBarAppearance(root: android.view.View, dark: Boolean) {
+    val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+        android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+    root.windowInsetsController?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+}
+
+/**
+ * The day-or-night split (issue #42 criterion 5, issue #43 criterion 6):
  * the Material 3 baseline schemes and nothing else — a RainVector palette
- * is a separate decision — so the window matches the system bars in both,
- * and it changes the moment the system or the traveler's display schedule
- * changes.
+ * is a separate decision — so the window matches the system bars in both.
+ * `Follow system` changes with the device and its display schedule; a
+ * picked light or dark screen stands over it and moves the system bars'
+ * icon appearance with it, the moment the choice is made.
  */
 @Composable
-fun RainVectorTheme(content: @Composable () -> Unit) {
-    val colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+fun RainVectorTheme(appearance: Appearance = Appearance.System, content: @Composable () -> Unit) {
+    val dark = isDark(appearance, isSystemInDarkTheme())
+    val colorScheme = if (dark) darkColorScheme() else lightColorScheme()
+    val view = LocalView.current
+    LaunchedEffect(dark) {
+        // The root view is the decor view once the tree is attached, which
+        // is exactly when this effect runs: the bars answer through it.
+        applySystemBarAppearance(view.rootView, dark)
+    }
     MaterialTheme(colorScheme = colorScheme, content = content)
 }
 
@@ -191,11 +230,14 @@ fun RainVectorTheme(content: @Composable () -> Unit) {
  * The app's whole interface, in the one form the activity installs and the
  * screenshot harness photographs: the same tree on both paths, so the
  * picture shows the screen a device draws and not a harness's paraphrase
- * of it (issue #42 criterion 1).
+ * of it (issue #42 criterion 1). The appearance rides in the retained
+ * state, so a theme chosen in Settings is standing before the first
+ * recomposition settles (issue #43 criterion 6).
  */
 @Composable
 fun RainVectorApp(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
-    RainVectorTheme { TripScreen(model, onPicked) }
+    val state by model.state.collectAsState()
+    RainVectorTheme(appearance = state.appearance) { TripScreen(model, onPicked) }
 }
 
 /**
@@ -215,10 +257,46 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
     }
 
     Scaffold(
+        // After the first run the bar carries the way into Settings, and
+        // while Settings is open the bar says its name (issue #43
+        // criterion 1): the entry and the screen it opens live in one bar,
+        // and swapping the content behind the bar is the whole of the
+        // "navigation" this app has (issue #38: no navigation library).
         topBar = {
-            TopAppBar(title = { Text(stringResource(R.string.app_name)) })
+            TopAppBar(
+                title = {
+                    Text(
+                        stringResource(
+                            // The first run is the same Settings content
+                            // doing its work, so the bar names it there
+                            // too (issue #43 criterion 3).
+                            if (state.settingsOpen || !state.confirmed) R.string.settings_title
+                            else R.string.app_name,
+                        ),
+                    )
+                },
+                navigationIcon = {
+                    if (state.confirmed && state.settingsOpen) {
+                        TextButton(onClick = model::closeSettings) {
+                            Text(stringResource(R.string.settings_back))
+                        }
+                    }
+                },
+                actions = {
+                    if (state.confirmed && !state.settingsOpen) {
+                        TextButton(onClick = model::openSettings) {
+                            Text(stringResource(R.string.settings_entry))
+                        }
+                    }
+                },
+            )
         },
     ) { insets ->
+        // The device's own Back leaves Settings the way the bar's Back
+        // does — content swapped back, editor draft retired, trip screen
+        // standing (#38's decision that Settings is swapped content, not
+        // navigation; issue #43).
+        BackHandler(enabled = state.settingsOpen) { model.closeSettings() }
         if (!state.confirmed) {
             ConfirmPage(
                 insets = insets,
@@ -233,6 +311,21 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                 onSave = model::savePrivateSource,
                 onClearCredential = model::clearCredential,
             )
+        } else if (state.settingsOpen) {
+            SettingsPage(
+                insets = insets,
+                state = state,
+                onConfirm = model::confirmHosted,
+                onSetUpPrivate = model::startCacheSetup,
+                onCancelPrivate = model::cancelCacheSetup,
+                onBase = model::setDraftBase,
+                onUser = model::setDraftUser,
+                onPassword = model::setDraftPassword,
+                onTest = model::testConnection,
+                onSave = model::savePrivateSource,
+                onClearCredential = model::clearCredential,
+                onAppearance = model::setAppearance,
+            )
         } else {
             Column(
                 Modifier
@@ -242,20 +335,7 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                SnapshotCard(state, onRefresh = model::refresh, onChangeSource = model::startCacheSetup)
-                if (state.editingSource) {
-                    SourceEditor(
-                        state = state,
-                        onBase = model::setDraftBase,
-                        onUser = model::setDraftUser,
-                        onPassword = model::setDraftPassword,
-                        onTest = model::testConnection,
-                        onSave = model::savePrivateSource,
-                        onCancel = model::cancelCacheSetup,
-                        onClearCredential = model::clearCredential,
-                        onChooseHosted = model::confirmHosted,
-                    )
-                }
+                SnapshotCard(state, onRefresh = model::refresh, onSettings = model::openSettings)
                 RouteCard(state, onPick = { picker.launch(arrayOf("*/*")) }, onSelect = model::selectSegment,
                     onSpeedText = model::setSpeedText, onRecorded = model::setUseRecorded)
                 SavedRoutesCard(state, onName = model::setSavedName, onSave = model::saveRoute,
@@ -288,13 +368,14 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                         onCompare = model::compare,
                     )
                 }
-                state.result?.let { ResultCard(it) }
+                state.result?.let { ResultCard(it, state.source.base) }
                 state.comparison?.let { comparison ->
                     ComparisonCard(
                         comparison,
                         inspecting = state.inspecting,
                         error = state.error,
                         onInspect = { departure -> model.inspectCandidate(departure, comparison.stamp) },
+                        selectedBase = state.source.base,
                     )
                 }
             }
@@ -324,12 +405,115 @@ fun ConfirmPage(
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(stringResource(R.string.confirm_title), style = MaterialTheme.typography.headlineSmall)
         Text(stringResource(R.string.confirm_privacy))
+        // The first-run choice and the Settings source section are this
+        // one piece of content, not two forms that could drift
+        // (issue #43 criterion 3).
+        SourcePicker(
+            state = state,
+            onConfirm = onConfirm,
+            onSetUpPrivate = onSetUpPrivate,
+            onCancelPrivate = onCancelPrivate,
+            onBase = onBase,
+            onUser = onUser,
+            onPassword = onPassword,
+            onTest = onTest,
+            onSave = onSave,
+            onClearCredential = onClearCredential,
+        )
+    }
+}
+
+/**
+ * Settings: the same source choice the first run shows, and the
+ * day-or-night appearance. Nothing here but Save and Test can contact
+ * anything, and both are explicit acts of the traveler (issue #43
+ * criteria 2, 3, 6 and 7).
+ */
+@Composable
+fun SettingsPage(
+    insets: PaddingValues,
+    state: UiState,
+    onConfirm: () -> Unit,
+    onSetUpPrivate: () -> Unit,
+    onCancelPrivate: () -> Unit,
+    onBase: (String) -> Unit,
+    onUser: (String) -> Unit,
+    onPassword: (String) -> Unit,
+    onTest: () -> Unit,
+    onSave: () -> Unit,
+    onClearCredential: () -> Unit,
+    onAppearance: (Appearance) -> Unit,
+) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(insets)
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        SourcePicker(
+            state = state,
+            onConfirm = onConfirm,
+            onSetUpPrivate = onSetUpPrivate,
+            onCancelPrivate = onCancelPrivate,
+            onBase = onBase,
+            onUser = onUser,
+            onPassword = onPassword,
+            onTest = onTest,
+            onSave = onSave,
+            onClearCredential = onClearCredential,
+        )
+        AppearanceCard(current = state.appearance, onPick = onAppearance)
+    }
+}
+
+/**
+ * The weather source as one form, used by the first run and by Settings
+ * alike (issue #43 criterion 3): the hosted cache stated and chosen by a
+ * press, the self-hosted cache chosen by a press and then edited, and
+ * Save as the only act that moves the source. The weather card states
+ * what stands installed; changing it happens here and nowhere else.
+ */
+@Composable
+fun SourcePicker(
+    state: UiState,
+    onConfirm: () -> Unit,
+    onSetUpPrivate: () -> Unit,
+    onCancelPrivate: () -> Unit,
+    onBase: (String) -> Unit,
+    onUser: (String) -> Unit,
+    onPassword: (String) -> Unit,
+    onTest: () -> Unit,
+    onSave: () -> Unit,
+    onClearCredential: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(stringResource(R.string.confirm_title), style = MaterialTheme.typography.titleMedium)
         Text(stringResource(R.string.hosted_cache_line, state.hostedBase), fontWeight = FontWeight.Bold)
         Text(stringResource(R.string.confirm_hosted_body))
-        Button(onClick = onConfirm) { Text(stringResource(R.string.confirm_use_hosted)) }
-        OutlinedButton(onClick = onSetUpPrivate) { Text(stringResource(R.string.confirm_use_own)) }
+        // One choice, two shapes: a press selects which source the draft
+        // names, and Save — pressed beside the choice or in the editor —
+        // is the only act that moves the source (issue #43 criterion 2).
+        // Selecting the hosted draft ends any open editor the way Cancel
+        // always did; nothing is contacted and nothing is stored.
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val chooseHosted: () -> Unit = { if (state.editingSource) onCancelPrivate() }
+            if (state.editingSource) {
+                OutlinedButton(onClick = chooseHosted) { Text(stringResource(R.string.confirm_use_hosted)) }
+            } else {
+                Button(onClick = chooseHosted) { Text(stringResource(R.string.confirm_use_hosted)) }
+            }
+            if (state.editingSource) {
+                Button(onClick = onSetUpPrivate) { Text(stringResource(R.string.confirm_use_own)) }
+            } else {
+                OutlinedButton(onClick = onSetUpPrivate) { Text(stringResource(R.string.confirm_use_own)) }
+            }
+        }
+        if (!state.editingSource) {
+            Button(onClick = onConfirm) { Text(stringResource(R.string.source_save)) }
+        }
         if (state.editingSource) {
             SourceEditor(
                 state = state,
@@ -340,8 +524,38 @@ fun ConfirmPage(
                 onSave = onSave,
                 onCancel = onCancelPrivate,
                 onClearCredential = onClearCredential,
-                onChooseHosted = onConfirm,
+                onChooseHosted = onCancelPrivate,
             )
+        }
+    }
+}
+
+/** The traveler's own day-or-night choice (issue #43 criterion 6): applied
+ *  to this screen the moment it is made, kept for the next launch, and
+ *  honoured by the system bars as well as the window. */
+@Composable
+fun AppearanceCard(current: Appearance, onPick: (Appearance) -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.appearance_title), style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.appearance_note))
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                SegmentedButton(
+                    selected = current == Appearance.System,
+                    onClick = { onPick(Appearance.System) },
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
+                ) { Text(stringResource(R.string.appearance_follow_system)) }
+                SegmentedButton(
+                    selected = current == Appearance.Light,
+                    onClick = { onPick(Appearance.Light) },
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
+                ) { Text(stringResource(R.string.appearance_light)) }
+                SegmentedButton(
+                    selected = current == Appearance.Dark,
+                    onClick = { onPick(Appearance.Dark) },
+                    shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
+                ) { Text(stringResource(R.string.appearance_dark)) }
+            }
         }
     }
 }
@@ -443,24 +657,35 @@ fun SourceEditor(
     }
 }
 
+/**
+ * The weather card: a read-only statement of what stands installed —
+ * source, reference time, age, both spans, and where the forecast came
+ * from — plus one way into Settings and the explicit Refresh
+ * (issue #43 criterion 4). The source-switching controls that used to sit
+ * here live in Settings now; the card states the choice, it does not make
+ * it. Which cache a product's bytes came from is the record's fact, not
+ * the selected source's, so a forecast installed under an earlier choice
+ * keeps stating itself here after a switch (issue #43 criterion 5).
+ */
 @Composable
 fun SnapshotCard(
     state: UiState,
     onRefresh: () -> Unit,
-    onChangeSource: () -> Unit,
+    onSettings: () -> Unit,
 ) {
     val copy = rememberCopy()
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(stringResource(R.string.weather_title), style = MaterialTheme.typography.titleMedium)
-            val snapshot = state.snapshot
+            // Which cache the traveler stands on is a fact the card states
+            // even before anything is installed; which cache the bytes came
+            // from is stated beside the weather itself, below (issue #43
+            // criterion 4).
             when (val source = state.source) {
                 is WeatherSource.Hosted -> Text(stringResource(R.string.hosted_cache_line, source.base))
-                is WeatherSource.SelfHosted -> Text(stringResource(R.string.weather_self_line, source.base))
+                is WeatherSource.SelfHosted -> Text(stringResource(R.string.source_own_line, source.base))
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = onChangeSource) { Text(stringResource(R.string.weather_change)) }
-            }
+            val snapshot = state.snapshot
             when {
                 snapshot == null -> Text(stringResource(R.string.weather_reading))
                 !snapshot.installed -> Text(stringResource(R.string.weather_none))
@@ -469,9 +694,12 @@ fun SnapshotCard(
                     // cache that publishes no longer-range model says so as
                     // an absence, not as a failure, and the model's own age
                     // is never aged against the nowcast's fifteen minutes
-                    // (issue #50 criteria 1 and 3).
+                    // (issue #50 criteria 1 and 3). Each names the cache its
+                    // bytes came from, which after a source change is not
+                    // the one the traveler stands on (issue #43 criterion 5).
                     snapshot.products.forEach { product -> ProductBlock(copy, product) }
                     snapshot.notes.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    ProvenanceBlock(snapshot.provenance)
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -484,6 +712,10 @@ fun SnapshotCard(
                     else -> {}
                 }
             }
+            // The card's one way into Settings (issue #43 criterion 4):
+            // the same screen the app bar opens, from the card the source
+            // left behind.
+            TextButton(onClick = onSettings) { Text(stringResource(R.string.settings_entry)) }
             SectionError(ErrorAt.Weather, state)
         }
     }
@@ -694,7 +926,7 @@ fun SavedRoutesCard(
 }
 
 @Composable
-fun ResultCard(result: TripResult) {
+fun ResultCard(result: TripResult, selectedBase: String) {
     val copy = rememberCopy()
     val metrics = result.metrics
     Card(Modifier.fillMaxWidth()) {
@@ -729,6 +961,7 @@ fun ResultCard(result: TripResult) {
             // #50 criterion 5).
             result.products.forEach { product -> ProductBlock(copy, product, live = !result.fromComparison) }
             copy.mixedSourceNote(result.products)?.let { Text(it) }
+            copy.fallbackNotes(result.products, selectedBase).forEach { Text(it) }
             ProvenanceBlock(result.weather.provenance)
         }
     }
@@ -814,7 +1047,13 @@ fun WindowCard(
  * not promise, and a row can be tapped to be asked where its trip is wet.
  */
 @Composable
-fun ComparisonCard(comparison: Comparison, inspecting: String?, error: ScreenError?, onInspect: (String) -> Unit) {
+fun ComparisonCard(
+    comparison: Comparison,
+    inspecting: String?,
+    error: ScreenError?,
+    onInspect: (String) -> Unit,
+    selectedBase: String,
+) {
     val copy = rememberCopy()
     val recommendation = comparison.recommendation
     Card(Modifier.fillMaxWidth()) {
@@ -829,6 +1068,7 @@ fun ComparisonCard(comparison: Comparison, inspecting: String?, error: ScreenErr
             // that instant, and the panel sits on one frozen answer
             // (issue #50 criterion 5).
             comparison.weather.products.forEach { product -> ProductBlock(copy, product, live = false) }
+            copy.fallbackNotes(comparison.weather.products, selectedBase).forEach { Text(it) }
             if (recommendation != null) {
                 Text(copy.recommendationLine(comparison), fontWeight = FontWeight.Bold)
                 Text(copy.rankingScopeNote(comparison))

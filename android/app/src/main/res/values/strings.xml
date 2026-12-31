@@ -9,6 +9,17 @@ locale, so no sentence depends on the device's ambient one.
 <resources>
     <string name="app_name">RainVector</string>
 
+    <!-- Settings, and the first-run choice that shares its content
+         (issue #43 criteria 1, 3 and 6). -->
+    <string name="settings_entry">Settings</string>
+    <string name="settings_title">Settings</string>
+    <string name="settings_back">Back</string>
+    <string name="appearance_title">Appearance</string>
+    <string name="appearance_note">The screen and the system bars follow this choice at once and at every launch.</string>
+    <string name="appearance_follow_system">Follow system</string>
+    <string name="appearance_light">Light</string>
+    <string name="appearance_dark">Dark</string>
+
     <!-- First run: choosing the weather source -->
     <string name="confirm_title">Choose the weather source</string>
     <string name="confirm_privacy">RainVector evaluates trips entirely on this device. A forecast only arrives when you press Refresh, and the request says nothing about any route, departure or position. Until you choose, this app contacts nothing at all.</string>
@@ -34,23 +45,25 @@ locale, so no sentence depends on the device's ambient one.
     <string name="conn_hosted_guard">That is the RainVector hosted cache. Leave this editor and press “Use the RainVector cache” to choose it.</string>
     <string name="conn_knmi_guard">That address is the KNMI Open Data API, not a RainVector cache. Choose the hosted cache or enter a cache address.</string>
 
-    <!-- The weather card -->
+    <!-- The weather card: what stands installed, and one way into
+         Settings. The source-switching copy moved to the Settings section
+         when the card stopped offering it (issue #43 criterion 4). -->
     <string name="weather_title">Weather source</string>
-    <string name="weather_self_line">Your cache: %1$s</string>
-    <string name="weather_change">Change weather source</string>
+    <string name="source_own_line">Your cache: %1$s</string>
     <string name="weather_reading">Reading local weather…</string>
-    <string name="weather_none">No forecast installed from this source yet. Refreshing downloads one for offline use.</string>
+    <string name="weather_none">No forecast is installed here yet. Refreshing downloads one for offline use.</string>
     <string name="weather_refresh">Refresh weather</string>
     <string name="working">Working…</string>
 
     <!-- Products, as the panel and every answer row spell them -->
     <string name="prod_nowcast">Nowcast</string>
     <string name="prod_longer_range">Longer-range model</string>
-    <string name="product_uninstalled">Nothing is installed from this source.</string>
+    <string name="product_uninstalled">Nothing is installed yet.</string>
     <string name="product_unreadable">Installed, but it could not be read (%1$s) — refreshing re-reads what the cache has.</string>
     <string name="product_predicted">Predicted: %1$s .. %2$s</string>
     <string name="product_measured">"Measured:  %1$s .. %2$s"</string>
     <string name="product_from">From: %1$s</string>
+    <string name="answer_from_other">This weather came from %1$s rather than the selected cache, %2$s.</string>
     <string name="product_answered">Answered %1$s of this trip</string>
     <string name="product_answered_none">Answered none of this trip</string>
     <string name="resolution_unstated">Answers at unstated intervals</string>

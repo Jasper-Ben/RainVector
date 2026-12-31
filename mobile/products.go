@@ -19,13 +19,16 @@ import (
 // product is the core's rule, not this file's; what lives here is the set the
 // rule is handed and the JSON face that states its verdicts.
 
-// installedProduct is what the selected source left in this directory for
-// one product, and whatever could be read of it.
+// installedProduct is what this machine holds of one product, and whichever
+// payload answers for it: the selected source's own record when it can speak,
+// and otherwise the newest payload any cache's record vouches for, named as
+// coming from elsewhere (issue #43 criterion 5).
 type installedProduct struct {
 	product snapshot.Product
-	// state is that cache's own record: a directory holding another
-	// operator's snapshot still says nothing is installed for this one
-	// (issue #1 story 40, issue #17 criterion 3).
+	// state is the record that answers — the selected source's, or the other
+	// cache's when the traveler switched and has not refreshed yet. Its Base
+	// names the cache those bytes came from, which is the fact the weather
+	// card prints as "From".
 	state cacheclient.State
 	// opened is the payload behind the record, or nil when nothing was ever
 	// installed or the record's file could not be read.
@@ -39,11 +42,23 @@ type installedProduct struct {
 // prefers them, as one cache's records describe them.
 type installedSet []installedProduct
 
-// installedForSource reads every product this build knows from the selected
-// source's records alone. A product whose file has gone unreadable is named
-// as such in the notes rather than ending the answer the other product can
-// still give — the same independence a refresh reports, on the reading side
-// of the same book (issue #48 criterion 1, issue #49 criterion 3).
+// installedForSource reads every product this build knows the same way the
+// CLI's installed snapshot does (ADR 0012 as amended, issue #40): each
+// product answers from the newest payload any cache's record can vouch for,
+// and on equal reference times the cache this machine last refreshed
+// answers, the shared rule Book.NewestUsable states. The payload's own
+// record travels with it — its Base is the block's `base`, which is how a
+// screen credits the cache the bytes came from instead of the one selected
+// (issue #49 criterion 5) — so no sentence has to say it and no app-side
+// copy has to carry a sentence the CLI writes for its own printed answer.
+// A product whose record remembers a payload that can no longer be read is
+// reported as installed and unreadable rather than as never installed or as
+// an end to the answer the other product can still give — the same
+// distinction the CLI's installed command makes (issue #40 criterion 6;
+// ADR 0014). A product whose only record has gone unreadable is named as
+// such rather than ending the answer the other product can still give —
+// the same independence a refresh reports, on the reading side of the same
+// book (issue #48 criterion 1, issue #49 criterion 3, issue #43 criterion 5).
 func installedForSource(dir, base string) (installedSet, []string) {
 	book, bookErr := cacheclient.ReadBook(dir)
 	var notes []string
@@ -53,6 +68,31 @@ func installedForSource(dir, base string) (installedSet, []string) {
 	products := make(installedSet, 0, len(snapshot.Products))
 	for _, product := range snapshot.Products {
 		one := installedProduct{product: product, state: book.Record(base, product)}
+		// The weather a previous source installed keeps answering offline
+		// until an explicit refresh moves it (issue #43 criterion 5). The
+		// record that won travels with the answer, so the answer credits
+		// that cache rather than the selected address vouching for weather
+		// it never sent (issue #49 criterion 5).
+		if state, _, found := book.NewestUsable(dir, product); found {
+			one.state = state
+		} else if held := book.Answer(product); one.state.File == "" && held.File != "" {
+			// The directory remembers installing this product, and what it
+			// remembers installing is no longer those bytes. That is a state
+			// between "never installed" and "unreadable": the answer says
+			// which it is standing in by reporting the record it holds, and
+			// reaching for a different payload is not among the ways out of
+			// it (issue #40 criterion 6; ADR 0014). The held record is kept
+			// for its report alone — a record the search rejected must not
+			// have its bytes decoded into the answer it failed to prove
+			// (issue #49 criterion 5).
+			one.state = held
+			one.failure = fmt.Sprintf(
+				"the payload %s is missing, unreadable, or no longer the bytes its record describes",
+				held.File,
+			)
+			products = append(products, one)
+			continue
+		}
 		if one.state.File != "" {
 			opened, err := openInstalled(dir, one.state)
 			if err != nil {
@@ -144,6 +184,27 @@ func (products installedSet) statuses(now time.Time) []any {
 		list = append(list, object)
 	}
 	return list
+}
+
+// provenances is the weather panel's answer to "where did this forecast
+// come from": the attribution every readable payload states, joined once
+// each in preference order, so the card can credit the weather it shows
+// without naming a source that answered nothing (issue #43 criterion 4).
+func (products installedSet) provenances() []string {
+	var seen []string
+	known := map[string]bool{}
+	for _, one := range products {
+		if one.opened == nil {
+			continue
+		}
+		for _, line := range one.opened.Provenance() {
+			if !known[line] {
+				known[line] = true
+				seen = append(seen, line)
+			}
+		}
+	}
+	return seen
 }
 
 // answers merges an answer's per-product reports into the product blocks the

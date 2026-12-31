@@ -67,6 +67,43 @@ sealed class WeatherSource(val base: String) {
     data class SelfHosted(val address: String) : WeatherSource(address)
 }
 
+/** The traveler's day-or-night choice (issue #43 criterion 6): the device's
+ *  own schedule, or a light or dark screen picked over it. The choice moves
+ *  no input and asks nothing of any network; it is applied the moment it is
+ *  made and read again from the store on the next launch. */
+enum class Appearance {
+    System,
+    Light,
+    Dark,
+    ;
+
+    /** The stored spelling, named by the store itself so the way a choice
+     *  is written and the way it is read back are one mapping, not two
+     *  that must agree (issue #43 criterion 6). */
+    val raw: String
+        get() = when (this) {
+            System -> SettingsStore.APPEARANCE_SYSTEM
+            Light -> SettingsStore.APPEARANCE_LIGHT
+            Dark -> SettingsStore.APPEARANCE_DARK
+        }
+
+    companion object {
+        /** The stored spelling answers; anything it does not know is the
+         *  absence of a choice, so a store written by a future build can
+         *  never invent an appearance this one cannot draw. */
+        fun parse(raw: String): Appearance =
+            entries.firstOrNull { one -> one.raw == raw } ?: System
+    }
+}
+
+/** Which half of the day the screen draws in: the picked appearance wins,
+ *  and `System` leaves the verdict to the device (issue #43 criterion 6). */
+internal fun isDark(appearance: Appearance, systemDark: Boolean): Boolean = when (appearance) {
+    Appearance.System -> systemDark
+    Appearance.Light -> false
+    Appearance.Dark -> true
+}
+
 /** The result of testing an endpoint, stated apart from the refresh panel's
  *  because a test changes nothing and a refresh might (issue #1 story 41). */
 sealed class ConnectionState {
@@ -121,6 +158,15 @@ data class UiState(
     val draftPassword: String = "",
     val hasSavedCredential: Boolean = false,
     val connection: ConnectionState = ConnectionState.Idle,
+    // Which screen the bar frames: the trip screen, or Settings. Opening
+    // and closing it changes no input, moves no generation and asks
+    // nothing of any network — Settings is a place, not an action
+    // (issue #43 criteria 1 and 7).
+    val settingsOpen: Boolean = false,
+    // The day-or-night choice, read from the store when this state is
+    // first built so a relaunch opens in the same half of the day the
+    // traveler left it in (issue #43 criterion 6).
+    val appearance: Appearance = Appearance.System,
     val segments: List<SegmentInfo>? = null,
     val selectedSegment: Long = 0,
     val speedKMH: Double = 15.0,
@@ -237,6 +283,10 @@ data class SnapshotInfo(
     val usable: Boolean,
     val notes: List<String>,
     val products: List<ProductInfo>,
+    // Where the installed weather came from, stated once for the weather
+    // card the way a trip answer states it for its own card
+    // (issue #43 criterion 4).
+    val provenance: List<String> = emptyList(),
 )
 
 /**
@@ -478,6 +528,7 @@ class TripViewModel(
         UiState(
             confirmed = savedKindIsKnown && (gate.hostedConfirmed || savedSource is WeatherSource.SelfHosted),
             source = savedSource,
+            appearance = Appearance.parse(gate.appearance),
         ),
     )
     val state: StateFlow<UiState> = _state
@@ -633,22 +684,45 @@ class TripViewModel(
         switchTo(WeatherSource.Hosted(SettingsStore.HOSTED_BASE))
     }
 
-    /** Adopt a source, and retire everything that was the previous one's
-     *  weather: the shown snapshot, trip result and comparison go, and the
+    /** Adopt a source without contacting or deleting anything: no request
+     *  goes out here, and no file is touched — the weather already
+     *  installed keeps answering offline, aged and attributed, until an
+     *  explicit refresh brings the new source's own (issue #43 criterion
+     *  5). What retires is everything published as the previous source's
+     *  answer: the shown snapshot, trip result and comparison go, and the
      *  generation they were published under moves with them, so an answer
      *  already on its way from the old source cannot publish into the new
-     *  one's screen either (DESIGN.md 4.3.1; issue #1 story 39 — neither
-     *  source's data answers for the other). Confirming the source that
-     *  already stands is not a change and retires nothing. */
+     *  one's screen either (DESIGN.md 4.3.1; issue #1 story 39). The
+     *  status re-read that follows names the new source; the installed
+     *  snapshot answers it, disclosing whose cache its bytes came from.
+     *  Confirming the source that already stands is not a change and
+     *  retires nothing. */
     private fun switchTo(source: WeatherSource) {
         _state.update {
             if (it.source == source) {
-                it.copy(confirmed = true, editingSource = false, draftPassword = "")
+                // Saving what already stands — a refreshed login for the
+                // same address, most often — moves no source, so the
+                // picker keeps naming it: a credential save must not
+                // slide the traveler back to the hosted draft.
+                it.copy(
+                    confirmed = true,
+                    editingSource = source is WeatherSource.SelfHosted,
+                    draftBase = (source as? WeatherSource.SelfHosted)?.address ?: it.draftBase,
+                    validatedDraftBase =
+                        (source as? WeatherSource.SelfHosted)?.address ?: it.validatedDraftBase,
+                    draftPassword = "",
+                )
             } else {
                 it.copy(
                     confirmed = true,
                     source = source,
-                    editingSource = false,
+                    // The picker, if it is standing open, follows what was
+                    // saved: a Save of one's own cache leaves the draft
+                    // naming that cache, not the hosted choice beside it
+                    // (issue #43 criterion 2).
+                    editingSource = source is WeatherSource.SelfHosted,
+                    draftBase = (source as? WeatherSource.SelfHosted)?.address ?: "",
+                    validatedDraftBase = (source as? WeatherSource.SelfHosted)?.address,
                     draftPassword = "",
                     snapshotGeneration = it.snapshotGeneration + 1,
                     snapshot = null,
@@ -665,6 +739,65 @@ class TripViewModel(
             }
         }
         refreshStatus()
+    }
+
+    // --- Settings: the screen the first run also uses. Opening it, editing
+    // inside it and leaving it run no network call — the only acts in it
+    // that can contact anything are Test and Save, both explicit
+    // (issue #43 criteria 2 and 7).
+
+    /** Show Settings. Not an input: no answer retires over a screen change. */
+    fun openSettings() {
+        // The picker opens on the kind of cache that stands selected, its
+        // draft prefilled — a choice, not a move; nothing here clears an
+        // error that belongs to another part of the screen, which shows
+        // again beside the thing it concerns when Settings closes.
+        val ownBase = (_state.value.source as? WeatherSource.SelfHosted)?.base
+        _state.update {
+            it.copy(
+                settingsOpen = true,
+                editingSource = ownBase != null,
+                draftBase = ownBase ?: "",
+                validatedDraftBase = ownBase,
+                draftProblem = null,
+                draftUser = "",
+                draftPassword = "",
+                connection = ConnectionState.Idle,
+                // A rejection spoke about the draft it was met by; that
+                // draft is gone the moment Settings reopens. Failures of
+                // other parts of the screen keep their place (issue #38:
+                // a failure is shown beside the thing it concerns).
+                error = it.error?.takeIf { one -> one.at != ErrorAt.Source },
+            )
+        }
+        if (ownBase != null) {
+            // Whether this address itself already holds a credential is a
+            // fact of the vault, asked again on every opening — a stale
+            // answer from another address's draft must not stand here
+            // (issue #1 story 36; issue #43).
+            scope.launch(io) {
+                val held = secrets.has(ownBase)
+                _state.update { if (it.validatedDraftBase == ownBase) it.copy(hasSavedCredential = held) else it }
+            }
+        } else {
+            _state.update { it.copy(hasSavedCredential = false) }
+        }
+    }
+
+    /** Leave Settings. The editor's typed password retires with leaving,
+     *  the draft address stands only as a draft — the same rule the editor
+     *  has always followed for Cancel (issue #1 story 41). */
+    fun closeSettings() {
+        _state.update { it.copy(settingsOpen = false, editingSource = false, draftPassword = "") }
+    }
+
+    /** Choose the day-or-night appearance: applied to the running screen
+     *  from this state, and stored so the next launch opens the same way
+     *  (issue #43 criterion 6). It is not an evaluation input: no answer
+     *  retires over it and nothing is contacted. */
+    fun setAppearance(choice: Appearance) {
+        gate.appearance = choice.raw
+        _state.update { it.copy(appearance = choice) }
     }
 
     // --- The self-hosted cache: typed, tested, saved, or not at all. Editing
@@ -1636,6 +1769,7 @@ fun parseSnapshot(answer: JSONObject): SnapshotInfo {
         usable = products.filter { it.installed }.all { it.usable },
         notes = answer.optJSONArray("notes").stringList(),
         products = products,
+        provenance = answer.optJSONArray("provenance").stringList(),
     )
 }
 

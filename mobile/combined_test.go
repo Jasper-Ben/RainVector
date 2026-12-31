@@ -448,34 +448,49 @@ func TestEvaluateTripCreditsEachMinuteToItsProduct(t *testing.T) {
 	}
 }
 
-// TestEvaluateTripAnswersNothingForACacheItWasNeverAsked keeps the selected
-// source's rule over both products: the other cache's snapshots, even both of
-// them, are not this source's weather (issue #17 criterion 3, issue #50
-// criterion 1).
-func TestEvaluateTripAnswersNothingForACacheItWasNeverAsked(t *testing.T) {
-	dir, _ := bothFixture(t)
-	never := serveProducts(t,
-		servedPublication{payload: published(t), at: time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC)},
+// TestEvaluateTripAnswersInstalledWeatherForACacheItWasNeverAsked keeps the
+// installed snapshot's rule over both products: a source chosen but never
+// refreshed is not a reason to stop answering offline. The installed weather
+// answers, each block naming the cache its bytes came from, and the answer
+// says it did not ask that cache (issue #43 criterion 5; ADR 0012 as
+// amended, issue #49 criterion 5). No request goes to the new address: the
+// serving witness below proves nobody dialed it.
+func TestEvaluateTripAnswersInstalledWeatherForACacheItWasNeverAsked(t *testing.T) {
+	dir, cache := bothFixture(t)
+	never := serveWitnessed(t, published(t),
+		time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), "", "",
 	)
 
 	answer := evaluateSlow(t, map[string]any{
 		"dir": dir, "base": never.address(),
 		"departure": "2026-12-13T06:00:00Z", "now": "2026-12-13T06:00:00Z",
 	})
-	if answer["installed"] != false {
-		t.Fatalf("the unasked cache answered from the asked cache's weather: %v", summaryOf(answer))
+	if answer["installed"] != true {
+		t.Fatalf("the installed weather stopped answering for a source it was never asked of: %v", summaryOf(answer))
+	}
+	for _, key := range []string{"nowcast", "longer-range"} {
+		held := productOf(t, answer, key)
+		if held["installed"] != true {
+			t.Errorf("the %s stopped answering after a source change", key)
+		}
+		if from, _ := held["base"].(string); strings.TrimRight(from, "/") != strings.TrimRight(cache.address(), "/") {
+			t.Errorf("the %s block credits %v for weather %s sent", key, from, cache.address())
+		}
+	}
+	if asked := never.hits.Load(); asked != 0 {
+		t.Errorf("an offline read dialled the selected cache %d times", asked)
 	}
 	statusRaw, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": dir, "base": never.address()}))
 	if err != nil {
 		t.Fatalf("SnapshotStatus: %v", err)
 	}
 	status := answerJSON(t, statusRaw)
-	if status["installed"] != false {
-		t.Errorf("the unasked cache's status claims installed weather: %v", status)
+	if status["installed"] != true {
+		t.Fatalf("the status said nothing stands installed after a source change: %v", status)
 	}
 	for _, key := range []string{"nowcast", "longer-range"} {
-		if productOf(t, status, key)["installed"] != false {
-			t.Errorf("the %s reads installed for a cache that was never asked", key)
+		if productOf(t, status, key)["installed"] != true {
+			t.Errorf("the %s reads uninstalled for a source the weather has not moved to yet", key)
 		}
 	}
 }

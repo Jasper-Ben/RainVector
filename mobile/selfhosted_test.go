@@ -340,13 +340,16 @@ func TestSelfHostedRefreshFailureNeverNamesTheHostedSnapshot(t *testing.T) {
 	}
 }
 
-// TestSwitchingSourcesKeepsTheTwoForecastsApart is criterion 3's isolation
-// half: two caches in one directory are two answers. The new source says
-// nothing is installed until it delivers; the old source keeps exactly what
-// it delivered; and a stale offer on the new one is refused with its
-// kept-elsewhere weather named as elsewhere and never as this source's
-// (issue #1 story 40; issue #17 criterion 3).
-func TestSwitchingSourcesKeepsTheTwoForecastsApart(t *testing.T) {
+// TestSwitchingSourcesKeepsWeatherAnsweringWithDisclosure is issue #43
+// criterion 5's offline half: two caches in one directory, and the weather
+// keeps answering whichever of them stands selected. The new source is
+// answered by the installed forecast until an explicit refresh moves it —
+// with its age shown, each block naming the cache its bytes came from, and
+// a note saying the answer did not ask that cache. The old source keeps
+// exactly what it delivered, without the note; a stale offer on the new one
+// is refused with its kept-elsewhere weather named as elsewhere; and only a
+// refresh that the selected cache answers moves which record vouches.
+func TestSwitchingSourcesKeepsWeatherAnsweringWithDisclosure(t *testing.T) {
 	december := serveWitnessed(t, published(t),
 		time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), "", "")
 	february := payloadOfPair(t, "RAD_NL25_RAC_FM_202602150000.h5", "RAD_NL25_RAC_RT_202602150000.h5")
@@ -357,14 +360,39 @@ func TestSwitchingSourcesKeepsTheTwoForecastsApart(t *testing.T) {
 		t.Fatalf("installing from the first cache: %v", answer)
 	}
 
-	// Before the new source has been asked: nothing is installed *from it*.
+	// The new source stands selected, and has been asked nothing: the
+	// installed forecast answers its status, aged and attributed as ever.
 	statusRaw, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": dir, "base": private.address()}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status := answerJSON(t, statusRaw); status["installed"] != false {
-		t.Fatalf("the new source reports the old source's snapshot as its own: %v", status)
+	status := answerJSON(t, statusRaw)
+	if status["installed"] != true {
+		t.Fatalf("a source change cost the traveler the installed forecast: %v", status)
 	}
+	held := productOf(t, status, "nowcast")
+	if held["reference"] != referenceTime {
+		t.Errorf("the kept forecast lost its reference time: %v", held)
+	}
+	if from, _ := held["base"].(string); strings.TrimRight(from, "/") != strings.TrimRight(december.address(), "/") {
+		t.Errorf("the answer credits %v for weather %s delivered", from, december.address())
+	}
+	if asked := private.hits.Load(); asked != 0 {
+		t.Errorf("a status asked of the new source dialled it %d times", asked)
+	}
+	// The address check the settings editor runs on every typed address is
+	// lexical: the traveler's own new address can be checked while looking
+	// at the old source's weather without the witness ever ringing (issue
+	// #43 criterion 7's binding half).
+	if v, err := ValidateCacheAddress(requestJSON(t, map[string]any{"base": private.address()})); err != nil {
+		t.Fatal(err)
+	} else if answer := answerJSON(t, v); answer["ok"] != true {
+		t.Errorf("the local address check refused the address it was shown: %v", answer)
+	}
+	if asked := private.hits.Load(); asked != 0 {
+		t.Errorf("the local address check dialled the cache %d times", asked)
+	}
+	// The installed weather answers a trip for the new source too — offline.
 	route, err := BuildTimedRoute([]byte(straightGPX), 1, 15, false)
 	if err != nil {
 		t.Fatal(err)
@@ -376,16 +404,22 @@ func TestSwitchingSourcesKeepsTheTwoForecastsApart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if answer := answerJSON(t, evaluation); answer["installed"] != false {
-		t.Errorf("a trip evaluated for the new source was answered from the old one's weather: %v", answer)
+	if answer := answerJSON(t, evaluation); answer["installed"] != true {
+		t.Errorf("a trip for the new source could not be answered from the installed forecast: %v", answer)
 	}
-	// The old source still answers for exactly what it delivered.
+	if asked := private.hits.Load(); asked != 0 {
+		t.Errorf("an offline evaluation dialled the new source %d times", asked)
+	}
+	// The old source still answers for exactly what it delivered — and says
+	// nothing about answering for another, because it is answering for itself.
 	heldRaw, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": dir, "base": december.address()}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if answer := answerJSON(t, heldRaw); answer["installed"] != true {
 		t.Errorf("the first source lost its record when the traveler looked elsewhere: %v", answer)
+	} else if from, _ := productOf(t, answer, "nowcast")["base"].(string); strings.TrimRight(from, "/") != strings.TrimRight(december.address(), "/") {
+		t.Errorf("a source answering for itself credited some other cache: %v", answer)
 	}
 
 	// And its older weather: the new cache's February offer is refused by
@@ -405,6 +439,37 @@ func TestSwitchingSourcesKeepsTheTwoForecastsApart(t *testing.T) {
 	notes, _ := productOf(t, answer, "nowcast")["notes"].([]any)
 	if !containsNote(notes, "not from the cache you selected") {
 		t.Errorf("the answer did not name whose snapshot it kept: %v", answer)
+	}
+	// A refresh that installed nothing newer moved no answer: the status
+	// still stands on December's record and still says so.
+	if againRaw, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": dir, "base": private.address()})); err == nil {
+		again := answerJSON(t, againRaw)
+		if from, _ := productOf(t, again, "nowcast")["base"].(string); strings.TrimRight(from, "/") != strings.TrimRight(december.address(), "/") {
+			t.Errorf("a keeping refresh moved the answer to %v: %v", from, again)
+		}
+	} else {
+		t.Fatal(err)
+	}
+
+	// The act that does move it: a refresh this cache answers installs its
+	// record, the same weather now stands under the selected address, and
+	// the disclosure retires because nothing answers for another.
+	home := serveWitnessed(t, published(t),
+		time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC), "", "")
+	moved := refresh(t, home.address(), dir)
+	if moved["status"] != "ok" {
+		t.Fatalf("refreshing the third cache failed: %v", moved)
+	}
+	atHomeRaw, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": dir, "base": home.address()}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	atHome := answerJSON(t, atHomeRaw)
+	if from, _ := productOf(t, atHome, "nowcast")["base"].(string); strings.TrimRight(from, "/") != strings.TrimRight(home.address(), "/") {
+		t.Errorf("the explicit refresh did not move the answer to the selected cache: %v", atHome)
+	}
+	if notes, _ := atHome["notes"].([]any); containsNote(notes, "did not ask") {
+		t.Errorf("an answer from the selected cache carried a disclosure anyway: %v", atHome)
 	}
 }
 
@@ -468,12 +533,13 @@ func containsNote(notes []any, want string) bool {
 
 // TestSelfHostedSourceSurvivesNoNetworkAndSubstitutesNothing extends
 // #14's claim with #17's rule: in a process with no route to anywhere, a
-// refresh of the private cache fails — and the failure changes what nothing
-// of the traveler's weather: evaluating the self-hosted source says there
-// is nothing installed from it, while evaluating the hosted source the
-// machine was refreshed from answers exactly as it did with a network. No
-// code path reached a hosted endpoint, because no code path could reach
-// anything (issue #1 stories 29, 39 and 40; issue #17 criterion 3).
+// refresh of the private cache fails — and the failure changes nothing of
+// the traveler's weather. A private source that has never delivered is
+// answered from the forecast already on the machine, named as the hosted
+// cache's weather and never vouched for by the private address (issue #43
+// criterion 5); nothing was substituted over the wire, because no code path
+// could reach anything (issue #1 stories 29, 39 and 40; issue #17 criterion
+// 3; issue #52).
 func TestSelfHostedSourceSurvivesNoNetworkAndSubstitutesNothing(t *testing.T) {
 	const childEnv = "RAINVECTOR_MOBILE_SELFHOSTED_CHILD"
 	if dir := os.Getenv(childEnv); dir != "" {
@@ -523,17 +589,21 @@ func selfHostedWithoutANetwork(t *testing.T, dir, hosted string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The self-hosted source has never delivered weather, and that is the
-	// whole answer — even though the directory holds a hosted forecast.
-	empty, err := EvaluateTrip(requestJSON(t, map[string]any{
+	// The self-hosted source has never delivered weather. The installed
+	// forecast answers anyway — offline, aged, and named as the hosted
+	// cache's, which is what keeps a failed or absent source from costing
+	// the traveler an answer they already paid for (issue #43 criterion 5).
+	tripRaw, err := EvaluateTrip(requestJSON(t, map[string]any{
 		"timedRoute": json.RawMessage(route), "dir": dir, "base": private,
 		"departure": "2026-12-13T06:00:00Z", "now": "2026-12-13T06:00:00Z",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if answer := answerJSON(t, empty); answer["installed"] != false {
-		t.Errorf("the self-hosted source substituted the hosted snapshot: %v", answer)
+	if held := answerJSON(t, tripRaw); held["installed"] != true {
+		t.Errorf("the installed forecast stopped answering for the private source: %v", held)
+	} else if from, _ := productOf(t, held, "nowcast")["base"].(string); from == private {
+		t.Errorf("the private source was let to vouch for the hosted snapshot: %v", held)
 	}
 	// The hosted source the machine was refreshed from still answers, aged
 	// and all, because the failed refresh disturbed nothing (issue #1
