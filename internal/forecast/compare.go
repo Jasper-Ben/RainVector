@@ -78,10 +78,10 @@ type Comparison struct {
 	best int
 }
 
-// minSpacing is the finest candidate interval this package offers: the
-// forecast itself speaks in five-minute steps, so a finer grid evaluates the
-// same weather more often rather than learning more about it (DESIGN.md 6.4).
-const minSpacing = time.Minute
+// minimumSuggestedSpacing is the floor used when recommending an interval
+// that keeps a window within the candidate limit. Travelers may ask for a
+// finer positive interval when their window still fits that limit.
+const minimumSuggestedSpacing = time.Minute
 
 // maxCandidates bounds the work of one comparison. It is a refusal limit,
 // not a truncation: a larger count is an error that names the spacing the
@@ -118,7 +118,7 @@ const depthQuantumMM = 1e-9
 // neighbour.
 //
 // A window is refused, never shortened, when its latest departure precedes
-// its earliest, when its spacing is finer than one minute, when no answer time
+// its earliest, when its spacing is not positive, when no answer time
 // is given, when its span no longer fits a Duration, or when the candidate
 // count passes maxCandidates.
 func Compare(ctx context.Context, route TimedRoute, window DepartureWindow, weather Forecast,
@@ -130,8 +130,8 @@ func Compare(ctx context.Context, route TimedRoute, window DepartureWindow, weat
 		return Comparison{}, fmt.Errorf("forecast: the latest departure %s precedes the earliest %s",
 			window.Latest.Format(time.RFC3339Nano), window.Earliest.Format(time.RFC3339Nano))
 	}
-	if opts.Spacing < minSpacing {
-		return Comparison{}, fmt.Errorf("forecast: candidate spacing %v is finer than the %v the forecast resolves", opts.Spacing, minSpacing)
+	if opts.Spacing <= 0 {
+		return Comparison{}, fmt.Errorf("forecast: candidate spacing must be positive, got %v", opts.Spacing)
 	}
 	if opts.Now.IsZero() {
 		return Comparison{}, errors.New("forecast: a comparison needs Options.Now, so the forecast age the recommendation is judged at is known")
@@ -245,11 +245,11 @@ func (c Comparison) Covered() int {
 func candidates(window DepartureWindow, spacing time.Duration) ([]time.Time, error) {
 	span := window.Latest.Sub(window.Earliest)
 	steps := span / spacing
-	count := int64(steps) + 1
+	count := uint64(steps) + 1
 	if span%spacing != 0 {
 		count++
 	}
-	if count > maxCandidates {
+	if count > uint64(maxCandidates) {
 		// The finest whole-second spacing that fits. Dividing by one fewer
 		// than the limit leaves room for the extra off-grid visit, which is
 		// only due when the spacing does not divide the span, and rounding up
@@ -264,13 +264,13 @@ func candidates(window DepartureWindow, spacing time.Duration) ([]time.Time, err
 		if rest := suggested % time.Second; rest != 0 {
 			suggested += time.Second - rest
 		}
-		if suggested < minSpacing {
-			suggested = minSpacing
+		if suggested < minimumSuggestedSpacing {
+			suggested = minimumSuggestedSpacing
 		}
 		return nil, fmt.Errorf("forecast: %s at %s spacing needs %d candidates, over the %d limit; ask for at least %s and decide what that skips",
 			span, spacing, count, maxCandidates, suggested)
 	}
-	departures := make([]time.Time, 0, count)
+	departures := make([]time.Time, 0, int(count))
 	for step := int64(0); step <= int64(steps); step++ {
 		departures = append(departures, window.Earliest.Add(time.Duration(step)*spacing))
 	}

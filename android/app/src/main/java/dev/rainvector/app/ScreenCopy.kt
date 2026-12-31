@@ -2,11 +2,16 @@
 package dev.rainvector.app
 
 import android.content.Context
+import android.text.format.DateFormat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import java.text.SimpleDateFormat
 import java.time.Duration
 import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.util.Date
 import java.util.Locale
 import kotlin.math.floor
 
@@ -31,6 +36,32 @@ class ScreenCopy(private val context: Context) {
 
     fun fixed2(value: Double): String = String.format(Locale.ROOT, "%.2f", value)
     fun fixed1(value: Double): String = String.format(Locale.ROOT, "%.1f", value)
+
+    /** A timestamp from the binding, shown in the device's ordinary local
+     *  date and time format rather than the machine format used at the seam. */
+    fun dateTime(timestamp: String?, includeSeconds: Boolean = false): String {
+        if (timestamp == null) return "?"
+        val instant = Instant.parse(timestamp)
+        val date = Date.from(instant)
+        val hasSecondPrecision = includeSeconds || instant.nano != 0 || instant.epochSecond % 60L != 0L
+        return str(
+            R.string.date_time,
+            DateFormat.getDateFormat(context).format(date),
+            formatClockTime(date, hasSecondPrecision),
+        )
+    }
+
+    fun time(localDateTime: LocalDateTime, zone: ZoneId): String =
+        formatClockTime(Date.from(localDateTime.atZone(zone).toInstant()))
+
+    private fun formatClockTime(date: Date, includeSeconds: Boolean = false): String {
+        if (!includeSeconds) return DateFormat.getTimeFormat(context).format(date)
+        val locale = context.resources.configuration.locales[0]
+        val skeleton = if (DateFormat.is24HourFormat(context)) "Hms" else "hms"
+        val pattern = DateFormat.getBestDateTimePattern(locale, skeleton)
+        return SimpleDateFormat(pattern, locale).format(date)
+    }
+
 
     /** A name lower-cased into a sentence, whatever language the device
      *  believes it is writing in: a dotted capital must not gain a dot. */
@@ -76,12 +107,12 @@ class ScreenCopy(private val context: Context) {
      */
     fun snapshotLine(reference: String?, ageSeconds: Long?, stale: Boolean, staleAfterSeconds: Long? = null): String =
         when {
-            !stale -> str(R.string.snapshot_fresh, reference ?: "?", formatDuration(ageSeconds))
+            !stale -> str(R.string.snapshot_fresh, dateTime(reference), formatDuration(ageSeconds))
             staleAfterSeconds == null ->
-                str(R.string.snapshot_stale, reference ?: "?", formatDuration(ageSeconds))
+                str(R.string.snapshot_stale, dateTime(reference), formatDuration(ageSeconds))
             else -> str(
                 R.string.snapshot_stale_limit,
-                reference ?: "?", formatDuration(ageSeconds), formatDuration(staleAfterSeconds),
+                dateTime(reference), formatDuration(ageSeconds), formatDuration(staleAfterSeconds),
             )
         }
 
@@ -121,12 +152,12 @@ class ScreenCopy(private val context: Context) {
     /**
      * The coarse product the installed forecast contains, if any: a name for
      * the note that departures are weighed finer than that product answers.
-     * The weighing stated is the spacing actually chosen, not some product's
-     * interval — with only the model installed, five-minute spacing is still
-     * five-minute spacing, answered against hourly totals (issue #50
+     * The weighing stated is the chosen interval in seconds, not some
+     * product's interval — with only the model installed, five-minute spacing
+     * is still five-minute spacing, answered against hourly totals (issue #50
      * criterion 3).
      */
-    fun coarseAnsweredNote(snapshot: SnapshotInfo?, spacingMinutes: Long): String? {
+    fun coarseAnsweredNote(snapshot: SnapshotInfo?, spacingSeconds: Long): String? {
         val coarse = snapshot?.products?.firstOrNull { (it.intervalSeconds ?: 0L) > 300L && it.installed }
             ?: return null
         val interval = when (coarse.intervalSeconds) {
@@ -135,7 +166,7 @@ class ScreenCopy(private val context: Context) {
         }
         return str(
             R.string.coarse_note,
-            formatDuration(spacingMinutes * 60), lower(productName(coarse.product)), interval,
+            formatDuration(spacingSeconds), lower(productName(coarse.product)), interval,
         )
     }
 
@@ -156,8 +187,9 @@ class ScreenCopy(private val context: Context) {
      *  endpoints on either side of midnight are not the same window their
      *  clock times would describe. */
     fun comparisonLine(comparison: Comparison): String {
-        val from = comparison.earliest
-        val to = comparison.latest
+        val includeSeconds = comparison.spacingSeconds % 60L != 0L
+        val from = dateTime(comparison.earliest, includeSeconds)
+        val to = dateTime(comparison.latest, includeSeconds)
         val every = formatDuration(comparison.spacingSeconds)
         val perTrip = formatDuration(comparison.travelSeconds)
         return when (comparison.travel) {
@@ -175,7 +207,10 @@ class ScreenCopy(private val context: Context) {
      * that never happened.
      */
     fun recommendationLine(comparison: Comparison): String {
-        val departure = comparison.recommendation?.departure ?: "?"
+        val departure = dateTime(
+            comparison.recommendation?.departure,
+            comparison.spacingSeconds % 60L != 0L,
+        )
         return when {
             comparison.covered == 1 -> plural(
                 R.plurals.rec_sole, comparison.candidates.size,
@@ -259,7 +294,7 @@ class ScreenCopy(private val context: Context) {
     }
 
     /** One candidate row, as it is read: the numbers, and how much of the trip they describe. */
-    fun candidateLine(candidate: Candidate): String {
+    fun candidateLine(candidate: Candidate, includeSeconds: Boolean = false): String {
         val metrics = candidate.metrics
         val suffix = if (candidate.products.size > 1) {
             str(R.string.cand_suffix, productSuffix(candidate.products))
@@ -269,14 +304,14 @@ class ScreenCopy(private val context: Context) {
         if (!metrics.estimate) {
             return str(
                 R.string.cand_no_estimate,
-                candidate.departure,
+                dateTime(candidate.departure, includeSeconds),
                 metrics.noEstimateReason ?: str(R.string.cand_no_estimate_default),
                 suffix,
             )
         }
         return str(
             R.string.cand_line,
-            candidate.departure,
+            dateTime(candidate.departure, includeSeconds),
             metrics.rainMM?.let { fixed2(it) } ?: "?",
             formatDuration(metrics.wetSeconds),
             metrics.peakMMPerHour?.let { fixed1(it) } ?: "?",

@@ -337,7 +337,7 @@ An evaluation can also state the trip as a timeline: the maximal runs of sampled
 
 ### 6.4 Departure optimization
 
-For each candidate departure in `[earliest, latest]`, run the same evaluation against one immutable weather snapshot. Proposed default spacing: five minutes, configurable down to one minute. Rank fully covered candidates by accumulated rain depth, then wet duration and delay. Expose a configurable delay penalty later, rather than hard-coding a trade-off between minutes and millimeters.
+For each candidate departure in `[earliest, latest]`, run the same evaluation against one immutable weather snapshot. Proposed default spacing: five minutes. The CLI accepts any positive duration; the Android app accepts positive whole-second spacing. Rank fully covered candidates by accumulated rain depth, then wet duration and delay. Expose a configurable delay penalty later, rather than hard-coding a trade-off between minutes and millimeters.
 
 Never rank incomplete forecasts as if unknown intervals were dry. If no candidate is fully covered, present the known portion and coverage, but do not claim a best full-trip departure. Offer a shorter window or wait for a new snapshot; the verified longer-range product is what extends coverage past the nowcast horizon, at its own interval and resolution (ADR 0014).
 

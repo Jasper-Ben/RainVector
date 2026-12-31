@@ -3,6 +3,7 @@ package dev.rainvector.app
 
 import android.content.res.Configuration
 import android.os.Bundle
+import android.text.format.DateFormat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -23,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -43,6 +45,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.time.Instant
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.ZoneId
 
 
 class MainActivity : ComponentActivity() {
@@ -240,6 +245,26 @@ fun RainVectorApp(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
     RainVectorTheme(appearance = state.appearance) { TripScreen(model, onPicked) }
 }
 
+private data class AnswerClock(val instant: Instant, val zone: ZoneId)
+
+@Composable
+private fun rememberMinuteAnswerTime(model: TripViewModel, enabled: Boolean): MutableState<AnswerClock> {
+    val answerTime = remember(model) {
+        mutableStateOf(AnswerClock(model.answerInstant(), model.localZone()))
+    }
+    LaunchedEffect(model, enabled) {
+        if (enabled) {
+            while (true) {
+                val now = model.answerInstant()
+                val untilNextMinute = 60_000L - Math.floorMod(now.toEpochMilli(), 60_000L)
+                delay(untilNextMinute)
+                answerTime.value = AnswerClock(model.answerInstant(), model.localZone())
+            }
+        }
+    }
+    return answerTime
+}
+
 /**
  * The screen. It lives inside the system bars: a scaffold carries a top app
  * bar with the app's name, the bar takes the status-bar inset itself, and
@@ -250,8 +275,20 @@ fun RainVectorApp(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
+fun TripScreen(
+    model: TripViewModel,
+    onPicked: (android.net.Uri?) -> Unit,
+) {
     val state by model.state.collectAsState()
+    var anyTimePickerOpen by remember { mutableStateOf(false) }
+    val hasPickedTime = anyTimePickerOpen || state.departure is DepartureTime.Picked ||
+        state.earliest is DepartureTime.Picked || state.latest is DepartureTime.Picked
+    val answerClock = rememberMinuteAnswerTime(model, hasPickedTime)
+    val answerTime = answerClock.value.instant
+    val zone = answerClock.value.zone
+    val refreshAnswerTime = {
+        answerClock.value = AnswerClock(model.answerInstant(), model.localZone())
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(onPicked)
     }
@@ -342,11 +379,14 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                     onOpen = model::openSaved, onDelete = model::deleteSaved)
                 if (state.segments != null && state.selectedSegment >= 1) {
                     SectionError(ErrorAt.Timing, state)
-                    OutlinedTextField(
-                        value = state.departure,
-                        onValueChange = model::setDeparture,
-                        label = { Text(stringResource(R.string.departure_label)) },
-                        singleLine = true,
+                    DepartureTimeField(
+                        label = R.string.departure_label,
+                        choice = state.departure,
+                        answerTime = answerTime,
+                        zone = zone,
+                        onChoice = model::setDeparture,
+                        onRefreshTime = refreshAnswerTime,
+                        onPickerVisibilityChanged = { anyTimePickerOpen = it },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(
@@ -361,11 +401,16 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                     // but no window card mounted would leave the comparison
                     // unreachable (issue #42 criterion 2).
                     WindowCard(
-                        state,
+                        state = state,
+                        answerTime = answerTime,
+                        zone = zone,
                         onEarliest = model::setEarliest,
                         onLatest = model::setLatest,
                         onSpacing = model::setSpacing,
+                        onSpacingText = model::setSpacingText,
                         onCompare = model::compare,
+                        onRefreshTime = refreshAnswerTime,
+                        onPickerVisibilityChanged = { anyTimePickerOpen = it },
                     )
                 }
                 state.result?.let { ResultCard(it, state.source.base) }
@@ -744,8 +789,20 @@ fun ProductBlock(copy: ScreenCopy, product: ProductInfo, live: Boolean = true) {
                 val (age, stale) = if (live) liveAge(product, nowTick())
                 else (product.ageSeconds ?: 0L) to (product.stale == true)
                 Text(copy.snapshotLine(product.reference, age, stale, product.staleAfterSeconds))
-                Text(stringResource(R.string.product_predicted, product.validFrom ?: "?", product.validTo ?: "?"))
-                Text(stringResource(R.string.product_measured, product.measuredFrom ?: "?", product.measuredTo ?: "?"))
+                Text(
+                    stringResource(
+                        R.string.product_predicted,
+                        copy.dateTime(product.validFrom),
+                        copy.dateTime(product.validTo),
+                    ),
+                )
+                Text(
+                    stringResource(
+                        R.string.product_measured,
+                        copy.dateTime(product.measuredFrom),
+                        copy.dateTime(product.measuredTo),
+                    ),
+                )
                 Text(copy.resolutionLine(product), style = MaterialTheme.typography.bodySmall)
                 Text(stringResource(R.string.product_from, product.base ?: "?"))
                 // Whichever minutes this product did or did not answer of
@@ -931,7 +988,7 @@ fun ResultCard(result: TripResult, selectedBase: String) {
     val metrics = result.metrics
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(stringResource(R.string.result_title, result.departure), style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.result_title, copy.dateTime(result.departure)), style = MaterialTheme.typography.titleMedium)
             result.travel?.let { Text(stringResource(R.string.result_timed, it)) }
             if (!metrics.estimate) {
                 Text(
@@ -979,6 +1036,120 @@ fun ProvenanceBlock(provenance: List<String>) {
 }
 
 /**
+ * A time is either the common `Now` choice or a local date and time selected
+ * in Material's clock. Saving the selection at the model seam keeps display
+ * formatting separate from the timestamp the binding receives.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DepartureTimeField(
+    label: Int,
+    choice: DepartureTime,
+    answerTime: Instant,
+    zone: ZoneId,
+    onChoice: (DepartureTime) -> Unit,
+    onRefreshTime: () -> Unit,
+    onPickerVisibilityChanged: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val copy = rememberCopy()
+    val today = LocalDateTime.ofInstant(answerTime, zone).toLocalDate()
+    val selected = choice.resolvedLocalDateTime(answerTime, zone)
+    val formatted = if (choice == DepartureTime.Now) {
+        stringResource(R.string.time_now)
+    } else {
+        stringResource(
+            if (selected.toLocalDate() == today) R.string.time_selected_today else R.string.time_selected_tomorrow,
+            copy.time(selected, zone),
+        )
+    }
+    var pickerOpen by remember { mutableStateOf(false) }
+
+    Column(modifier) {
+        Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
+        OutlinedButton(
+            onClick = {
+                onRefreshTime()
+                onPickerVisibilityChanged(true)
+                pickerOpen = true
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(stringResource(R.string.time_choice, stringResource(label), formatted))
+        }
+    }
+
+    if (pickerOpen) {
+        val pickerToday = today
+        var tomorrow by remember(choice, today) {
+            mutableStateOf(selected.toLocalDate().isAfter(today))
+        }
+        var keyboardInput by remember(choice) { mutableStateOf(false) }
+        val timePicker = rememberTimePickerState(
+            initialHour = selected.hour,
+            initialMinute = selected.minute,
+            is24Hour = DateFormat.is24HourFormat(context),
+        )
+        AlertDialog(
+            onDismissRequest = {
+                pickerOpen = false
+                onPickerVisibilityChanged(false)
+            },
+            title = { Text(stringResource(R.string.time_picker_title, stringResource(label))) },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(stringResource(R.string.time_picker_day), style = MaterialTheme.typography.labelLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !tomorrow,
+                            onClick = { tomorrow = false },
+                            label = { Text(stringResource(R.string.time_today)) },
+                        )
+                        FilterChip(
+                            selected = tomorrow,
+                            onClick = { tomorrow = true },
+                            label = { Text(stringResource(R.string.time_tomorrow)) },
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !keyboardInput,
+                            onClick = { keyboardInput = false },
+                            label = { Text(stringResource(R.string.time_mode_clock)) },
+                        )
+                        FilterChip(
+                            selected = keyboardInput,
+                            onClick = { keyboardInput = true },
+                            label = { Text(stringResource(R.string.time_mode_keyboard)) },
+                        )
+                    }
+                    if (keyboardInput) TimeInput(state = timePicker) else TimePicker(state = timePicker)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val date = pickerToday.plusDays(if (tomorrow) 1 else 0)
+                    onChoice(DepartureTime.Picked(LocalDateTime.of(date, LocalTime.of(timePicker.hour, timePicker.minute))))
+                    pickerOpen = false
+                    onPickerVisibilityChanged(false)
+                }) {
+                    Text(stringResource(R.string.time_picker_set))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pickerOpen = false
+                    onPickerVisibilityChanged(false)
+                }) {
+                    Text(stringResource(R.string.time_picker_cancel))
+                }
+            },
+        )
+    }
+}
+
+/**
  * The window: the two instants the traveler is willing to leave between and
  * the interval to weigh within them. Both endpoints are always answered for,
  * whether or not the spacing lands on the later one, so a window never
@@ -987,46 +1158,67 @@ fun ProvenanceBlock(provenance: List<String>) {
 @Composable
 fun WindowCard(
     state: UiState,
-    onEarliest: (String) -> Unit,
-    onLatest: (String) -> Unit,
+    answerTime: Instant,
+    zone: ZoneId,
+    onEarliest: (DepartureTime) -> Unit,
+    onLatest: (DepartureTime) -> Unit,
     onSpacing: (Int) -> Unit,
+    onSpacingText: (String) -> Unit,
     onCompare: () -> Unit,
+    onRefreshTime: () -> Unit,
+    onPickerVisibilityChanged: (Boolean) -> Unit,
 ) {
     val copy = rememberCopy()
+    val enteredSpacingSeconds = parseSpacingSeconds(state.spacingText)
+    val validSpacing = enteredSpacingSeconds != null
     Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(stringResource(R.string.window_title), style = MaterialTheme.typography.titleMedium)
-            OutlinedTextField(
-                value = state.earliest,
-                onValueChange = onEarliest,
-                label = { Text(stringResource(R.string.window_earliest_label)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+            DepartureTimeField(
+                label = R.string.window_earliest_label,
+                choice = state.earliest,
+                answerTime = answerTime,
+                zone = zone,
+                onChoice = onEarliest,
+                onRefreshTime = onRefreshTime,
+                onPickerVisibilityChanged = onPickerVisibilityChanged,
             )
-            OutlinedTextField(
-                value = state.latest,
-                onValueChange = onLatest,
-                label = { Text(stringResource(R.string.window_latest_label)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+            DepartureTimeField(
+                label = R.string.window_latest_label,
+                choice = state.latest,
+                answerTime = answerTime,
+                zone = zone,
+                onChoice = onLatest,
+                onRefreshTime = onRefreshTime,
+                onPickerVisibilityChanged = onPickerVisibilityChanged,
             )
+            Text(stringResource(R.string.spacing_quick_picks), style = MaterialTheme.typography.labelLarge)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf(5, 10, 15, 30).forEach { minutes ->
+                    val seconds = minutes * 60L
+                    FilterChip(
+                        selected = state.spacingSeconds == seconds && enteredSpacingSeconds == seconds,
+                        onClick = { onSpacing(minutes) },
+                        label = { Text(stringResource(R.string.dur_minutes, minutes.toString())) },
+                    )
+                }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.window_every))
                 OutlinedTextField(
-                    value = state.spacingMinutes.toString(),
-                    onValueChange = { it.toIntOrNull()?.let(onSpacing) },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.width(80.dp),
+                    value = state.spacingText,
+                    onValueChange = onSpacingText,
+                    isError = !validSpacing,
+                    supportingText = if (validSpacing) null else {
+                        { Text(stringResource(R.string.spacing_invalid)) }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.width(100.dp),
                     singleLine = true,
                 )
                 Text(stringResource(R.string.window_min_both))
             }
-            // Departures are weighed at the spacing chosen here, whatever
-            // the coarser forecasts answer in: the limitation of the
-            // hourly model belongs beside the choice of a 5-minute spacing,
-            // not only in the answer it may later produce (issue #50
-            // criterion 4).
-            copy.coarseAnsweredNote(state.snapshot, state.spacingMinutes.toLong())?.let {
+            copy.coarseAnsweredNote(state.snapshot, state.spacingSeconds)?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall)
             }
             SectionError(ErrorAt.Window, state)
@@ -1034,7 +1226,9 @@ fun WindowCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Button(onClick = onCompare) { Text(stringResource(R.string.window_compare)) }
+                Button(onClick = onCompare, enabled = validSpacing) {
+                    Text(stringResource(R.string.window_compare))
+                }
                 WorkingIndicator(state.comparing)
             }
         }
@@ -1102,7 +1296,7 @@ fun ComparisonCard(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            copy.candidateLine(candidate),
+                            copy.candidateLine(candidate, includeSeconds = comparison.spacingSeconds % 60L != 0L),
                             fontWeight = if (candidate.departure == recommendation?.departure) FontWeight.Bold else null,
                         )
                         if (error?.row == candidate.departure) Text(

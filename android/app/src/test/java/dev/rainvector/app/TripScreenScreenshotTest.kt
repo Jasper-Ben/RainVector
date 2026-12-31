@@ -10,6 +10,9 @@ import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.runtime.LaunchedEffect
@@ -18,6 +21,8 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -31,7 +36,11 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.time.Clock
 import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
 import org.junit.Assert.assertEquals
 import java.time.temporal.ChronoUnit
 import kotlin.io.path.createTempDirectory
@@ -78,6 +87,15 @@ class TripScreenScreenshotTest {
     val compose = createAndroidComposeRule<ComponentActivity>()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private class MutableClock(
+        var current: Instant,
+        private val clockZone: ZoneId,
+    ) : Clock() {
+        override fun getZone(): ZoneId = clockZone
+        override fun withZone(zone: ZoneId): Clock = MutableClock(current, zone)
+        override fun instant(): Instant = current
+    }
 
     @After
     fun tearDown() {
@@ -211,6 +229,110 @@ class TripScreenScreenshotTest {
         model.imported("gpx".toByteArray(), model.importStarted())
         model.selectSegment(1)
         compose.waitForIdle()
+        fun enterPickerTime(hour: Int, minute: Int) {
+            val fieldsBeforeKeyboard = compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().size
+            compose.onNodeWithText(text(R.string.time_mode_keyboard)).performClick()
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            compose.onNodeWithText(text(R.string.time_mode_keyboard)).assertIsSelected()
+            val fields = compose.onAllNodes(hasSetTextAction())
+            assertTrue(
+                "keyboard mode exposes editable time fields",
+                fields.fetchSemanticsNodes().size >= fieldsBeforeKeyboard + 2,
+            )
+            fields[fieldsBeforeKeyboard].performTextClearance()
+            fields[fieldsBeforeKeyboard].performTextInput(hour.toString())
+            fields[fieldsBeforeKeyboard + 1].performTextClearance()
+            fields[fieldsBeforeKeyboard + 1].performTextInput(minute.toString())
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+        }
+
+        val departureChoice = text(
+            R.string.time_choice,
+            text(R.string.departure_label),
+            text(R.string.time_now),
+        )
+        val departurePicker = compose.onNodeWithText(departureChoice).performScrollTo().assertIsDisplayed()
+        compose.mainClock.autoAdvance = false
+        departurePicker.performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.time_today)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.time_tomorrow)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.time_mode_clock)).assertIsSelected()
+        enterPickerTime(6, 15)
+        compose.onNodeWithText(text(R.string.time_tomorrow)).performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.time_picker_set)).performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.onNode(hasText("Departure: Tomorrow at", substring = true)).assertIsDisplayed()
+        val departureTime = (model.state.value.departure as DepartureTime.Picked).localDateTime.toLocalTime()
+        assertEquals(6, departureTime.hour % 12)
+        assertEquals(15, departureTime.minute)
+
+        val earliestChoice = text(
+            R.string.time_choice,
+            text(R.string.window_earliest_label),
+            text(R.string.time_now),
+        )
+        compose.mainClock.autoAdvance = true
+        val earliestPicker = compose.onNodeWithText(earliestChoice).performScrollTo().assertIsDisplayed()
+        compose.mainClock.autoAdvance = false
+        earliestPicker.performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        enterPickerTime(7, 10)
+        compose.onNodeWithText(text(R.string.time_today)).performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.time_picker_set)).performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        val earliestTime = (model.state.value.earliest as DepartureTime.Picked).localDateTime.toLocalTime()
+        assertEquals(7, earliestTime.hour % 12)
+        assertEquals(10, earliestTime.minute)
+
+        val latestChoice = text(
+            R.string.time_choice,
+            text(R.string.window_latest_label),
+            text(R.string.time_now),
+        )
+        compose.mainClock.autoAdvance = true
+        val latestPicker = compose.onNodeWithText(latestChoice).performScrollTo().assertIsDisplayed()
+        compose.mainClock.autoAdvance = false
+        latestPicker.performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        enterPickerTime(7, 20)
+        compose.onNodeWithText(text(R.string.time_tomorrow)).performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.time_picker_set)).performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        val latestTime = (model.state.value.latest as DepartureTime.Picked).localDateTime.toLocalTime()
+        assertEquals(7, latestTime.hour % 12)
+        assertEquals(20, latestTime.minute)
+
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText(text(R.string.spacing_quick_picks)).performScrollTo().assertIsDisplayed()
+        val spacingField = compose.onNode(hasText("5") and hasSetTextAction())
+        spacingField.performScrollTo()
+        compose.mainClock.autoAdvance = false
+        spacingField.performTextClearance()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.onAllNodes(hasText("") and hasSetTextAction())[1].performTextInput("1.5")
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.onNode(hasText("1.5") and hasSetTextAction()).assertTextEquals("1.5")
+        assertEquals("1.5", model.state.value.spacingText)
+        assertEquals(90L, model.state.value.spacingSeconds)
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText("RFC 3339").assertDoesNotExist()
         compose.onNodeWithText(text(R.string.route_timing)).performScrollTo().assertExists()
         compose.onNodeWithText(text(R.string.window_title)).performScrollTo().assertExists()
         compose.onNodeWithText(text(R.string.window_compare)).assertExists()
@@ -224,6 +346,87 @@ class TripScreenScreenshotTest {
         bitmap.recycle()
         assertTrue("the harness wrote no picture to $picture", picture.isFile && picture.length() > 0)
         println("screenshot: ${picture.absolutePath}")
+    }
+
+    @Test
+    fun `a today choice changes to tomorrow while the screen stays open`() {
+        val fake = TripViewModelTest.Fake()
+        val zone = ZoneId.of("UTC")
+        val clock = MutableClock(Instant.parse("2032-12-13T06:00:30Z"), zone)
+        val dirs = createTempDirectory("rainvector-time-rollover").toFile()
+        val model = TripViewModel(
+            backend = fake,
+            gate = TripViewModelTest.Gate(hostedConfirmed = true),
+            secrets = TripViewModelTest.Secrets(),
+            weatherDir = File(dirs, "weather").also { it.mkdirs() }.absolutePath,
+            routesDir = File(dirs, "routes").also { it.mkdirs() }.absolutePath,
+            scope = scope,
+            io = Dispatchers.Unconfined,
+            clock = clock,
+            zone = zone,
+        )
+        model.imported("gpx".toByteArray(), model.importStarted())
+        model.selectSegment(1)
+        model.setDeparture(DepartureTime.Picked(LocalDateTime.of(2032, 12, 13, 6, 1)))
+
+        compose.setContent { RainVectorApp(model) { } }
+        compose.waitForIdle()
+        compose.onNode(hasText("Departure: Today at", substring = true)).performScrollTo().assertIsDisplayed()
+        compose.mainClock.autoAdvance = false
+
+        clock.current = Instant.parse("2032-12-13T06:01:01Z")
+        compose.mainClock.advanceTimeBy(30_000L)
+        compose.waitForIdle()
+        compose.onNode(hasText("Departure: Tomorrow at", substring = true)).assertIsDisplayed()
+        dirs.deleteRecursively()
+    }
+
+    @Test
+    fun `the first picker updates Tomorrow across midnight while open`() {
+        val fake = TripViewModelTest.Fake()
+        val zone = ZoneId.of("UTC")
+        val clock = MutableClock(Instant.parse("2032-12-13T23:59:30Z"), zone)
+        val dirs = createTempDirectory("rainvector-first-picker-rollover").toFile()
+        val model = TripViewModel(
+            backend = fake,
+            gate = TripViewModelTest.Gate(hostedConfirmed = true),
+            secrets = TripViewModelTest.Secrets(),
+            weatherDir = File(dirs, "weather").also { it.mkdirs() }.absolutePath,
+            routesDir = File(dirs, "routes").also { it.mkdirs() }.absolutePath,
+            scope = scope,
+            io = Dispatchers.Unconfined,
+            clock = clock,
+            zone = zone,
+        )
+        model.imported("gpx".toByteArray(), model.importStarted())
+        model.selectSegment(1)
+        compose.setContent { RainVectorApp(model) { } }
+        compose.waitForIdle()
+
+        val departureChoice = compose.activity.getString(
+            R.string.time_choice,
+            compose.activity.getString(R.string.departure_label),
+            compose.activity.getString(R.string.time_now),
+        )
+        val departurePicker = compose.onNodeWithText(departureChoice).performScrollTo().assertIsDisplayed()
+        compose.mainClock.autoAdvance = false
+        departurePicker.performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        clock.current = Instant.parse("2032-12-14T00:00:30Z")
+        compose.mainClock.advanceTimeBy(30_000L)
+        compose.waitForIdle()
+
+        compose.onNodeWithText(compose.activity.getString(R.string.time_tomorrow)).performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.onNodeWithText(compose.activity.getString(R.string.time_picker_set)).performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+
+        val picked = model.state.value.departure as DepartureTime.Picked
+        assertEquals(LocalDate.of(2032, 12, 15), picked.localDateTime.toLocalDate())
+        dirs.deleteRecursively()
     }
 
     // The traveler's own dark, chosen over a light device: the screen the

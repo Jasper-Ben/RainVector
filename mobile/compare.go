@@ -98,7 +98,8 @@ func CompareDepartures(request string) (string, error) {
 		// depend on whether a snapshot happens to be installed: a request
 		// nobody would rank is refused the same way with an empty cache as
 		// with a full one, not answered as "nothing installed".
-		if *req.SpacingSeconds <= 0 {
+		const maxSpacingSeconds = int64((1<<63 - 1) / int64(time.Second))
+		if *req.SpacingSeconds <= 0 || *req.SpacingSeconds > maxSpacingSeconds {
 			return "", fmt.Errorf("spacingSeconds %d is not a duration", *req.SpacingSeconds)
 		}
 		spacing = time.Duration(*req.SpacingSeconds) * time.Second

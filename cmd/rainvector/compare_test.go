@@ -289,6 +289,23 @@ func TestCompareMakesNoWeatherRequest(t *testing.T) {
 	}
 }
 
+func TestCompareAcceptsPositiveSubminuteSpacing(t *testing.T) {
+	var stdout bytes.Buffer
+	if err := run(compare(t, compareFlags{
+		earliest: "2026-12-13T06:00:00Z",
+		latest:   "2026-12-13T06:02:00Z",
+		spacing:  "30s",
+		now:      "2026-12-13T06:00:00Z",
+	}), &stdout); err != nil {
+		t.Fatalf("compare: %v\n%s", err, stdout.String())
+	}
+	for _, want := range []string{"spacing=30s", "candidates=5"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("comparison output omits %q:\n%s", want, stdout.String())
+		}
+	}
+}
+
 // TestCompareRefusesWindowsItWillNotGuessAt: an impossible or oversized
 // window is an error that names the fix, never a shorter candidate list, a
 // coarser spacing, or a silently narrower window.
@@ -296,7 +313,8 @@ func TestCompareRefusesWindowsItWillNotGuessAt(t *testing.T) {
 	cases := [][]string{
 		{"--earliest", "2026-12-13T08:00:00Z", "--latest", "2026-12-13T06:00:00Z"},
 		{"--earliest", "half past six", "--latest", "2026-12-13T06:30:00Z"},
-		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T06:30:00Z", "--spacing", "30s"},
+		{"--earliest", "1970-01-01T00:00:00Z", "--latest", "2262-04-11T23:47:16.854775807Z", "--spacing", "1ns"},
+		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T06:30:00Z", "--spacing", "0s"},
 		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-14T06:00:00Z", "--spacing", "1m"},
 		{"--earliest", "2026-12-13T06:00:00Z", "--latest", "2026-12-13T06:30:00Z", "--stale-after", "-5m"},
 	}

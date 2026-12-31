@@ -10,8 +10,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"github.com/Jasper-Ben/RainVector/mobile"
 	"go/parser"
 	"go/token"
 	"math/big"
@@ -83,6 +85,96 @@ type certificateAuthority struct {
 	certificate tls.Certificate
 	file        string
 	directory   string
+}
+
+func TestPickedDepartureMatchesMobileBinding(t *testing.T) {
+	answerTime := "2026-12-13T06:00:00Z"
+	departure := "2026-12-13T06:01:00Z"
+	cache := servePublished(t, t.TempDir(), publication{
+		payload: payloadOfPair(t, "RAD_NL25_RAC_FM_202612130600.h5", "RAD_NL25_RAC_RT_202612130600.h5"),
+		at:      time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC),
+	})
+	dir := t.TempDir()
+
+	refreshRequest, err := json.Marshal(map[string]string{"base": cache.address(), "dir": dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := mobile.RefreshFromCache(string(refreshRequest))
+	if err != nil {
+		t.Fatalf("mobile refresh: %v", err)
+	}
+	var refreshAnswer struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(refreshed), &refreshAnswer); err != nil {
+		t.Fatalf("decode mobile refresh: %v", err)
+	}
+	if refreshAnswer.Status != "ok" {
+		t.Fatalf("mobile refresh status = %q, want ok: %s", refreshAnswer.Status, refreshed)
+	}
+
+	gpxPath := writeStraightGPX(t)
+	gpx, err := os.ReadFile(gpxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timedRoute, err := mobile.BuildTimedRoute(gpx, 1, 15, false)
+	if err != nil {
+		t.Fatalf("mobile route timing: %v", err)
+	}
+	evaluationRequest, err := json.Marshal(struct {
+		TimedRoute json.RawMessage `json:"timedRoute"`
+		Dir        string          `json:"dir"`
+		Base       string          `json:"base"`
+		Departure  string          `json:"departure"`
+		Now        string          `json:"now"`
+	}{
+		TimedRoute: json.RawMessage(timedRoute),
+		Dir:        dir,
+		Base:       cache.address(),
+		Departure:  departure,
+		Now:        answerTime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindingOutput, err := mobile.EvaluateTrip(string(evaluationRequest))
+	if err != nil {
+		t.Fatalf("mobile evaluation: %v", err)
+	}
+	var answer map[string]any
+	if err := json.Unmarshal([]byte(bindingOutput), &answer); err != nil {
+		t.Fatalf("decode mobile evaluation: %v", err)
+	}
+
+	var cliOutput bytes.Buffer
+	if err := run([]string{
+		"trip",
+		"--gpx", gpxPath,
+		"--speed", "15",
+		"--depart", departure,
+		"--now", answerTime,
+		"--dir", dir,
+	}, &cliOutput); err != nil {
+		t.Fatalf("CLI trip: %v\n%s", err, cliOutput.String())
+	}
+	rain, hasRain := answer["rainMM"].(float64)
+	peak, hasPeak := answer["peakMMPerHour"].(float64)
+	if !hasRain || !hasPeak || answer["complete"] != true {
+		t.Fatalf("binding did not produce the worked estimate: %v", answer)
+	}
+	for _, want := range []string{
+		"departure=" + departure,
+		fmt.Sprintf("rain=%.2fmm", rain),
+		fmt.Sprintf("peak=%.1fmm/h", peak),
+		"coverage=100.0%",
+		"complete",
+	} {
+		if !strings.Contains(cliOutput.String(), want) {
+			t.Errorf("CLI answer does not match binding field %q:\n%s", want, cliOutput.String())
+		}
+	}
 }
 
 func newCertificateAuthority() (*certificateAuthority, error) {

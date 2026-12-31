@@ -9,6 +9,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.time.Clock
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.util.TimeZone
 
     // One comparison as the binding states it: two wholly covered
 // candidates, one whose trip outlived the forecast, one the forecast
@@ -218,11 +223,15 @@ class TripViewModelTest {
         fake: Fake,
         gate: Gate,
         secrets: Secrets = Secrets(),
+        clock: Clock = Clock.systemDefaultZone(),
+        zone: ZoneId? = ZoneId.systemDefault(),
         body: suspend kotlinx.coroutines.test.TestScope.(TripViewModel, Fake) -> Unit,
     ) {
         val dispatcher = StandardTestDispatcher()
         runTest(dispatcher) {
-            val model = TripViewModel(fake, gate, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher)
+            val model = TripViewModel(
+                fake, gate, secrets, "/data/weather", "/data/routes", backgroundScope, dispatcher, clock, zone,
+            )
             runCurrent()
             body(model, fake)
         }
@@ -554,13 +563,183 @@ class TripViewModelTest {
         }
     }
 
+    private fun picked(timestamp: String): DepartureTime.Picked =
+        DepartureTime.Picked(Instant.parse(timestamp).atZone(ZoneId.systemDefault()).toLocalDateTime())
+
     /** Import, choose the segment and name a window, in that order. */
     private suspend fun kotlinx.coroutines.test.TestScope.withWindow(model: TripViewModel) {
         model.imported("gpx".toByteArray(), model.importStarted())
         runCurrent()
         model.selectSegment(1)
-        model.setEarliest("2026-12-13T06:00:00Z")
-        model.setLatest("2026-12-13T06:20:00Z")
+        model.setEarliest(picked("2032-12-13T06:00:00Z"))
+        model.setLatest(picked("2032-12-13T06:20:00Z"))
+    }
+
+    @Test
+    fun `picker selection reaches binding as an independently known instant`() {
+        val fake = Fake()
+        val zone = ZoneId.of("UTC")
+        val clock = Clock.fixed(Instant.parse("2026-12-13T06:00:00Z"), zone)
+        viewModel(fake, Gate(), clock = clock, zone = zone) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.setDeparture(DepartureTime.Picked(LocalDateTime.of(2026, 12, 13, 6, 1)))
+            model.evaluate()
+            runCurrent()
+
+            val request = JSONObject(fake.calls.last { it.startsWith("evaluate(") }
+                .removePrefix("evaluate(").removeSuffix(")"))
+            assertEquals("2026-12-13T06:01:00Z", request.getString("departure"))
+            assertEquals("2026-12-13T06:00:00Z", request.getString("now"))
+        }
+    }
+
+    @Test
+    fun `a passed picked time reaches the binding as tomorrow at the same answer time`() {
+        val fake = Fake()
+        val zone = ZoneId.of("UTC")
+        val clock = Clock.fixed(Instant.parse("2032-12-13T06:00:01Z"), zone)
+        viewModel(fake, Gate(), clock = clock, zone = zone) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.setDeparture(DepartureTime.Picked(LocalDateTime.of(2032, 12, 13, 6, 0)))
+            model.evaluate()
+            runCurrent()
+
+            val request = JSONObject(fake.calls.last { it.startsWith("evaluate(") }
+                .removePrefix("evaluate(").removeSuffix(")"))
+            assertEquals("2032-12-14T06:00:00Z", request.getString("departure"))
+            assertEquals("2032-12-13T06:00:01Z", request.getString("now"))
+        }
+    }
+
+    @Test
+    fun `a repeated wall time in the second overlap hour picks its future occurrence`() {
+        val fake = Fake()
+        val zone = ZoneId.of("Europe/Amsterdam")
+        val clock = Clock.fixed(Instant.parse("2026-10-25T01:10:00Z"), zone)
+        viewModel(fake, Gate(), clock = clock, zone = zone) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.setDeparture(DepartureTime.Picked(LocalDateTime.of(2026, 10, 25, 2, 15)))
+            model.evaluate()
+            runCurrent()
+
+            val request = JSONObject(fake.calls.last { it.startsWith("evaluate(") }
+                .removePrefix("evaluate(").removeSuffix(")"))
+            assertEquals("2026-10-25T01:15:00Z", request.getString("departure"))
+        }
+    }
+
+    @Test
+    fun `picked times follow the current device zone`() {
+        val originalZone = TimeZone.getDefault()
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Europe/Amsterdam"))
+            val fake = Fake()
+            val clock = Clock.fixed(Instant.parse("2026-10-25T01:10:00Z"), ZoneId.of("UTC"))
+            viewModel(fake, Gate(), clock = clock, zone = null) { model, _ ->
+                model.imported("gpx".toByteArray(), model.importStarted())
+                runCurrent()
+                model.selectSegment(1)
+                model.setDeparture(DepartureTime.Picked(LocalDateTime.of(2026, 10, 25, 2, 15)))
+                model.evaluate()
+                runCurrent()
+                var request = JSONObject(fake.calls.last { it.startsWith("evaluate(") }
+                    .removePrefix("evaluate(").removeSuffix(")"))
+                assertEquals("2026-10-25T01:15:00Z", request.getString("departure"))
+
+                TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+                model.evaluate()
+                runCurrent()
+                request = JSONObject(fake.calls.last { it.startsWith("evaluate(") }
+                    .removePrefix("evaluate(").removeSuffix(")"))
+                assertEquals("2026-10-25T02:15:00Z", request.getString("departure"))
+            }
+        } finally {
+            TimeZone.setDefault(originalZone)
+        }
+    }
+
+    @Test
+    fun `time fields start at now until a picker choice is made`() {
+        viewModel(Fake(), Gate()) { model, _ ->
+            assertEquals(DepartureTime.Now, model.state.value.departure)
+            assertEquals(DepartureTime.Now, model.state.value.earliest)
+            assertEquals(DepartureTime.Now, model.state.value.latest)
+        }
+    }
+
+    @Test
+    fun `spacing keeps cleared text and accepts positive decimal minutes`() {
+        viewModel(Fake(), Gate()) { model, _ ->
+            model.setSpacingText("")
+            assertEquals("", model.state.value.spacingText)
+            assertEquals(300L, model.state.value.spacingSeconds)
+
+            model.setSpacingText("1.5")
+            assertEquals("1.5", model.state.value.spacingText)
+            assertEquals(90L, model.state.value.spacingSeconds)
+
+            model.setSpacingText("0.001")
+            assertEquals(1L, model.state.value.spacingSeconds)
+
+            model.setSpacingText("0.5")
+            assertEquals(30L, model.state.value.spacingSeconds)
+
+            model.setSpacingText("153722867.3")
+            assertEquals("153722867.3", model.state.value.spacingText)
+            assertEquals(30L, model.state.value.spacingSeconds)
+
+            model.setSpacingText("1E+1000000")
+            assertEquals("1E+1000000", model.state.value.spacingText)
+            assertEquals(30L, model.state.value.spacingSeconds)
+
+            model.setSpacingText("1E-1000000")
+            assertEquals("1E-1000000", model.state.value.spacingText)
+            assertEquals(1L, model.state.value.spacingSeconds)
+
+            model.setSpacingText("0")
+            assertEquals("0", model.state.value.spacingText)
+            assertEquals(1L, model.state.value.spacingSeconds)
+
+            model.setSpacing(10)
+            assertEquals("10", model.state.value.spacingText)
+            assertEquals(600L, model.state.value.spacingSeconds)
+        }
+    }
+
+    @Test
+    fun `decimal spacing reaches the comparison binding as exact seconds`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.setSpacingText("1.5")
+            model.compare()
+            runCurrent()
+
+            val request = JSONObject(fake.calls.last { it.startsWith("compare(") }
+                .removePrefix("compare(").removeSuffix(")"))
+            assertEquals(90L, request.getLong("spacingSeconds"))
+        }
+    }
+
+    @Test
+    fun `a reversed picked window is refused without sending timestamps to an error`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            model.setEarliest(picked("2032-12-13T06:20:00Z"))
+            model.setLatest(picked("2032-12-13T06:00:00Z"))
+            model.compare()
+            runCurrent()
+
+            assertTrue(fake.calls.none { it.startsWith("compare(") })
+            assertEquals(R.string.err_window_order, model.state.value.error?.key)
+        }
     }
 
     @Test
@@ -574,7 +753,7 @@ class TripViewModelTest {
             val asked = fake.calls.filter { it.startsWith("compare") }
             assertEquals(1, asked.size)
             assertTrue("both endpoints must reach the comparison",
-                asked[0].contains("2026-12-13T06:00:00Z") && asked[0].contains("2026-12-13T06:20:00Z"))
+                asked[0].contains("2032-12-13T06:00:00Z") && asked[0].contains("2032-12-13T06:20:00Z"))
             assertTrue("the spacing the traveler named must be the spacing asked for",
                 asked[0].contains("\"spacingSeconds\":900"))
             assertTrue("a comparison names the selected source it reads", asked[0].contains("base"))
@@ -670,7 +849,7 @@ class TripViewModelTest {
             withWindow(model)
             model.compare()
             // The traveler edits the window while the call is in flight.
-            model.setLatest("2026-12-13T07:00:00Z")
+            model.setLatest(picked("2032-12-13T07:00:00Z"))
             runCurrent()
             assertNull("an answer for the window that was replaced must not appear",
                 model.state.value.comparison)
@@ -1457,7 +1636,8 @@ class TripViewModelTest {
         withWindow(model)
         runCurrent()
         model.setSpacing(7)
-        model.setDeparture("2026-12-13T06:00:00Z")
+        val departure = picked("2032-12-13T06:00:00Z")
+        model.setDeparture(departure)
         model.compare()
         runCurrent()
         assertNotNull(model.state.value.comparison)
@@ -1470,8 +1650,8 @@ class TripViewModelTest {
         val again = recreated.get(TripViewModel::class.java)
         assertSame(model, again)
         assertNotNull("the compared window survives the re-obtain", again.state.value.comparison)
-        assertEquals(7, again.state.value.spacingMinutes)
-        assertEquals("2026-12-13T06:00:00Z", again.state.value.departure)
+        assertEquals(420L, again.state.value.spacingSeconds)
+        assertEquals(departure, again.state.value.departure)
         assertEquals(1, again.state.value.selectedSegment)
         assertNotNull("the imported bytes ride along", again.state.value.gpxBytes)
             assertFalse(

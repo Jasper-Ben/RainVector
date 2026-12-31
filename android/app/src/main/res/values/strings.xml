@@ -111,9 +111,10 @@ locale, so no sentence depends on the device's ambient one.
     <string name="saved_privacy">Saving, opening and deleting contact nothing: they read and write this device\'s own store, excluded from cloud backup.</string>
 
     <!-- The trip panel: one departure, one answer -->
-    <string name="departure_label">Departure (RFC 3339, blank = now)</string>
+    <string name="departure_label">Departure</string>
     <string name="evaluate_button">Evaluate trip</string>
     <string name="result_title">Trip at %1$s</string>
+    <string name="date_time">%1$s at %2$s</string>
     <string name="result_timed">Timed by %1$s</string>
     <string name="result_no_estimate">No estimate</string>
     <string name="result_no_estimate_default">the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride</string>
@@ -141,8 +142,22 @@ locale, so no sentence depends on the device's ambient one.
 
     <!-- The departure window -->
     <string name="window_title">Departure window</string>
-    <string name="window_earliest_label">Earliest (RFC 3339, blank = now)</string>
-    <string name="window_latest_label">Latest (RFC 3339, blank = now)</string>
+    <string name="window_earliest_label">Earliest</string>
+    <string name="window_latest_label">Latest</string>
+    <string name="time_now">Now</string>
+    <string name="time_today">Today</string>
+    <string name="time_tomorrow">Tomorrow</string>
+    <string name="time_selected_today">Today at %1$s</string>
+    <string name="time_selected_tomorrow">Tomorrow at %1$s</string>
+    <string name="time_choice">%1$s: %2$s</string>
+    <string name="time_picker_title">Choose %1$s</string>
+    <string name="time_picker_day">Choose a day</string>
+    <string name="time_mode_clock">Clock</string>
+    <string name="time_mode_keyboard">Keyboard</string>
+    <string name="time_picker_set">Set time</string>
+    <string name="time_picker_cancel">Cancel</string>
+    <string name="spacing_quick_picks">Quick spacing</string>
+    <string name="spacing_invalid">Enter a positive number of minutes.</string>
     <string name="window_every">Every</string>
     <string name="window_min_both">min — both ends included</string>
     <string name="window_compare">Compare departures</string>
@@ -222,6 +237,7 @@ locale, so no sentence depends on the device's ambient one.
     <string name="err_save_is_hosted">That address is the RainVector hosted cache. Choose “Use the RainVector cache” instead of saving it.</string>
     <string name="err_save_is_knmi">@string/conn_knmi_guard</string>
     <string name="err_comparison_replaced">That comparison was replaced. Compare the window again.</string>
+    <string name="err_window_order">Latest must be after earliest. Choose later times or change the window.</string>
     <string name="err_weather_changed">The weather changed while that departure was being read. Compare the window again.</string>
     <string name="err_import_first">Import a GPX and select one continuous segment first.</string>
     <string name="err_no_forecast">No forecast is installed yet. Use Refresh — nothing else contacts the weather source.</string>

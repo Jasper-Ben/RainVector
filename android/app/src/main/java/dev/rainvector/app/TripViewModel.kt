@@ -14,7 +14,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.text.DecimalFormatSymbols
+import java.time.Clock
 import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
 
 
 /**
@@ -65,6 +72,60 @@ data class RefreshOutcome(
 sealed class WeatherSource(val base: String) {
     data class Hosted(val address: String) : WeatherSource(address)
     data class SelfHosted(val address: String) : WeatherSource(address)
+}
+/**
+ * A picker choice stays a local date and clock time until the binding
+ * boundary. `Now` is resolved once against the answer time; a picked moment
+ * already passed rolls to the same clock time tomorrow.
+ */
+sealed interface DepartureTime {
+    data object Now : DepartureTime
+    data class Picked(val localDateTime: LocalDateTime) : DepartureTime
+
+    fun resolvedLocalDateTime(answerTime: Instant, zone: ZoneId): LocalDateTime =
+        when (this) {
+            Now -> LocalDateTime.ofInstant(answerTime, zone)
+            is Picked -> resolvePickedDeparture(localDateTime, answerTime, zone).localDateTime
+        }
+
+    fun resolvedInstant(answerTime: Instant, zone: ZoneId): Instant =
+        when (this) {
+            Now -> answerTime
+            is Picked -> resolvePickedDeparture(localDateTime, answerTime, zone).instant
+        }
+
+    fun bindingTimestamp(answerTime: Instant, zone: ZoneId): String =
+        resolvedInstant(answerTime, zone).toString()
+}
+
+private data class ResolvedDeparture(val localDateTime: LocalDateTime, val instant: Instant)
+
+private fun resolvePickedDeparture(
+    picked: LocalDateTime,
+    answerTime: Instant,
+    zone: ZoneId,
+): ResolvedDeparture {
+    val today = answerTime.atZone(zone).toLocalDate()
+    val requestedDate = maxOf(picked.toLocalDate(), today)
+
+    fun candidates(date: LocalDate): List<ResolvedDeparture> {
+        val local = LocalDateTime.of(date, picked.toLocalTime())
+        val offsets = zone.rules.getValidOffsets(local)
+        return if (offsets.isEmpty()) {
+            val adjusted = local.atZone(zone)
+            listOf(ResolvedDeparture(adjusted.toLocalDateTime(), adjusted.toInstant()))
+        } else {
+            offsets.map { offset -> ResolvedDeparture(local, local.atOffset(offset).toInstant()) }
+        }
+    }
+
+    val requested = candidates(requestedDate)
+    val selected = if (requestedDate == today) {
+        requested.filter { it.instant.isAfter(answerTime) }.minByOrNull { it.instant }
+    } else {
+        requested.minByOrNull { it.instant }
+    }
+    return selected ?: candidates(today.plusDays(1)).minBy { it.instant }
 }
 
 /** The traveler's day-or-night choice (issue #43 criterion 6): the device's
@@ -184,13 +245,15 @@ data class UiState(
     val refresh: RefreshState = RefreshState.Idle,
     val result: TripResult? = null,
     val timedRoute: String? = null,
-    val departure: String = "",
-    // A departure window, named by its two endpoints and the interval between
-    // the candidates: blank endpoints mean the one instant the comparison is
-    // asked at, never the two clock readings a screen would otherwise take.
-    val earliest: String = "",
-    val latest: String = "",
-    val spacingMinutes: Int = 5,
+    val departure: DepartureTime = DepartureTime.Now,
+    // Both endpoints begin at the comparison's one answer time. A picked
+    // local date and clock time stays structured until the binding boundary.
+    val earliest: DepartureTime = DepartureTime.Now,
+    val latest: DepartureTime = DepartureTime.Now,
+    val spacingSeconds: Long = 300,
+    // Keep an unfinished numeric edit visible; spacingSeconds retains the
+    // last positive value until the traveler finishes a valid replacement.
+    val spacingText: String = "5",
     val comparison: Comparison? = null,
     // The last action that failed, stated by the section it failed in and
     // the sentence that names it (issue #42 criterion 6): the screen says
@@ -254,6 +317,26 @@ data class ScreenError(
  *  warning and by the timing that consumes it. */
 internal fun parseSpeed(raw: String): Double? =
     raw.toDoubleOrNull()?.takeIf { one -> one.isFinite() && one > 0.0 }
+
+private const val MAX_SPACING_SECONDS = Long.MAX_VALUE / 1_000_000_000L
+
+/**
+ * Parse minutes into the positive, whole-second interval the binding accepts.
+ * A fractional second rounds up so every positive value remains usable.
+ */
+internal fun parseSpacingSeconds(raw: String): Long? {
+    val decimal = DecimalFormatSymbols.getInstance().decimalSeparator
+    val normalized = if (decimal == '.') raw else raw.replace(decimal, '.')
+    val minutes = normalized.toBigDecimalOrNull()?.takeIf { it.signum() > 0 } ?: return null
+    return try {
+        val seconds = minutes.multiply(BigDecimal.valueOf(60))
+        if (seconds <= BigDecimal.ONE) return 1L
+        if (seconds > BigDecimal.valueOf(MAX_SPACING_SECONDS)) return null
+        seconds.setScale(0, RoundingMode.CEILING).longValueExact()
+    } catch (_: ArithmeticException) {
+        null
+    }
+}
 
 /** One kept route as the store states it: a name, a segment and a clock. */
 data class SavedRouteInfo(
@@ -465,11 +548,17 @@ class TripViewModel(
     private val routesDir: String,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     private val io: CoroutineDispatcher = Dispatchers.Default,
+    private val clock: Clock = Clock.systemDefaultZone(),
+    private val zone: ZoneId? = null,
 ) : ViewModel() {
 
     override fun onCleared() {
         scope.cancel()
     }
+
+    internal fun answerInstant(): Instant = clock.instant()
+
+    internal fun localZone(): ZoneId = zone ?: ZoneId.systemDefault()
 
     /**
      * One input change, counted, whatever the change was. Counting retires
@@ -654,26 +743,46 @@ class TripViewModel(
         mutate { it.copy(useRecorded = use, timingChosen = true, timedRoute = null).superseded() }
     }
 
-    fun setDeparture(at: String) {
-        // A result belongs to the departure it was evaluated for; editing
-        // the instant supersedes it like any other input.
-        mutate { it.copy(departure = at, result = null, evaluating = false) }
+    fun setDeparture(time: DepartureTime) {
+        mutate { it.copy(departure = time, result = null, evaluating = false) }
     }
 
-    fun setEarliest(at: String) {
-        mutate { it.copy(earliest = at, comparison = null, comparing = false) }
+    fun setEarliest(time: DepartureTime) {
+        mutate { it.copy(earliest = time, comparison = null, comparing = false) }
     }
 
-    fun setLatest(at: String) {
-        mutate { it.copy(latest = at, comparison = null, comparing = false) }
+    fun setLatest(time: DepartureTime) {
+        mutate { it.copy(latest = time, comparison = null, comparing = false) }
+    }
+
+    fun setSpacingText(raw: String) {
+        val seconds = parseSpacingSeconds(raw)
+        if (seconds == null) {
+            // An empty or unfinished number is still the field's value. It
+            // does not change the last valid spacing or lose the screen.
+            _state.update { it.copy(spacingText = raw) }
+        } else {
+            mutate {
+                it.copy(
+                    spacingText = raw,
+                    spacingSeconds = seconds,
+                    comparison = null,
+                    comparing = false,
+                )
+            }
+        }
     }
 
     fun setSpacing(minutes: Int) {
-        // One minute is as fine an interval as the forecast resolves, and the
-        // comparison would refuse anything under it: the field states the
-        // interval that will actually be asked for rather than one that would
-        // be turned into something else.
-        mutate { it.copy(spacingMinutes = minutes.coerceAtLeast(1), comparison = null, comparing = false) }
+        if (minutes <= 0) return
+        mutate {
+            it.copy(
+                spacingText = minutes.toString(),
+                spacingSeconds = minutes * 60L,
+                comparison = null,
+                comparing = false,
+            )
+        }
     }
 
     /** Confirming the hosted source is the only thing that makes a hosted
@@ -1288,7 +1397,11 @@ class TripViewModel(
             if (current.useRecorded) 0.0 else current.speedKMH, current.useRecorded,
         )
 
-    fun evaluate() = evaluateAt(_state.value.departure)
+    fun evaluate() {
+        val answerTime = clock.instant()
+        val departure = _state.value.departure.bindingTimestamp(answerTime, localZone())
+        evaluateAt(departure, answerTime.toString())
+    }
 
     /**
      * Ask one candidate row for the trip's own timeline. It is the same call
@@ -1317,7 +1430,11 @@ class TripViewModel(
      * the call also states the trip's stretches — which is why a trip panel's
      * own evaluation and a row's inspection are one function and not two.
      */
-    private fun evaluateAt(departure: String, fromComparison: Long? = null) {
+    private fun evaluateAt(
+        departure: String,
+        answerTime: String? = null,
+        fromComparison: Long? = null,
+    ) {
         val current = _state.value
         val bytes = current.gpxBytes
         if (bytes == null || current.selectedSegment < 1) {
@@ -1381,17 +1498,13 @@ class TripViewModel(
                     // answered from the new cache's weather or it says
                     // there is none (issue #17 criterion 3).
                     .put("base", registration.source.base)
-                    // Blank means now, resolved here: the binding takes only
-                    // instants, never words (mobile.EvaluateTrip).
-                    .put("departure", departure.ifBlank { Instant.now().toString() })
+                    // The departure and answer time travel together so the
+                    // Go evaluator ages the forecast against the exact
+                    // instant the picker was resolved at.
+                    .put("departure", departure)
+                    .put("now", answerTime ?: registration.comparison?.answerTime ?: clock.instant().toString())
                 if (fromComparison != null) {
                     request.put("timeline", true)
-                    // A row is answered at the instant its comparison was
-                    // answered, not at tapping time: the same snapshots age
-                    // between the list and the tap, and an older verdict
-                    // about which product was too old would greet the
-                    // traveler from a fresh clock (issue #50 criterion 5).
-                    registration.comparison?.answerTime?.let { request.put("now", it) }
                 }
                 val answer = JSONObject(backend.evaluateTrip(request.toString()))
                 if (!answer.optBoolean("installed", true)) {
@@ -1463,6 +1576,8 @@ class TripViewModel(
      * window cannot open a hairline between two readings of the clock.
      */
     fun compare() {
+        val answerTime = clock.instant()
+        val zone = localZone()
         val current = _state.value
         val bytes = current.gpxBytes
         if (bytes == null || current.selectedSegment < 1) {
@@ -1488,22 +1603,33 @@ class TripViewModel(
         val superseded = { state: UiState -> state.inputGeneration != mine || state.snapshotGeneration != weather }
         scope.launch(io) {
             try {
-                val now = Instant.now().toString()
                 val bytesForCall = registration.gpxBytes ?: return@launch
                 val timed = timedRoute(registration, bytesForCall)
+                val earliest = registration.earliest.resolvedInstant(answerTime, zone)
+                val latest = registration.latest.resolvedInstant(answerTime, zone)
+                if (latest.isBefore(earliest)) {
+                    _state.update {
+                        if (superseded(it)) it
+                        else it.copy(
+                            comparing = false,
+                            error = ScreenError(ErrorAt.Window, R.string.err_window_order),
+                        )
+                    }
+                    return@launch
+                }
                 val request = JSONObject()
                     .put("timedRoute", JSONObject(timed))
                     .put("dir", weatherDir)
                     .put("base", registration.source.base)
-                    .put("earliest", registration.earliest.ifBlank { now })
-                    .put("latest", registration.latest.ifBlank { now })
-                    .put("spacingSeconds", registration.spacingMinutes * 60L)
+                    .put("earliest", earliest.toString())
+                    .put("latest", latest.toString())
+                    .put("spacingSeconds", registration.spacingSeconds)
                     // The answer instant travels with the window: the rows
                     // a tap inspects later are re-answered at this very
                     // instant, and the ranking must be the one those verdicts
                     // were computed beside — not the binding's own reading of
                     // a clock a heartbeat later (issue #50 criterion 5).
-                    .put("now", now)
+                    .put("now", answerTime.toString())
                     .toString()
                 val answer = JSONObject(backend.compareDepartures(request))
                 if (!answer.optBoolean("installed", true)) {
@@ -1521,7 +1647,7 @@ class TripViewModel(
                     else it.copy(
                         comparison = comparisonOf(answer).copy(
                             stamp = stamps.incrementAndGet(),
-                            answerTime = now,
+                            answerTime = answerTime.toString(),
                         ),
                         timedRoute = timed,
                         comparing = false,

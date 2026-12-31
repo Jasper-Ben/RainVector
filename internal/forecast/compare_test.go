@@ -325,12 +325,21 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 			want: "precedes",
 		},
 		{
-			name:   "spacing finer than the forecast resolves",
+			name:   "no positive spacing",
 			window: forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(time.Hour)},
 			options: forecast.CompareOptions{
-				Options: forecast.Options{Now: reference}, Spacing: 30 * time.Second,
+				Options: forecast.Options{Now: reference}, Spacing: 0,
 			},
-			want: "spacing",
+			want: "positive",
+		},
+		{
+			name: "candidate count exceeds the limit at maximum duration span",
+			window: forecast.DepartureWindow{
+				Earliest: time.Unix(0, 0),
+				Latest:   time.Unix(0, 0).Add(time.Duration(1<<63 - 1)),
+			},
+			options: compareOptions(reference, time.Nanosecond),
+			want:    "over the 1000 limit",
 		},
 		{
 			name:   "no answer time",
@@ -386,6 +395,23 @@ func TestCompareRefusesWindowsItCannotAnswerHonestly(t *testing.T) {
 // same window under the limit rather than refuse again — and must not ask for
 // a departure lost for nothing, which is why the boundary below divides by the
 // limit exactly.
+func TestCompareAcceptsPositiveSubminuteSpacing(t *testing.T) {
+	reference := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	comparison, err := forecast.Compare(
+		context.Background(),
+		tenMinutesOnTheSpot(),
+		forecast.DepartureWindow{Earliest: reference, Latest: reference.Add(2 * time.Minute)},
+		steadyRate{rate: 0},
+		compareOptions(reference, 30*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("positive subminute spacing: %v", err)
+	}
+	if len(comparison.Candidates) != 5 {
+		t.Errorf("candidate count = %d, want five at 30-second spacing", len(comparison.Candidates))
+	}
+}
+
 func TestCompareRefusalNamesASpacingThatFits(t *testing.T) {
 	reference := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
 	cases := []struct {

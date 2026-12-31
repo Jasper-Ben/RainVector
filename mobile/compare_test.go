@@ -343,6 +343,18 @@ func TestCompareDeparturesAnswersTheSameTwice(t *testing.T) {
 	}
 }
 
+func TestCompareDeparturesAcceptsPositiveSubminuteSpacing(t *testing.T) {
+	dir := installFixture(t)
+	answer := compareOf(t, map[string]any{
+		"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-13T06:02:00Z",
+		"spacingSeconds": float64(30), "now": "2026-12-13T06:00:00Z",
+	})
+	candidates := candidatesOf(t, answer)
+	if len(candidates) != 5 {
+		t.Fatalf("30-second spacing produced %d candidates, want 5", len(candidates))
+	}
+}
+
 // TestCompareDeparturesRefusesBadAsks: the refusals are errors, never a
 // shortened window, a coarsened spacing or a defaulted field — the same rule
 // every limit in this product follows.
@@ -368,16 +380,20 @@ func TestCompareDeparturesRefusesBadAsks(t *testing.T) {
 			"dir": dir, "earliest": "2026-12-13T07:00:00Z", "latest": "2026-12-13T06:00:00Z",
 			"timedRoute": json.RawMessage(route),
 		}, "precedes"},
-		{"a spacing finer than the forecast resolves", map[string]any{
+		{"a negative spacing", map[string]any{
 			"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-13T06:20:00Z",
-			"spacingSeconds": float64(30), "timedRoute": json.RawMessage(route),
-		}, "spacing"},
+			"spacingSeconds": float64(-30), "timedRoute": json.RawMessage(route),
+		}, "not a duration"},
 		// Naming no interval is not the same ask as naming none: the first
 		// takes the proposed default (below), the second is refused outright,
 		// so the binding ranks no window the CLI would decline to rank.
 		{"an interval named as none", map[string]any{
 			"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-13T06:20:00Z",
 			"spacingSeconds": float64(0), "timedRoute": json.RawMessage(route),
+		}, "not a duration"},
+		{"spacing beyond the duration range", map[string]any{
+			"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-13T06:20:00Z",
+			"spacingSeconds": float64(9223372037), "timedRoute": json.RawMessage(route),
 		}, "not a duration"},
 		{"a window wider than the work limit", map[string]any{
 			"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-16T06:00:00Z",

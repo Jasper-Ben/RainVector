@@ -90,9 +90,10 @@ class ComparisonTextTest {
     }
 
     @Test
-    fun `a candidate row says what was measured and how much of the trip it measured`() {
+    fun `a candidate row uses a readable local departure time`() {
         val line = copy.candidateLine(candidate("2026-12-13T06:00:00Z"))
-        assertTrue(line, line.contains("06:00"))
+        assertTrue(line, line.contains(copy.dateTime("2026-12-13T06:00:00Z")))
+        assertFalse("the interface must not show binding timestamps", line.contains("2026-12-13T"))
         assertTrue(line, line.contains("0.40 mm"))
         assertTrue(line, line.contains("2 min wet"))
         assertTrue(line, line.contains("2.5 mm/h"))
@@ -151,12 +152,40 @@ class ComparisonTextTest {
     }
 
     @Test
-    fun `two departures half a second apart are two rows`() {
+    fun `two minute-separated departures remain readable rows`() {
+        val firstTime = copy.dateTime("2026-12-13T06:00:00Z")
+        val secondTime = copy.dateTime("2026-12-13T06:01:00Z")
         val first = copy.candidateLine(candidate("2026-12-13T06:00:00Z"))
-        val second = copy.candidateLine(candidate("2026-12-13T06:00:00.5Z"))
-        assertTrue(first, first.contains("2026-12-13T06:00:00Z"))
-        assertTrue("both endpoints of a window must stay two rows: $second",
-            second.contains("2026-12-13T06:00:00.5Z"))
+        val second = copy.candidateLine(candidate("2026-12-13T06:01:00Z"))
+        assertTrue(first, first.contains(firstTime))
+        assertTrue("the next minute stays distinguishable: $second", second.contains(secondTime))
+        assertFalse("the interface must not show binding timestamps", first.contains("2026-12-13T"))
+        assertFalse(firstTime, firstTime == secondTime)
+    }
+
+    @Test
+    fun `non-minute candidate spacing and recommendation retain seconds`() {
+        val departure = "2026-12-13T06:01:30Z"
+        val answer = comparison(covered = 2, tested = 2).copy(
+            latest = departure,
+            spacingSeconds = 90,
+            candidates = listOf(
+                candidate("2026-12-13T06:00:00Z"),
+                candidate(departure),
+            ),
+            recommendation = candidate(departure),
+        )
+        val includeSeconds = answer.spacingSeconds % 60L != 0L
+        val first = copy.candidateLine(answer.candidates[0], includeSeconds = includeSeconds)
+        val second = copy.candidateLine(answer.candidates[1], includeSeconds = includeSeconds)
+        val localDeparture = copy.dateTime(departure)
+
+        assertFalse("non-minute departures must remain distinguishable: $first / $second", first == second)
+        assertTrue(second, second.contains(localDeparture))
+        assertTrue(copy.comparisonLine(answer), copy.comparisonLine(answer).contains(localDeparture))
+        assertFalse("a second component must appear in trip date formatting",
+            localDeparture == copy.dateTime("2026-12-13T06:01:00Z"))
+        assertTrue(copy.recommendationLine(answer), copy.recommendationLine(answer).contains(localDeparture))
     }
 
     @Test
@@ -330,7 +359,7 @@ class ComparisonTextTest {
                 ProductInfo("longer-range", intervalSeconds = 3600),
             ),
         )
-        val note = copy.coarseAnsweredNote(withModel, 5L)
+        val note = copy.coarseAnsweredNote(withModel, 300L)
         assertTrue("the hourly limit is stated beside the 5-minute spacing: $note",
             note != null && note.contains("hourly") && note.contains("weighed every 5 min"))
 
@@ -338,7 +367,7 @@ class ComparisonTextTest {
             installed = true, usable = true, notes = emptyList(),
             products = listOf(ProductInfo("nowcast", intervalSeconds = 300)),
         )
-        assertNull("a purely five-minute forecast needs no such warning", copy.coarseAnsweredNote(radarOnly, 5L))
+        assertNull("a purely five-minute forecast needs no such warning", copy.coarseAnsweredNote(radarOnly, 300L))
 
         // The weighing named is the spacing chosen, never a product's own
         // interval: with only the model installed, five-minute spacing is
@@ -347,7 +376,7 @@ class ComparisonTextTest {
             installed = true, usable = true, notes = emptyList(),
             products = listOf(ProductInfo("longer-range", intervalSeconds = 3600)),
         )
-        val coarse = copy.coarseAnsweredNote(modelOnly, 5L)
+        val coarse = copy.coarseAnsweredNote(modelOnly, 300L)
         assertTrue("the chosen spacing stands even with no radar: $coarse",
             coarse != null && coarse.contains("weighed every 5 min") && !coarse.contains("weighed every 1 h"))
     }
