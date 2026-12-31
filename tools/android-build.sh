@@ -57,8 +57,15 @@ export ANDROID_HOME=$sdk ANDROID_SDK_ROOT=$sdk ANDROID_NDK_HOME=$ndk
 # floors are checked and reported here.
 [[ -d $sdk/platforms/android-35 ]] \
     || fail 'the SDK needs platforms/android-35, the version compileSdk is pinned to'
-printf 'toolchain: sdk=%s ndk=%s go=%s gradle=%s (pins: go=%s gradle=%s ndk=%s gomobile=%s)\n' \
+# The host compiler is named too — the one Go's cgo will actually invoke, not
+# whichever `cc` a PATH happens hold — because gomobile's own setup builds cgo
+# stubs with it, and a build whose host compiler is whatever the machine carries
+# has one tool unreported.
+cc_used=$(go env CC)
+printf 'toolchain: sdk=%s ndk=%s go=%s gradle=%s cc=%s (%s) (pins: go=%s gradle=%s ndk=%s gomobile=%s)\n' \
     "$sdk" "$ndk_revision" "$(go env GOVERSION)" "${GRADLE_BIN:-gradle on PATH}" \
+    "$cc_used" \
+    "$(command -v "${cc_used%%[[:space:]]*}" 2>/dev/null || printf 'not resolved')" \
     "$go_pin" "$gradle_pin" "$ndk_pin" "$gomobile_version"
 
 target=${1:-debug}
@@ -105,13 +112,29 @@ rm -f "$checkout/android/app/libs/rainvector.aar"
 mkdir -p "$checkout/android/app/libs"
 "$gomobile_bin" bind -target=android -androidapi=30 \
     -o "$checkout/android/app/libs/rainvector.aar" ./mobile
-printf 'built android/app/libs/rainvector.aar from commit %s\n' "$(git rev-parse --short HEAD)"
+# What the bindings answer for: the commit, in a checkout with version control.
+# A Nix source tree carries no git metadata, so the source-build check of
+# issue #54 names the source tree it built instead; either way the line says
+# what the AAR was generated from.
+if commit=$(git rev-parse --short HEAD 2>/dev/null); then
+    provenance="commit $commit"
+else
+    provenance="source tree ${RAINVECTOR_SOURCE_TREE:-unknown}"
+fi
+printf 'built android/app/libs/rainvector.aar from %s\n' "$provenance"
 
 if [[ $target == aar ]]; then exit 0; fi
 
 gradle_bin=${GRADLE_BIN:-gradle}
 command -v "$gradle_bin" >/dev/null || fail 'gradle must be available (or set GRADLE_BIN)'
-gradle_version=$("$gradle_bin" --version 2>/dev/null | sed -nE 's/^Gradle ([0-9.]+).*/\1/p' | head -n1)
+# A Gradle that cannot even start has to say which pin it missed rather than
+# exit quietly under `set -e`, and a launcher that fails has no version to
+# report however much it printed on its way out.
+if gradle_report=$("$gradle_bin" --version 2>/dev/null); then
+    gradle_version=$(printf '%s\n' "$gradle_report" | sed -nE 's/^Gradle ([0-9.]+).*/\1/p' | head -n1)
+else
+    gradle_version=''
+fi
 [[ $gradle_version == "$gradle_pin" ]] \
     || fail "the build pins Gradle ${gradle_pin} (found ${gradle_version:-none})"
 printf '\n== Android app: %s (gradle %s) ==\n' "$target" "$gradle_version"

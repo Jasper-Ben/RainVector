@@ -325,15 +325,20 @@
           };
         };
 
+      # The NDK revision tools/android-build.sh's header names, stated once:
+      # the SDK composition that installs it, the variable that points a build
+      # at it, and the source-build check below all read this one number.
+      androidNdkRevision = "27.2.12479018";
+
       # The components the build pins, one argument set with the NDK left to the
       # caller: compileSdk and buildToolsVersion come from
-      # android/app/build.gradle.kts, ndkVersion from tools/android-build.sh's
-      # header. Neither the emulator nor system images takes part in a build
-      # from this checkout, and they are the gigabytes of the SDK.
+      # android/app/build.gradle.kts, ndkVersion from the pin above. Neither the
+      # emulator nor system images takes part in a build from this checkout, and
+      # they are the gigabytes of the SDK.
       androidComponents = withNdk: {
         platformVersions = [ "35" ];
         buildToolsVersions = [ "37.0.0" ];
-        ndkVersion = "27.2.12479018";
+        ndkVersion = androidNdkRevision;
         includeNDK = withNdk;
         includeEmulator = false;
         includeSystemImages = false;
@@ -343,6 +348,17 @@
 
       androidSdk = pkgs: withNdk: (pkgs.androidenv.composeAndroidPackages (androidComponents withNdk)).androidsdk;
 
+      # The SDK and the JDK, named the way tools/android-build.sh reads them:
+      # the SDK root, the NDK inside it, and a JDK on JAVA_HOME. The shell and
+      # the source-build check both hand these to the same script, so the
+      # spelling of the contract lives in one place.
+      androidEnv = pkgs: sdk: {
+        JAVA_HOME = pkgs.jdk21.home;
+        ANDROID_HOME = "${sdk}/libexec/android-sdk";
+        ANDROID_SDK_ROOT = "${sdk}/libexec/android-sdk";
+        ANDROID_NDK_HOME = "${sdk}/libexec/android-sdk/ndk/${androidNdkRevision}";
+      };
+
       # That SDK, pointed at the way tools/android-build.sh reads it: the SDK
       # root, the NDK inside it, and a JDK on JAVA_HOME. `adb` joins PATH from
       # inside the SDK, which is where tools/knmi-android-verify.sh looks for it.
@@ -351,28 +367,32 @@
           pkgs = androidPackages system;
           sdk = androidSdk pkgs true;
         in
-        pkgs.mkShellNoCC {
+        pkgs.mkShellNoCC ((androidEnv pkgs sdk) // {
           packages = with pkgs; [
             # The pin tools/android-build.sh compares `go env GOVERSION` to.
             go_1_27
             git
+            # The compiler gomobile's host-side setup builds its cgo stubs
+            # with; the Android halves are compiled by the NDK's own clang,
+            # which gomobile names itself. Named here rather than left to
+            # whatever the host's PATH carries, and named in
+            # android/DEPENDENCIES.md beside the other build tools.
+            stdenv.cc
             # The pin its Gradle gate compares `gradle --version` to, and a JDK
             # for the Kotlin compiler and AGP, which want 17 or 21.
             gradle
             jdk21
             sdk
           ] ++ shellTools pkgs;
-          JAVA_HOME = pkgs.jdk21.home;
-          ANDROID_HOME = "${sdk}/libexec/android-sdk";
-          ANDROID_SDK_ROOT = "${sdk}/libexec/android-sdk";
-          ANDROID_NDK_HOME = "${sdk}/libexec/android-sdk/ndk/27.2.12479018";
           shellHook = ''export PATH="$ANDROID_HOME/platform-tools:$PATH"'';
-          # The toolchain held to the build's pins, reachable as
-          # `nix build .#devShells.<system>.android.passthru.toolchainCheck`,
-          # and deliberately not in `checks`: it fetches Google's unfree
-          # downloads, and `nix flake check` builds every check it has.
+          # Two things reachable from this shell and deliberately not in
+          # `checks`, because both fetch Google's unfree downloads and
+          # `nix flake check` builds every check it has: the pins the toolchain
+          # is held to, and the app build itself over this checkout. Both are
+          # named and described beside `androidSourceBuild` below.
           passthru.toolchainCheck = androidToolchainCheck system;
-        };
+          passthru.sourceBuildCheck = androidSourceBuild system;
+        });
 
       # What tools/android-build.sh would refuse a build over, checked rather
       # than asserted: the Go and Gradle versions it gates on, a build-tools and
@@ -401,6 +421,126 @@
           [[ $(gradle --version | sed -nE 's/^Gradle ([0-9.]+).*/\1/p') == 8.14.9 ]]
           touch $out
         '';
+
+      # What an Android build from source may read: the Go module the bindings
+      # are generated from, the Gradle project that consumes them, and the
+      # script that drives both. Evaluated from this git tree, the source Nix
+      # hands a build is its tracked files, and `android/app/libs/` — where a
+      # generated AAR sits — is not among them; a source copied in as a `path:`
+      # would bring what git ignores along with the rest. So it is the refusal
+      # below, not the source selection, that rules an archive out — which is the
+      # only honest form of the claim: filesets select paths, paths select
+      # directories, and a directory is as clean as the rule that emptied it.
+      androidSource = pkgs:
+        pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.intersection
+            (pkgs.lib.fileset.fromSource (pkgs.lib.cleanSource ./.))
+            (pkgs.lib.fileset.unions [
+              ./go.mod
+              ./go.sum
+              ./mobile
+              ./internal
+              ./android
+              ./tools/android-build.sh
+              ./tools/android-version.sh
+            ]);
+        };
+
+      # The app built from this checkout, as a check: `tools/android-build.sh`
+      # generating the bindings from ./mobile with the pinned Go toolchain, then
+      # Gradle building the APK against the AAR it wrote — the same recipe the
+      # shell runs, so the check and the developer command cannot drift apart
+      # (issue #54). The script's own gates are the check's: go 1.27.4, Gradle
+      # 8.14.9, NDK androidNdkRevision, platforms/android-35. What it then
+      # proves by itself is that the tree it built held no AAR to reuse, that an
+      # APK exists, and that its `libgojni.so` set is exactly the one the
+      # generated AAR carried — every ABI the bindings were linked for rides in
+      # the artifact, not only the Kotlin around them.
+      #
+      # Two things make this an explicit invocation rather than an entry in
+      # `checks`: it fetches Google's unfree SDK and NDK, and while it builds
+      # the Go module proxy and the Maven repositories
+      # `android/settings.gradle.kts` names have to answer, so the derivation
+      # declares `__noChroot` and Nix runs it outside the sandbox the other
+      # checks live in — which a host with the default `sandbox = true` refuses
+      # before any task starts. ADR 0015 is why that trade belongs to whoever
+      # asks rather than to every `nix flake check`; the README, "Three shells,
+      # three toolchains", the command, the host and the sandbox setting that
+      # make it run.
+      androidSourceBuild = system:
+        let
+          pkgs = androidPackages system;
+          sdk = androidSdk pkgs true;
+        in
+        pkgs.runCommand "rainvector-android-source-build"
+          ((androidEnv pkgs sdk) // {
+            src = androidSource pkgs;
+            nativeBuildInputs = with pkgs; [
+              go_1_27
+              git
+              # What gomobile's host-side setup compiles its cgo stubs with;
+              # the Android code itself is compiled by the NDK's clang.
+              stdenv.cc
+              gradle
+              jdk21
+              # What the check reads the finished APK and the AAR with.
+              unzip
+            ];
+            # The Go module proxy and the Maven repositories answer while this
+            # builds; see the note above.
+            __noChroot = true;
+            # And no binary cache is asked about: the verdict of this one *is*
+            # the build, which a cache could only ever claim.
+            allowSubstitutes = false;
+          })
+          ''
+            set -euo pipefail
+            # Gradle's home is named, not inherited: outside the sandbox the
+            # build user's own directory is /var/empty, and a Gradle that
+            # cannot write out its native library fails before it reads a word
+            # of the build.
+            export HOME=$TMPDIR/home GRADLE_USER_HOME=$TMPDIR/gradle
+            mkdir -p "$HOME"
+            # The recipe writes inside its own tree — the generated AAR beside
+            # the module that reads it, the APK under build/ — so the read-only
+            # source comes over as a writable copy before anything runs.
+            cp --recursive --dereference --no-preserve=mode "$src" checkout
+            cd checkout
+            # An archive can reach this tree through a tracked path the fileset
+            # names, or through a source that carried untracked files in the
+            # first place. Either way the build must not read an AAR it did not
+            # generate: Gradle takes every archive in app/libs.
+            archives=$(find android -name '*.aar')
+            if [[ -n $archives ]]; then
+              printf 'the source tree carries an AAR (%s); this check builds the bindings\n' \
+                  "$(tr '\n' ' ' <<<"$archives")" >&2
+              exit 1
+            fi
+            RAINVECTOR_SOURCE_TREE=$src bash tools/android-build.sh debug
+            apk=android/app/build/outputs/apk/debug/app-debug.apk
+            [[ -f $apk ]] || { echo 'the build left no APK behind' >&2; exit 1; }
+            install -Dm0644 "$apk" "$out/app-debug.apk"
+            # The bindings ride in the artifact and not only in the tree, and
+            # for every ABI they were linked for: the set of ABIs carrying a
+            # libgojni.so is the same on both sides of the Gradle step.
+            abis() {
+              { unzip -Z1 "$1" "$2" || true; } |
+                sed -E 's|^[^/]+/([^/]+)/[^/]*$|\1|' | sort
+            }
+            built=$(abis android/app/libs/rainvector.aar 'jni/*/libgojni.so')
+            shipped=$(abis "$apk" 'lib/*/libgojni.so')
+            [[ -n $built ]] || {
+              echo 'the generated AAR carries no libgojni.so' >&2
+              exit 1
+            }
+            if [[ $built != $shipped ]]; then
+              printf 'the APK ships ABIs [%s] where the bindings built [%s]\n' \
+                  "$(tr '\n' ' ' <<<"$shipped")" "$(tr '\n' ' ' <<<"$built")" >&2
+              exit 1
+            fi
+            printf '%s\n' "$shipped" >$out/bindings
+          '';
 
       # The compose smoke check: tools/compose-smoke.sh driving the
       # deployment of deploy/compose inside a virtual machine with a real
@@ -665,12 +805,15 @@
       # real container runtime. It exits non-zero when a build, a test or the
       # deployment itself fails.
       #
-      # Neither the Android toolchain nor a cluster is in here. The SDK and NDK
-      # are Google's unfree downloads, so they are fetched only by whoever asks
-      # for the shell that needs them; `nix build
-      # .#devShells.<system>.android.passthru.toolchainCheck` holds that
-      # toolchain to the build's pins without making every check run pay for it.
-      # And `tools/helm-smoke.sh` installs the chart into a cluster that a build
+      # Neither an Android check nor a cluster is in here, and neither because
+      # of what it checks but of what it needs. ADR 0015 is the reasoning for the
+      # Android half: its toolchain is Google's unfree downloads and its
+      # dependency resolution needs the network, so the two Android checks are
+      # asked for by name — `nix build
+      # .#devShells.<system>.android.passthru.toolchainCheck` holds the pins,
+      # `.#devShells.<system>.android.passthru.sourceBuildCheck` builds the app
+      # over this checkout — instead of being paid for by every check run. And
+      # `tools/helm-smoke.sh` installs the chart into a cluster that a build
       # sandbox has no network to boot: `checks.chart` is the half that can run
       # in one.
       checks = forAllSystems (

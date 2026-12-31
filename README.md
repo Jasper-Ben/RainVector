@@ -226,7 +226,7 @@ change needs:
 | --- | --- | --- | --- |
 | — | `nix develop` | Go 1.27.4, Git, Python with h5py, numpy and pyproj | `bash tools/check.sh`; the reference readers of the [feasibility notes](docs/feasibility/) |
 | `deploy` | `nix develop .#deploy` | Helm, kubeconform, kubectl, kind, Podman, podman-compose, curl, OpenSSL, and the Go and Git above | `bash tools/helm-check.sh`, `bash tools/compose-smoke.sh`, `bash tools/helm-smoke.sh` |
-| `android` | `nix develop .#android` | Go 1.27.4, Gradle 8.14.9, JDK 21, the Android SDK's platform 35 with build-tools 37.0.0 and platform-tools, NDK 27.2.12479018 | `bash tools/android-build.sh`, and `tools/knmi-android-verify.sh` against a device |
+| `android` | `nix develop .#android` | Go 1.27.4, Gradle 8.14.9, JDK 21, a C compiler for gomobile's host-side stubs, the Android SDK's platform 35 with build-tools 37.0.0 and platform-tools, NDK 27.2.12479018 | `bash tools/android-build.sh`, and `tools/knmi-android-verify.sh` against a device |
 
 All three carry the command set the scripts in [`tools/`](tools/) are written
 against — the flake's `shellTools` list. A Nix dev shell already brings the GNU
@@ -247,6 +247,29 @@ Android SDK; entering a shell is what downloads its tools, and the flake
 evaluates every shell it offers without building any of them. To see which
 systems a check runs on, `nix flake show` is the answer, and `--all-systems`
 builds nothing that the check itself would.
+
+The Android app build is the one case where the two lists are joined rather than
+kept apart: it *is* a check, and it is deliberately not in `nix flake check`.
+
+```sh
+nix build .#devShells.x86_64-linux.android.passthru.sourceBuildCheck
+```
+
+That builds the app from this checkout — `gomobile` generating the bindings from
+[`mobile/`](mobile/), Gradle building the APK against the AAR it wrote — through
+[`tools/android-build.sh`](tools/android-build.sh), the same recipe the `android`
+shell runs, so check and developer command cannot drift into two builds with two
+verdicts (issue #54). It is asked for by name because of what it spends and what
+it needs: Google's unfree SDK and NDK, and a network the check sandbox withholds,
+which is why its derivation is built outside that sandbox and a host with the
+default `sandbox = true` refuses it before any task starts — unless it already
+holds what the last such build left, which is the one caveat the bullet below
+spells out. The refusal is the point: a check that quietly skipped would report an
+Android build that never happened. [ADR 0015](docs/adr/0015-build-the-android-app-as-an-explicitly-invoked-nix-check.md)
+records that decision; the `android` bullet below names the host, the network and
+the sandbox setting that make the build run. The advisory workflow runs
+`nix flake check` and nothing else, so it says nothing about the app build one
+way or the other.
 
 Two of the three shells still need something a shell cannot install:
 
@@ -282,6 +305,44 @@ Two of the three shells still need something a shell cannot install:
   `nix build .#devShells.x86_64-linux.android.passthru.toolchainCheck`
   asks only whether the installed toolchain is the one the build pins, without
   the NDK and without Gradle's dependency graph.
+  `nix build .#devShells.x86_64-linux.android.passthru.sourceBuildCheck` goes on
+  from there to the app itself: it copies this checkout's sources into a Nix
+  build, runs `tools/android-build.sh debug` there with the toolchain named
+  above, and fails when the build fails. Three prerequisites, all of them the
+  toolchain's rather than the recipe's: an `x86_64-linux` host, because that is
+  where the pinned binaries run; network, for the SDK, the NDK, the Go module
+  proxy and the Maven graph — some gigabytes on a cold store, and some minutes
+  each run, since the build keeps no dependency cache between runs; and a Nix
+  configuration that permits an unsandboxed build, `sandbox = relaxed` (or
+  `false`), which is the only way a derivation needing the network can be built
+  at all — without it Nix names the refusal and stops, and a run that never
+  started is never counted as a pass. Two edges of that honesty belong here. Nix
+  answers a request for a result it already holds: the derivation asks no binary
+  cache (`allowSubstitutes = false`), yet a build already made for these sources
+  — an earlier run on this machine, or one a builder Nix was pointed at finished
+  — is reported without being made again, so a green command can be another
+  run's verdict for the same sources rather than this one's — and
+  `nix build --rebuild`, which does build again, then *compares* the two
+  results and reports the debug APK as non-deterministic, because a debug build
+  signs itself with a keystore generated for the run: that command can fail on a
+  build that succeeded, and it is a reproducibility question, not this check.
+  What the shape cannot do is skip quietly — either something built these
+  sources, or Nix says it cannot build them here. And this build uses the
+  `aapt2` Gradle downloads rather than the SDK's own, so the
+  `android.aapt2FromMavenOverride` workaround recommended further below — a line
+  in `~/.gradle/gradle.properties` — does not reach it:
+  a host that cannot execute that binary fails the resource tasks by name.
+  What it proves is the build: that the tree
+  it built carried no AAR for the build to read (Gradle takes every archive in
+  `android/app/libs/`, and the check refuses a tree that holds one), that the
+  AAR the build then used came from this checkout through the pinned `gomobile`,
+  and that the debug APK's set of ABIs carrying a `libgojni.so` is exactly the
+  set that AAR was built for. What it says nothing about is the signed artifact
+  and the device it runs on: that is
+  [#22's qualification](https://github.com/Jasper-Ben/RainVector/issues/22),
+  whose halves are `tools/android-verify-apk.sh` and
+  `tools/knmi-android-verify.sh`. The F-Droid route of DESIGN.md 11.1 builds
+  through the same script with no Nix in the way at all.
   Two things belong to the machine rather than the shell. The Kotlin compiler
   memory-maps the jars it reads, so a checkout on a filesystem that cannot do
   that — a hypervisor's shared folder is the usual case — fails
@@ -326,6 +387,12 @@ possible at all; before that the app contacts nothing.
 ```sh
 nix develop .#android --command bash tools/android-build.sh debug
 ```
+
+The same build, run as a check rather than as a command — same pins, same
+script, no cache left behind — is
+`nix build .#devShells.x86_64-linux.android.passthru.sourceBuildCheck`; what it
+takes to run and what a pass proves is under
+[Three shells, three toolchains](#three-shells-three-toolchains).
 
 The screen itself can be rendered, tapped and photographed on a development
 machine — no emulator, no device, no network at test time:

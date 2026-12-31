@@ -96,6 +96,16 @@ and never downloaded.
 | OpenJDK | 21 | GPL-2.0 with Classpath Exception | nixpkgs `jdk21` |
 | Android SDK: platform 35, build-tools 37.0.0, platform-tools | — | Android SDK Licence Agreement | nixpkgs `androidenv`, fetching Google's archives |
 | Android NDK | 27.2.12479018 | Android SDK Licence Agreement (its LLVM, Python and other components carry their own notices) | the same composition |
+| Host C compiler | the GCC its `stdenv.cc` names (16.2.0 in the pinned nixpkgs) | GPL-3.0-or-later with the GCC Runtime Library Exception 3.1 | nixpkgs `stdenv.cc`; gomobile's own setup builds its host-side cgo stubs with it, and every Android binary is compiled by the NDK's clang instead |
+| unzip (the source-build check only) | 6.0 | Info-ZIP ([licence](http://www.info-zip.org/pub/infozip/license.html)) | nixpkgs `unzip`; the check reads the finished APK's entry list with it, and nothing builds with it |
+
+The source-build check of [ADR 0015](../docs/adr/0015-build-the-android-app-as-an-explicitly-invoked-nix-check.md)
+puts these same programs on its build machine, plus the `unzip` row above, and
+`git` because `tools/android-build.sh` reports the commit the bindings were
+generated from wherever a commit exists — a Nix source tree carries none, and
+there the script says so and names the source tree instead. That build also needs
+the network the shell takes for granted, which is why ADR 0015 has it asked for
+by name rather than run by `nix flake check`.
 
 The SDK Licence permits using these components to build software and forbids
 redistributing them, which is why the flake fetches them from Google's own
