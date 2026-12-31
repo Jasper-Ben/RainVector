@@ -114,14 +114,9 @@ class ScreenCopy(private val context: Context) {
     /** The trip panel's coverage line, complete or not: one whole sentence
      *  either way, never a sentence half built in code (issue #42
      *  criterion 4). */
-    fun resultCoverage(metrics: TripMetrics): String {
-        if (metrics.complete) return str(R.string.result_coverage_complete)
-        val share = shareOf(metrics.coveragePercent)
-        val covered = formatDuration(metrics.coveredSeconds)
-        val total = formatDuration(metrics.totalSeconds)
-        val where = if (covered == total) "" else str(R.string.cov_durations, covered, total)
-        return str(R.string.result_coverage, str(R.string.cov_partial, share, where))
-    }
+    fun resultCoverage(metrics: TripMetrics): String =
+        if (metrics.complete) str(R.string.result_coverage_complete)
+        else str(R.string.result_coverage, coveragePhrase(metrics))
 
     /**
      * The coarse product the installed forecast contains, if any: a name for

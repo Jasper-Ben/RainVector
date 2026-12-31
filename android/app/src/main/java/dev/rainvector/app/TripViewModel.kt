@@ -403,9 +403,16 @@ class TripViewModel(
         scope.cancel()
     }
 
-    /** One input change, counted, whatever the change was. */
+    /**
+     * One input change, counted, whatever the change was. Counting retires
+     * the answers the change made stale — and the work signs of calls in
+     * flight under the old count: they publish under a superseded
+     * generation and are discarded, so a sign left standing would outlive
+     * the work. Invalidation and progress retirement are one rule, read
+     * the same by every input field (issue #42 criterion 6).
+     */
     private fun mutate(block: (UiState) -> UiState) = _state.update {
-        block(it).copy(inputGeneration = it.inputGeneration + 1)
+        block(it).copy(inputGeneration = it.inputGeneration + 1, evaluating = false, comparing = false)
     }
 
     /**
@@ -540,13 +547,19 @@ class TripViewModel(
      *  field by the screen, never as a silent return to the default
      *  (issue #38, timing controls). */
     fun setSpeedText(raw: String) {
-        mutate {
-            val parsed = parseSpeed(raw)
-            if (parsed == null) it.copy(speedText = raw)
-            else it.copy(
-                speedText = raw, speedKMH = parsed,
-                useRecorded = false, timingChosen = true, timedRoute = null,
-            ).superseded()
+        val parsed = parseSpeed(raw)
+        if (parsed == null) {
+            // Text that is not a speed changes no timing and invalidates
+            // no answer: it stays where it was typed, and calls already in
+            // flight are about the speed the trip was timed with.
+            _state.update { it.copy(speedText = raw) }
+        } else {
+            mutate {
+                it.copy(
+                    speedText = raw, speedKMH = parsed,
+                    useRecorded = false, timingChosen = true, timedRoute = null,
+                ).superseded()
+            }
         }
     }
 
