@@ -170,6 +170,15 @@ func TestPublishRefusesInputsThatCannotBeHonest(t *testing.T) {
 			args:  []string{"publish", "--root", root, "--payload", payloadFile, "--published-at", "tuesday"},
 			wants: "RFC 3339",
 		},
+		{
+			// Issue #41's relative forms belong to the client's time arguments. The
+			// publisher's timestamp keeps its own rule and gains none of that
+			// grammar: a publication dated by an offset on somebody's clock is a
+			// claim about the future, which is a lie to every client.
+			name:  "a publication time written relatively",
+			args:  []string{"publish", "--root", root, "--payload", payloadFile, "--published-at", "now+5m"},
+			wants: "RFC 3339",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var stdout bytes.Buffer

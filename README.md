@@ -11,6 +11,14 @@ go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 \
 
 A departure with no forecast coverage prints "no-estimate", never a dry zero; partial coverage qualifies every metric as describing only the covered stretch.
 
+A departure does not have to be a timestamp. Every time argument takes `now` — the moment the answer is given at, the **answer time** — with an optional offset of whole minutes, hours and days: `now+5m` five minutes on, `now-2h` two hours back, `now+1d12h` a day and a half on. A `d` is exactly twenty-four hours, never a date, and every figure in an offset is whole, so half an hour is `30m` and half a day is `12h`. A relative form works wherever a timestamp does, at both ends of a window as well, and an offset measured against a named `--now` reproduces the same departure every time that answer is replayed:
+
+```sh
+go run ./cmd/rainvector trip --gpx ride.gpx --speed 28 --depart now+5m
+go run ./cmd/rainvector compare --gpx ride.gpx --speed 28 \
+  --earliest now+30m --latest now+2h --spacing 5m
+```
+
 Where the route goes is one question and how long the trip takes is another, so the tool asks instead of inferring. Name exactly one timing: a steady `--speed` of your own, or `--recorded-timings` to reuse the clock inside the file.
 
 ```sh

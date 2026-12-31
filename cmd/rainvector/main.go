@@ -17,6 +17,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -130,11 +131,18 @@ func (flags routeFlags) pick(segments []route.Segment) (int, error) {
 type evaluationFlags struct {
 	WetThreshold   float64       `default:"0.1" help:"mm/h at or above which travel counts as wet."`
 	SampleInterval time.Duration `default:"30s" help:"Midpoint integration step; split automatically at forecast interval boundaries."`
-	Now            string        `default:"now" help:"Time the answer is given at, for forecast age."`
+	// The answer time is what every relative time in the answer is measured from
+	// as well as what ages the forecast, so the help names both jobs and the forms
+	// that carry them (issue #41).
+	Now string `default:"now" help:"The answer time: the instant this answer is given at, which forecast age is measured from and which every relative time here is measured from too. An RFC 3339 instant such as 2026-12-13T06:00:00Z, or now with an optional offset of whole minutes, hours and days (now+5m, now-2h, now+1d12h), where a d is exactly 24 hours."`
 }
 
-func (flags evaluationFlags) options(answer time.Time) (forecast.Options, error) {
-	now, err := parseTime(flags.Now, answer)
+// options builds the measuring rules an answer runs under. Its answer time is
+// the one reading of the clock this command took, unless --now names an instant:
+// a named one then ages the forecast and anchors every relative time in the
+// arguments, which is the difference between the clock and the answer time.
+func (flags evaluationFlags) options(wall time.Time) (forecast.Options, error) {
+	now, err := parseTime(flags.Now, wall)
 	if err != nil {
 		return forecast.Options{}, fmt.Errorf("--now: %w", err)
 	}
@@ -156,17 +164,21 @@ type tripCmd struct {
 	evaluationFlags
 	installedFlags
 
-	Depart string `default:"now" help:"Departure time as RFC 3339, or now."`
+	Depart string `default:"now" help:"When the traveler leaves. An RFC 3339 instant such as 2026-12-13T06:00:00Z, or now with an optional offset of whole minutes, hours and days (now+5m, now-2h, now+1d12h), measured from the answer time --now; a d is exactly 24 hours."`
 }
 
 func (cmd *tripCmd) Run(host runContext) error {
 	stdout := host.stdout
-	wall := wallClock()
-	options, err := cmd.evaluationFlags.options(wall)
+	// One instant behind the whole answer: the answer time the traveler named,
+	// or the clock when none was named. Every relative time in the arguments is
+	// measured from it, so a replay against a named answer time reproduces the
+	// departure rather than drifting by whatever the clock reads later.
+	options, err := cmd.evaluationFlags.options(wallClock())
 	if err != nil {
 		return err
 	}
-	departure, err := parseTime(cmd.Depart, wall)
+	answer := options.Now
+	departure, err := parseTime(cmd.Depart, answer)
 	if err != nil {
 		return fmt.Errorf("--depart: %w", err)
 	}
@@ -179,7 +191,7 @@ func (cmd *tripCmd) Run(host runContext) error {
 		return err
 	}
 	result, err := forecast.Evaluate(context.Background(), timed.route, departure,
-		set.products.ForAnswer(options.Now), options)
+		set.products.ForAnswer(answer), options)
 	if err != nil {
 		return err
 	}
@@ -225,11 +237,11 @@ func (cmd *tripCmd) Run(host runContext) error {
 // before they are read (DESIGN.md 8).
 const maxRouteBytes = 32 << 20
 
-// wallClock is the one reading of the clock behind an answer: every "now" in
-// the arguments — a departure, a window endpoint — names this instant, so an
-// answer cannot compare a candidate two microseconds apart with its neighbour.
-// --now does not move it; that flag says what to measure the forecast age
-// against, which is a different question from when the traveler leaves.
+// wallClock is what the answer time is when the answer names none: the one
+// reading of the clock a run takes, so that every "now" in the arguments names
+// this instant and an answer cannot compare a candidate two microseconds apart
+// with its neighbour. Naming --now replaces it for the whole answer, which is
+// what makes a replayed answer repeat (GLOSSARY "Answer time").
 func wallClock() time.Time { return time.Now() }
 
 // formatTime prints an instant with every nanosecond the input carried: an
@@ -240,17 +252,146 @@ func formatTime(at time.Time) string {
 	return at.Format(time.RFC3339Nano)
 }
 
-// parseTime reads an RFC 3339 instant; "now" resolves to the given clock.
-func parseTime(value string, now time.Time) (time.Time, error) {
-	if value == "now" {
-		return now, nil
+// parseTime reads the instant a time argument names: an RFC 3339 timestamp read
+// as written, or the word `now` — with or without an offset — measured from
+// answer, the one instant behind the whole answer. Two arguments that both say
+// `now` therefore name one moment, and an answer given against a named answer
+// time reproduces the departure it printed (issue #41, GLOSSARY "Answer time").
+func parseTime(value string, answer time.Time) (time.Time, error) {
+	if offset, relative, err := parseRelative(value); relative {
+		if err != nil {
+			return time.Time{}, err
+		}
+		return answer.Add(offset), nil
 	}
 	at, err := time.Parse(time.RFC3339, value)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%q is not an RFC 3339 time", value)
+		return time.Time{}, notATime(value)
 	}
 	return at, nil
 }
+
+// timeForms are the two ways a time argument accepts an instant, spelled out in
+// every refusal of one, so a mistyped form sends the traveler to the grammar
+// rather than to the source (issue #41).
+const timeForms = "an RFC 3339 instant such as 2026-12-13T06:00:00Z, or the word now with an " +
+	"optional offset of whole minutes, hours and days such as now+5m, now-2h, now+1d or " +
+	"now+1d12h, where a d is exactly 24 hours"
+
+func notATime(value string) error {
+	return fmt.Errorf("%q is not a time: expected %s", value, timeForms)
+}
+
+// parseRelative reads the `now` form: the word, then an optional `+` or `-` and
+// a duration, with no spaces anywhere in it. Anything else starting with these
+// four letters is not a relative time and says so rather than reaching for the
+// clock.
+func parseRelative(value string) (time.Duration, bool, error) {
+	rest, isNow := strings.CutPrefix(value, "now")
+	if !isNow {
+		return 0, false, nil
+	}
+	if rest == "" {
+		return 0, true, nil
+	}
+	sign := time.Duration(1)
+	if rest[0] != '+' && rest[0] != '-' {
+		return 0, true, notATime(value)
+	}
+	if rest[0] == '-' {
+		sign = -1
+	}
+	offset, err := parseOffset(rest[1:])
+	if err != nil {
+		return 0, true, notATime(value)
+	}
+	return sign * offset, true, nil
+}
+
+// parseOffset reads the length of time a relative form names: whole counts of
+// minutes and hours, written the way this tool's other duration flags write them
+// and without spaces, plus the day — the one unit Go's grammar has never carried.
+// Nothing finer and nothing fractional: an answer samples by the minute, and half
+// an hour is `30m`, half a day `12h`. A day is twenty-four hours exactly, never a
+// date, so `now+1d` across a change to winter time is still twenty-four hours,
+// which is why an offset moves an instant rather than a calendar (issue #41).
+func parseOffset(value string) (time.Duration, error) {
+	if value == "" {
+		return 0, errOffset
+	}
+	var total time.Duration
+	for value != "" {
+		digits := 0
+		for digits < len(value) && isDigit(value[digits]) {
+			digits++
+		}
+		if digits == 0 {
+			return 0, errOffset
+		}
+		number := value[:digits]
+		value = value[digits:]
+		unit, width := offsetUnit(value)
+		if unit == "" {
+			return 0, errOffset
+		}
+		value = value[width:]
+		piece, err := offsetPiece(number, unit)
+		if err != nil {
+			return 0, err
+		}
+		if total += piece; total < 0 && piece > 0 {
+			return 0, errOffset
+		}
+	}
+	return total, nil
+}
+
+// offsetPiece weighs one whole figure against one unit. Everything but the day is
+// Go's own duration read the way Go reads it, so `20m` here means what `--spacing
+// 20m` means; the day is multiplied out, in whole days because a fraction of one
+// is already hours. Floating-point arithmetic was the other way to write that: it
+// made `1.2d` name a departure one nanosecond short of the instant `1d4h48m`
+// names, which is a difference a comparison reads as a window closing before it
+// opens.
+func offsetPiece(number, unit string) (time.Duration, error) {
+	if unit != "d" {
+		piece, err := time.ParseDuration(number + unit)
+		if err != nil {
+			return 0, errOffset
+		}
+		return piece, nil
+	}
+	days, err := strconv.ParseInt(number, 10, 64)
+	if err != nil || days > math.MaxInt64/int64(day) {
+		return 0, errOffset
+	}
+	return time.Duration(days) * day, nil
+}
+
+// day is what the extra unit is worth: twenty-four hours, and the only unit a
+// duration argument elsewhere in this tool would not itself accept.
+const day = 24 * time.Hour
+
+// offsetUnits are the units an offset is written in: minute, hour, and the day
+// as the extra one. Nothing finer than a minute, because nothing in an answer is
+// — a trip is sampled by the minute and candidates are spaced by the minute, so
+// an offset in seconds would promise a precision the answer never had.
+var offsetUnits = []string{"m", "h", "d"}
+
+func offsetUnit(value string) (string, int) {
+	for _, name := range offsetUnits {
+		if strings.HasPrefix(value, name) {
+			return name, len(name)
+		}
+	}
+	return "", 0
+}
+
+func isDigit(at byte) bool { return at >= '0' && at <= '9' }
+
+// errOffset is one refusal shared by the pieces of the offset grammar, so a
+// malformed offset and a malformed time tell the traveler the same truth.
+var errOffset = errors.New("not a duration")
 
 // runContext carries the host's stdout to commands: Kong binds it by its
 // concrete type, keeping main() honest about where output goes.

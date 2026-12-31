@@ -161,12 +161,12 @@ func TestTripRecordedTimingsLeaveTheRecordingInThePast(t *testing.T) {
 		t.Errorf("the recording's own year reached the answer:\n%s", out)
 	}
 
-	// And with no departure named at all, the departure is the clock of the
-	// machine, not the morning the ride happened.
+	// And with no time named at all, the departure is the clock of the machine,
+	// not the morning the ride happened.
 	before := time.Now()
 	stdout.Reset()
 	err := run(append([]string{
-		"trip", "--gpx", gpx, "--recorded-timings", "--now", "2026-12-13T06:00:00Z",
+		"trip", "--gpx", gpx, "--recorded-timings",
 	}, offlineForecast(t)...), &stdout)
 	after := time.Now()
 	if err != nil {

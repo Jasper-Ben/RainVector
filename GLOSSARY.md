@@ -34,7 +34,7 @@ The time range in which the traveler is willing to leave, including its earliest
 A start time within the departure window selected for evaluation against the same timed route as the other candidates.
 
 **Answer time**:
-The instant an answer is given at, which every relative time in a request is measured from. It may be named explicitly to replay an answer, and it does not decide when the traveler leaves.
+The instant an answer is given at, which every relative time in a request is measured from, a departure written in that form included. It may be named explicitly to replay an answer, which is how the same answer reproduces the same departure.
 _Avoid_: Wall clock, current time
 
 **Forecast snapshot**:

@@ -163,12 +163,14 @@ func TestTripEndToEnd(t *testing.T) {
 	}
 }
 
-// TestTripNowAgesTheForecastWithoutMovingTheDeparture: --now is the freshness
-// reference, not a departure. A traveler who replays an answer against a
-// stated instant must still be asked where they are going.
-func TestTripNowAgesTheForecastWithoutMovingTheDeparture(t *testing.T) {
+// TestTripDepartureRidesOnTheAnswerTime: --now names the answer time, which is
+// the instant the default `now` departure is measured from just as much as the
+// instant the forecast is aged against (issue #41, GLOSSARY "Answer time"). An
+// answer replayed against a named instant therefore prints the departure it
+// printed the first time, whatever the clock reads at the replay; where the
+// traveler leaves is still their own, and the default only says "with this answer".
+func TestTripDepartureRidesOnTheAnswerTime(t *testing.T) {
 	var stdout bytes.Buffer
-	before := time.Now()
 	err := run([]string{
 		"trip", "--gpx", writeStraightGPX(t), "--speed", "15",
 		"--now", "2026-12-13T06:00:00Z",
@@ -177,23 +179,9 @@ func TestTripNowAgesTheForecastWithoutMovingTheDeparture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("trip: %v\n%s", err, stdout.String())
 	}
-	after := time.Now()
 	out := stdout.String()
-	first := strings.SplitN(out, "\n", 2)[0]
-	if len(strings.Fields(first)) == 0 || !strings.HasPrefix(strings.Fields(first)[0], "departure=") {
-		t.Fatalf("no departure on the first line:\n%s", out)
-	}
-	printed := strings.TrimPrefix(strings.Fields(first)[0], "departure=")
-	departed, err := time.Parse(time.RFC3339Nano, printed)
-	if err != nil {
-		t.Fatalf("departure %q: %v", printed, err)
-	}
-	// The departure has to be the instant the answer was given, wherever the
-	// fixture's own reference time sits: that is what --depart now means, and
-	// what --now must not steal.
-	if departed.Before(before.Add(-time.Second)) || departed.After(after.Add(time.Second)) {
-		t.Errorf("departure %s is outside the run from %s to %s; --now moved it:\n%s",
-			printed, before.UTC(), after.UTC(), out)
+	if !strings.Contains(out, "departure=2026-12-13T06:00:00Z") {
+		t.Errorf("--depart now named something other than the answer time the answer was given at:\n%s", out)
 	}
 	if !strings.Contains(out, "age=0s") {
 		t.Errorf("--now stopped ageing the forecast:\n%s", out)

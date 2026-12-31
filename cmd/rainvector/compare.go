@@ -16,8 +16,8 @@ type compareCmd struct {
 	evaluationFlags
 	installedFlags
 
-	Earliest string        `required:"" help:"Earliest acceptable departure as RFC 3339, or now."`
-	Latest   string        `required:"" help:"Latest acceptable departure as RFC 3339, or now."`
+	Earliest string        `required:"" help:"Earliest acceptable departure. An RFC 3339 instant such as 2026-12-13T06:00:00Z, or now with an optional offset of whole minutes, hours and days (now+30m, now-2h, now+1d12h), measured from the answer time --now; a d is exactly 24 hours."`
+	Latest   string        `required:"" help:"Latest acceptable departure. An RFC 3339 instant such as 2026-12-13T08:00:00Z, or now with an optional offset of whole minutes, hours and days (now+2h, now+1d12h), measured from the answer time --now; a d is exactly 24 hours."`
 	Spacing  time.Duration `default:"5m" help:"Candidate interval, anchored at the earliest departure; the latest departure is checked too."`
 	// Each product of the installed set carries its own freshness limit,
 	// because the two age on different clocks: the nowcast publishes five-minute
@@ -34,22 +34,23 @@ type compareCmd struct {
 
 func (cmd *compareCmd) Run(host runContext) error {
 	stdout := host.stdout
-	// One reading of the clock for the whole answer: two endpoints that both
-	// say now name the same instant, so the window cannot open a hairline
-	// between them and offer two departures that are the same moment.
-	wall := wallClock()
-	options, err := cmd.evaluationFlags.options(wall)
+	// One instant for the whole answer: the answer time the traveler named, or
+	// the one reading of the clock when none was named. Two endpoints that both
+	// say now are measured from it, so the window cannot open a hairline between
+	// them and offer two departures that are the same moment.
+	options, err := cmd.evaluationFlags.options(wallClock())
 	if err != nil {
 		return err
 	}
+	answer := options.Now
 	if cmd.StaleAfter < 0 {
 		return fmt.Errorf("--stale-after %v is not a duration to age against; omit the flag to use each product's own limit", cmd.StaleAfter)
 	}
-	earliest, err := parseTime(cmd.Earliest, wall)
+	earliest, err := parseTime(cmd.Earliest, answer)
 	if err != nil {
 		return fmt.Errorf("--earliest: %w", err)
 	}
-	latest, err := parseTime(cmd.Latest, wall)
+	latest, err := parseTime(cmd.Latest, answer)
 	if err != nil {
 		return fmt.Errorf("--latest: %w", err)
 	}
@@ -75,7 +76,7 @@ func (cmd *compareCmd) Run(host runContext) error {
 
 	comparison, err := forecast.Compare(context.Background(), timed.route,
 		forecast.DepartureWindow{Earliest: earliest, Latest: latest},
-		set.products.ForAnswer(options.Now),
+		set.products.ForAnswer(answer),
 		forecast.CompareOptions{Options: options, Spacing: cmd.Spacing})
 	if err != nil {
 		return err

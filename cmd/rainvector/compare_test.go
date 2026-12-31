@@ -150,18 +150,25 @@ func TestCompareDefaultsToFiveMinuteSpacing(t *testing.T) {
 	}
 }
 
-// TestCompareResolvesNowOnce: a window whose endpoints both say now names one
-// instant — the one reading the answer takes from the clock — and not the two
-// readings microseconds apart that the clock would give each endpoint on its
-// own. An explicit --now ages the forecast against an instant of the caller's
-// choosing without moving that window, so the check is repeated with one.
+// TestCompareResolvesNowOnce: a window whose endpoints both name the same form
+// names one instant twice, never two readings a hairline apart. Where no answer
+// time is named, that instant is the one reading the run takes from the clock;
+// where --now names one, it is that instant and not the clock, which is what
+// makes a replayed answer repeat (issue #41) — and an offset written at both
+// ends lands on the same answer time the same way.
 func TestCompareResolvesNowOnce(t *testing.T) {
 	for _, answers := range []struct {
-		label string
-		flags compareFlags
+		label    string
+		flags    compareFlags
+		endpoint string
 	}{
-		{"the clock", compareFlags{earliest: "now", latest: "now"}},
-		{"an explicit --now", compareFlags{earliest: "now", latest: "now", now: "2026-12-13T06:00:00Z"}},
+		{"the clock", compareFlags{earliest: "now", latest: "now"}, ""},
+		{"an explicit --now",
+			compareFlags{earliest: "now", latest: "now", now: "2026-12-13T06:00:00Z"},
+			"2026-12-13T06:00:00Z"},
+		{"the same offset at both ends",
+			compareFlags{earliest: "now+30m", latest: "now+30m", now: "2026-12-13T06:00:00Z"},
+			"2026-12-13T06:30:00Z"},
 	} {
 		before := time.Now()
 		var stdout bytes.Buffer
@@ -178,11 +185,22 @@ func TestCompareResolvesNowOnce(t *testing.T) {
 			t.Errorf("%s: the window opened between %s and %s, so the endpoints are different answers",
 				answers.label, earliest.UTC(), latest.UTC())
 		}
-		// The instant has to be the one the run took from the clock: were it
-		// the fixture's reference time, one candidate would still look fine.
-		if earliest.Before(before.Add(-time.Second)) || earliest.After(after.Add(time.Second)) {
-			t.Errorf("%s: window at %s, outside the run from %s to %s",
-				answers.label, earliest.UTC(), before.UTC(), after.UTC())
+		if answers.endpoint == "" {
+			// Nothing named an answer time, so the only instant in play is the one
+			// reading this run took from the clock.
+			if earliest.Before(before.Add(-time.Second)) || earliest.After(after.Add(time.Second)) {
+				t.Errorf("%s: window at %s, outside the run from %s to %s",
+					answers.label, earliest.UTC(), before.UTC(), after.UTC())
+			}
+			continue
+		}
+		named, err := time.Parse(time.RFC3339Nano, answers.endpoint)
+		if err != nil {
+			t.Fatalf("%s: endpoint %q: %v", answers.label, answers.endpoint, err)
+		}
+		if !earliest.Equal(named) {
+			t.Errorf("%s: the window opens at %s, not the %s its flags name",
+				answers.label, earliest.UTC(), named.UTC())
 		}
 	}
 }
