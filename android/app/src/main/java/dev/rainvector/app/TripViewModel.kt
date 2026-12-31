@@ -192,7 +192,16 @@ enum class ErrorAt { Weather, Source, Route, Saved, Timing, Window }
  * resource that names it, and one detail the action learned (issue #42
  * criterion 4 — the sentence itself never lives in interface code).
  */
-data class ScreenError(val at: ErrorAt, val key: Int, val detail: String? = null)
+data class ScreenError(
+    val at: ErrorAt,
+    val key: Int,
+    val detail: String? = null,
+    /** The comparison row this failure belongs to, when it belongs to one:
+     *  an answer asked about one departure states itself on that row, not
+     *  beside a button the traveler may not even be looking at (issue #42
+     *  criterion 6). */
+    val row: String? = null,
+)
 
 /** Whether typed text is a speed a trip can be timed with: a number that
  *  is finite and above zero. One rule, read the same by the field's own
@@ -444,7 +453,7 @@ class TripViewModel(
     /** What starting to read another file — picked or reopened — does to the state. */
     private fun UiState.openingAnotherFile() = copy(
         gpxBytes = null, segments = null, selectedSegment = 0, useRecorded = false, timingChosen = false,
-        timedRoute = null, error = null,
+        timedRoute = null, error = null, importing = false,
         inputGeneration = inputGeneration + 1,
     ).superseded()
 
@@ -1196,7 +1205,10 @@ class TripViewModel(
             if (fromComparison != null && it.comparison?.stamp != fromComparison) it
             else it.copy(
                 inputGeneration = it.inputGeneration + 1,
-                evaluating = true, comparing = false,
+                // An inspection is not the trip panel's own evaluate, and
+                // says so on its own row rather than beside Evaluate (issue
+                // #42 criterion 6).
+                evaluating = fromComparison == null, comparing = false,
                 inspecting = if (fromComparison != null) departure else null,
             )
         }
@@ -1258,6 +1270,7 @@ class TripViewModel(
                             error = ScreenError(
                                 if (fromComparison != null) ErrorAt.Window else ErrorAt.Timing,
                                 R.string.err_no_forecast,
+                                row = if (fromComparison != null) departure else null,
                             ),
                         )
                     }
@@ -1279,7 +1292,7 @@ class TripViewModel(
                         fromComparison != null && fromAnotherForecast -> it.copy(
                             evaluating = false,
                             inspecting = null,
-                            error = ScreenError(ErrorAt.Window, R.string.err_weather_changed),
+                            error = ScreenError(ErrorAt.Window, R.string.err_weather_changed, row = departure),
                         )
 
                         else -> it.copy(
@@ -1300,6 +1313,7 @@ class TripViewModel(
                         error = ScreenError(
                             if (fromComparison != null) ErrorAt.Window else ErrorAt.Timing,
                             R.string.err_detail, e.message ?: e.javaClass.simpleName,
+                            row = if (fromComparison != null) departure else null,
                         ),
                     )
                 }

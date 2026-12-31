@@ -1438,16 +1438,20 @@ class TripViewModelTest {
         // recreated activity's own delegate does, and retention must not
         // depend on the factory's identity.
         val store = androidx.lifecycle.ViewModelStore()
-        val newFactory = object : androidx.lifecycle.ViewModelProvider.Factory {
-            @Suppress("UNCHECKED_CAST")
-            override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T = TripViewModel(
-                fake, Gate(hostedConfirmed = true), Secrets(),
-                java.io.File(dirs, "weather").also { it.mkdirs() }.absolutePath,
-                java.io.File(dirs, "routes").also { it.mkdirs() }.absolutePath,
-                backgroundScope, dispatcher,
-            ) as T
+        // Built anew on every call: the recreated activity's factory is a
+        // fresh object, not the old one handed back.
+        val newFactory = {
+            object : androidx.lifecycle.ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T = TripViewModel(
+                    fake, Gate(hostedConfirmed = true), Secrets(),
+                    java.io.File(dirs, "weather").also { it.mkdirs() }.absolutePath,
+                    java.io.File(dirs, "routes").also { it.mkdirs() }.absolutePath,
+                    backgroundScope, dispatcher,
+                ) as T
+            }
         }
-        val provider = androidx.lifecycle.ViewModelProvider(store, newFactory)
+        val provider = androidx.lifecycle.ViewModelProvider(store, newFactory())
         val model = provider.get(TripViewModel::class.java)
         withWindow(model)
         runCurrent()
@@ -1461,7 +1465,7 @@ class TripViewModelTest {
         // The activity a rotation brings back is a different object with a
         // different delegate and a new factory of its own, asking the same
         // store — and is answered by this very model, not a new empty one.
-        val recreated = androidx.lifecycle.ViewModelProvider(store, newFactory)
+        val recreated = androidx.lifecycle.ViewModelProvider(store, newFactory())
         val again = recreated.get(TripViewModel::class.java)
         assertSame(model, again)
         assertNotNull("the compared window survives the re-obtain", again.state.value.comparison)
@@ -1469,10 +1473,46 @@ class TripViewModelTest {
         assertEquals("2026-12-13T06:00:00Z", again.state.value.departure)
         assertEquals(1, again.state.value.selectedSegment)
         assertNotNull("the imported bytes ride along", again.state.value.gpxBytes)
-        assertFalse(
-            "retention reached for app storage, which criterion 3 forbids",
-            dirs.walkTopDown().any { it.isFile },
-        )
+            assertFalse(
+                "retention reached for app storage, which criterion 3 forbids",
+                dirs.walkTopDown().any { it.isFile },
+            )
         dirs.deleteRecursively()
+    }
+
+    @Test
+    fun `opening a saved route retires the import sign of a pick it replaced`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.importStarted()
+            assertTrue("a pick being read is the route card working", model.state.value.importing)
+            model.openSaved("0123456789abcdef")
+            runCurrent()
+            assertFalse(
+                "the saved route replaced the pick, so the pick's sign must retire with it",
+                model.state.value.importing,
+            )
+            assertNull(model.state.value.error)
+        }
+    }
+
+    @Test
+    fun `a failed row inspection states itself on its row and nowhere else`() {
+        val fake = Fake()
+        viewModel(fake, Gate(hostedConfirmed = true)) { model, _ ->
+            withWindow(model)
+            model.compare()
+            runCurrent()
+            val comparison = model.state.value.comparison!!
+            fake.evaluate = """{"installed":false}"""
+            model.inspectCandidate("2026-12-13T06:05:00Z", comparison.stamp)
+            runCurrent()
+            val error = model.state.value.error
+            assertNotNull("the inspection answered with a failure", error)
+            assertEquals("2026-12-13T06:05:00Z", error!!.row)
+            assertEquals(ErrorAt.Window, error.at)
+            assertFalse("the inspection is not the Evaluate button's work", model.state.value.evaluating)
+            assertNull("its own sign retired with its answer", model.state.value.inspecting)
+        }
     }
 }

@@ -325,23 +325,25 @@ class ScreenCopy(private val context: Context) {
     }
 
     /** What one product's refresh attempt did, in the panel's words. */
-    private fun outcomePhrase(outcome: RefreshOutcome): String {
+    private fun outcomeSentence(outcome: RefreshOutcome): String {
         // Neutral about whose file is kept: the binding suppresses a snapshot
         // belonging to another cache and says so in a note, so this line must
         // not promise one the chosen cache has (issue #17 criterion 3). A
         // cache that publishes no longer-range model is not failing to
         // deliver one: an absence is said as an absence (issue #49 criterion
-        // 3), and it is the whole reason this line exists.
-        val phrase = when (outcome.status) {
-            "refreshed" -> str(R.string.outcome_refreshed)
-            "current" -> str(R.string.outcome_current)
-            "keeping" -> str(R.string.outcome_keeping)
-            "absent" -> str(R.string.outcome_absent)
-            "failed" -> str(R.string.outcome_failed, failurePhrase(outcome.kind, outcome.message))
-            else -> outcome.status
+        // 3), and it is the whole reason this line exists. Each product's
+        // account is one sentence, not a fragment joined into a line (issue
+        // #42 criterion 4); the binding's note is data, stated on its own.
+        val product = lower(productName(outcome.product))
+        val sentence = when (outcome.status) {
+            "refreshed" -> str(R.string.outcome_refreshed, product)
+            "current" -> str(R.string.outcome_current, product)
+            "keeping" -> str(R.string.outcome_keeping, product)
+            "absent" -> str(R.string.outcome_absent, product)
+            "failed" -> str(R.string.outcome_failed, product, failurePhrase(outcome.kind, outcome.message))
+            else -> str(R.string.outcome_status, product, outcome.status)
         }
-        return str(R.string.outcome_line, lower(productName(outcome.product)), phrase) +
-            (outcome.notes.firstOrNull()?.let { str(R.string.outcome_note, it) } ?: "")
+        return (listOf(sentence) + outcome.notes.map { str(R.string.outcome_note_line, it) }).joinToString("\n")
     }
 
     /**
@@ -353,8 +355,10 @@ class ScreenCopy(private val context: Context) {
     fun refreshLine(done: RefreshState.Done): String {
         if (done.products.isEmpty()) {
             // An address-level failure: nothing was asked of any product.
-            return str(R.string.err_detail, failurePhrase(done.kind, done.message)) +
-                (done.notes.firstOrNull()?.let { str(R.string.outcome_note, it) } ?: "")
+            return (
+                listOf(str(R.string.refresh_failed_at, failurePhrase(done.kind, done.message))) +
+                    done.notes.map { str(R.string.outcome_note_line, it) }
+                ).joinToString("\n")
         }
         val headline = when (done.status) {
             "ok" -> str(R.string.refresh_headline_ok)
@@ -362,7 +366,7 @@ class ScreenCopy(private val context: Context) {
             "failed" -> str(R.string.refresh_headline_failed)
             else -> done.status
         }
-        return "$headline " + done.products.joinToString("; ") { outcomePhrase(it) }
+        return (listOf(headline) + done.products.map { outcomeSentence(it) }).joinToString("\n")
     }
 
     /** The timeline state's own word, so a protocol token never prints as

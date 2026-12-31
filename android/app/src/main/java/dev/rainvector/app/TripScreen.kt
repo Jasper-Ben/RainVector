@@ -293,6 +293,7 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                     ComparisonCard(
                         comparison,
                         inspecting = state.inspecting,
+                        error = state.error,
                         onInspect = { departure -> model.inspectCandidate(departure, comparison.stamp) },
                     )
                 }
@@ -813,7 +814,7 @@ fun WindowCard(
  * not promise, and a row can be tapped to be asked where its trip is wet.
  */
 @Composable
-fun ComparisonCard(comparison: Comparison, inspecting: String?, onInspect: (String) -> Unit) {
+fun ComparisonCard(comparison: Comparison, inspecting: String?, error: ScreenError?, onInspect: (String) -> Unit) {
     val copy = rememberCopy()
     val recommendation = comparison.recommendation
     Card(Modifier.fillMaxWidth()) {
@@ -859,11 +860,17 @@ fun ComparisonCard(comparison: Comparison, inspecting: String?, onInspect: (Stri
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        copy.candidateLine(candidate),
-                        Modifier.weight(1f),
-                        fontWeight = if (candidate.departure == recommendation?.departure) FontWeight.Bold else null,
-                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            copy.candidateLine(candidate),
+                            fontWeight = if (candidate.departure == recommendation?.departure) FontWeight.Bold else null,
+                        )
+                        if (error?.row == candidate.departure) Text(
+                            copy.errorText(error),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                     if (inspecting == candidate.departure) WorkingIndicator(true)
                 }
             }
@@ -903,7 +910,9 @@ fun TimelineBlock(timeline: List<Stretch>, truncated: Boolean) {
  *  already left behind. */
 @Composable
 fun SectionError(at: ErrorAt, state: UiState) {
-    val error = state.error?.takeIf { it.at == at } ?: return
+    // A failure that names a comparison row states itself there instead
+    // (issue #42 criterion 6).
+    val error = state.error?.takeIf { it.at == at && it.row == null } ?: return
     val copy = rememberCopy()
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
         Text(copy.errorText(error), Modifier.padding(12.dp))

@@ -182,13 +182,17 @@ locale, so no sentence depends on the device's ambient one.
     <string name="refresh_headline_ok">Refresh finished.</string>
     <string name="refresh_headline_partial">The cache answered, but not for every product.</string>
     <string name="refresh_headline_failed">Refresh failed.</string>
-    <string name="outcome_line">%1$s: %2$s</string>
-    <string name="outcome_refreshed">newer forecast installed</string>
-    <string name="outcome_current">already current — nothing newer at the cache</string>
-    <string name="outcome_keeping">nothing newer was accepted; what stands came from elsewhere</string>
-    <string name="outcome_absent">this cache publishes nothing of it</string>
-    <string name="outcome_failed">failed — %1$s</string>
-    <string name="outcome_note">" (%1$s)"</string>
+    <!-- Each product's account of a refresh is one complete sentence, and
+         the binding's note is data stated on its own line (issue #42
+         criterion 4). -->
+    <string name="outcome_refreshed">The %1$s installed a newer forecast.</string>
+    <string name="outcome_current">The %1$s was already current — nothing newer stood at the cache.</string>
+    <string name="outcome_keeping">Nothing newer was accepted for the %1$s — what stands came from elsewhere.</string>
+    <string name="outcome_absent">This cache publishes nothing of the %1$s.</string>
+    <string name="outcome_failed">The %1$s failed — %2$s</string>
+    <string name="outcome_status">The %1$s answered: %2$s</string>
+    <string name="outcome_note_line">Its note said: %1$s</string>
+    <string name="refresh_failed_at">Refresh failed — %1$s</string>
     <string name="fail_unavailable">nothing answered at the cache address.</string>
     <string name="fail_unknown_host">the cache name did not resolve.</string>
     <string name="fail_untrusted">the cache certificate is not one this device trusts.</string>

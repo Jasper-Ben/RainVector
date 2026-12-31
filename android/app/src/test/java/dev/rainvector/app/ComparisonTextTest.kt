@@ -301,9 +301,9 @@ class ComparisonTextTest {
             ),
         )
         val line = copy.refreshLine(done)
-        assertTrue(line, line.contains("nowcast: newer forecast installed"))
+        assertTrue(line, line.contains("The nowcast installed a newer forecast."))
         assertTrue("one failure stands out and does not swallow the success: $line",
-            line.contains("longer-range model: failed — nothing answered"))
+            line.contains("The longer-range model failed — nothing answered at the cache address."))
         assertTrue("the aggregate verdict is there too: $line", line.startsWith("The cache answered"))
 
         val quiet = copy.refreshLine(RefreshState.Done(
@@ -314,9 +314,10 @@ class ComparisonTextTest {
             ),
         ))
         assertTrue("an absence must be said as an absence: $quiet",
-            quiet.contains("longer-range model: this cache publishes nothing of it") &&
-                quiet.contains("the cache publishes no longer-range"))
-        assertTrue("a current product says so plainly: $quiet", quiet.contains("nowcast: already current"))
+            quiet.contains("This cache publishes nothing of the longer-range model.") &&
+                quiet.contains("Its note said: the cache publishes no longer-range"))
+        assertTrue("a current product says so plainly: $quiet",
+            quiet.contains("The nowcast was already current"))
     }
 
     @Test
