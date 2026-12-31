@@ -65,9 +65,9 @@ locale, so no sentence depends on the device's ambient one.
     <string name="snapshot_stale_limit">Forecast %1$s — age %2$s — stale: older than the %3$s freshness limit</string>
 
     <!-- Durations, whole seconds in, traveler's words out -->
-    <string name="dur_seconds">%1$d s</string>
-    <string name="dur_minutes">%1$d min</string>
-    <string name="dur_min_sec">%1$d min %2$d s</string>
+    <string name="dur_seconds">%1$s s</string>
+    <string name="dur_minutes">%1$s min</string>
+    <string name="dur_min_sec">%1$s min %2$s s</string>
 
     <!-- The route card -->
     <string name="route_title">Route</string>
@@ -76,7 +76,10 @@ locale, so no sentence depends on the device's ambient one.
     <string name="route_select_multi">Select one continuous segment:</string>
     <string name="route_select_one">One continuous segment:</string>
     <string name="route_timing">Timing:</string>
+    <string name="timing_by_speed">By speed</string>
+    <string name="timing_recorded_trip">Recorded trip</string>
     <string name="route_speed">speed</string>
+    <string name="route_speed_invalid">That is not a speed yet — the trip keeps the last speed it was timed with, until this field holds a number.</string>
     <string name="route_kmh">km/h</string>
     <string name="route_recorded">recorded timings</string>
     <string name="route_recorded_none">recorded timings (this segment has none)</string>
@@ -87,7 +90,7 @@ locale, so no sentence depends on the device's ambient one.
     <string name="saved_travel_recorded">recorded timings</string>
     <string name="saved_travel_speed">%1$s km/h</string>
     <string name="saved_travel_none">clock chosen when used</string>
-    <string name="saved_row">%1$s — segment %2$d, %3$s</string>
+    <string name="saved_row">%1$s — segment %2$s, %3$s</string>
     <string name="saved_open">Open</string>
     <string name="saved_delete">Delete</string>
     <string name="saved_name_label">Name this route</string>
@@ -116,6 +119,9 @@ locale, so no sentence depends on the device's ambient one.
     <string name="stretch_where">%1$s km to %2$s km</string>
     <string name="stretch_answered">%1$s answered</string>
     <string name="stretch_unknown">no forecast</string>
+    <string name="stretch_state_dry">dry</string>
+    <string name="stretch_state_wet">wet</string>
+    <string name="stretch_state_below">below-wet-threshold</string>
     <string name="stretch_unknown_tail">" — the forecast says nothing there"</string>
     <string name="stretch_depth">%1$s mm</string>
     <string name="stretch_peak">peak %1$s mm/h</string>
@@ -135,26 +141,26 @@ locale, so no sentence depends on the device's ambient one.
     <string name="comparison_by_timings">" by %1$s timings"</string>
     <plurals name="rec_sole">
         <item quantity="one">Recommended %1$s — the only candidate tested, fully covered%3$s</item>
-        <item quantity="other">Recommended %1$s — the only fully covered candidate of the %2$d tested%3$s</item>
+        <item quantity="other">Recommended %1$s — the only fully covered candidate of the %2$s tested%3$s</item>
     </plurals>
-    <string name="rec_best">Recommended %1$s — best of the %2$d fully covered candidates%3$s</string>
+    <string name="rec_best">Recommended %1$s — best of the %2$s fully covered candidates%3$s</string>
     <string name="rec_by">" by rain depth, then wet duration, then earliest departure"</string>
     <string name="rank_sole_none">The one departure tested had its whole trip covered; nothing here is claimed about the instants around it.</string>
     <plurals name="rank_sole_others">
         <item quantity="one">It was not ranked ahead of the other one — it had no complete trip to rank — and nothing is claimed about the instants between them.</item>
-        <item quantity="other">It was not ranked ahead of the other %1$d — they had no complete trip to rank — and nothing is claimed about the instants between them.</item>
+        <item quantity="other">It was not ranked ahead of the other %1$s — they had no complete trip to rank — and nothing is claimed about the instants between them.</item>
     </plurals>
-    <string name="rank_scope">That is the best among the %1$d departures tested here, not a claim about every instant between them.</string>
+    <string name="rank_scope">That is the best among the %1$s departures tested here, not a claim about every instant between them.</string>
     <string name="comparison_no_rec">No recommendation</string>
     <string name="comparison_no_rec_default">every candidate has travel time the forecast cannot speak for, which is not evidence of a dry ride</string>
     <plurals name="comparison_covered">
-        <item quantity="one">Covered: %1$d of %2$d candidate.</item>
-        <item quantity="other">Covered: %1$d of %2$d candidates.</item>
+        <item quantity="one">Covered: %1$s of %2$s candidate.</item>
+        <item quantity="other">Covered: %1$s of %2$s candidates.</item>
     </plurals>
     <string name="comparison_all">All candidates</string>
     <plurals name="comparison_note">
         <item quantity="one">Every answer here is a deterministic nowcast over the %1$d departure tested — minutes around it are not answered, and no rain probabilities or promise of staying dry is implied.</item>
-        <item quantity="other">Every answer here is a deterministic nowcast over the %1$d departures tested — minutes between them are not answered, and no rain probabilities or promise of staying dry is implied.</item>
+        <item quantity="other">Every answer here is a deterministic nowcast over the %1$s departures tested — minutes between them are not answered, and no rain probabilities or promise of staying dry is implied.</item>
     </plurals>
     <string name="comparison_tap">Tap a departure for where and when its trip is wet.</string>
     <string name="cand_no_estimate">%1$s · no estimate: %2$s%3$s</string>
@@ -202,5 +208,6 @@ locale, so no sentence depends on the device's ambient one.
     <string name="err_saved_nothing">There is nothing to save yet: import a GPX and select one continuous segment.</string>
     <string name="err_saved_name">Give the saved route a name you will look for it under.</string>
     <string name="err_import_empty">The picker offered no contents.</string>
+    <string name="err_import_unreadable">The picked file could not be read.</string>
     <string name="err_detail">%1$s</string>
 </resources>

@@ -157,6 +157,17 @@ class TripScreenScreenshotTest {
         compose.waitForIdle()
         compose.onNode(hasText(text(R.string.refresh_headline_ok), substring = true)).assertIsDisplayed()
 
+        // A route imported and a segment chosen — the state behind the
+        // screen's deepest card stack — so the captured frame holds the
+        // departure window too: every section of content sits inside the
+        // scaffold, the comparison included (issue #42 criterion 2).
+        model.imported("gpx".toByteArray(), model.importStarted())
+        model.selectSegment(1)
+        compose.waitForIdle()
+        compose.onNodeWithText(text(R.string.route_timing)).performScrollTo().assertExists()
+        compose.onNodeWithText(text(R.string.window_title)).performScrollTo().assertExists()
+        compose.onNodeWithText(text(R.string.window_compare)).assertExists()
+
         val picture = File(
             System.getProperty("rainvector.screenshot.dir", "build/reports/screenshots"),
             "trip-screen.png",

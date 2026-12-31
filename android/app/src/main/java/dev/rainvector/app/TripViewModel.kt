@@ -83,7 +83,12 @@ sealed class ConnectionState {
         val message: String?,
         val forecasts: List<String>,
         val key: Int = 0,
-    ) : ConnectionState()
+    ) : ConnectionState() {
+        /** The sentence of the editor guard that refused this Save, if any
+         *  — named, so the screen never has to read 0 as "none" (issue #42
+         *  criterion 4). */
+        val guardKey: Int? get() = key.takeIf { it != 0 }
+    }
 }
 
 data class UiState(
@@ -119,6 +124,10 @@ data class UiState(
     val segments: List<SegmentInfo>? = null,
     val selectedSegment: Long = 0,
     val speedKMH: Double = 15.0,
+    // The speed field's raw text: an unfinished number stays on the field
+    // where it was typed, and the last valid speed keeps its meaning until
+    // a valid one replaces it (issue #38, timing controls).
+    val speedText: String = "15.0",
     val useRecorded: Boolean = false,
     // Has the traveler laid a hand on the clock at all? The screen shows a
     // speed to anyone, but a screen nobody touched states no preference,
@@ -496,7 +505,10 @@ class TripViewModel(
     fun importFailed(detail: String?, generation: Long) {
         _state.update {
             if (it.inputGeneration != generation) it
-            else it.copy(error = ScreenError(ErrorAt.Route, R.string.err_detail, detail))
+            else it.copy(
+                error = if (detail != null) ScreenError(ErrorAt.Route, R.string.err_detail, detail)
+                else ScreenError(ErrorAt.Route, R.string.err_import_unreadable),
+            )
         }
     }
 
@@ -518,7 +530,27 @@ class TripViewModel(
     }
 
     fun setSpeed(kmh: Double) {
-        mutate { it.copy(speedKMH = kmh, useRecorded = false, timingChosen = true, timedRoute = null).superseded() }
+        mutate {
+            it.copy(
+                speedKMH = kmh, speedText = kmh.toString(),
+                useRecorded = false, timingChosen = true, timedRoute = null,
+            ).superseded()
+        }
+    }
+
+    /** The speed field's raw text. Text that is not yet a number stays on
+     *  the field and changes no timing; the emptiness is stated beside the
+     *  field by the screen, never as a silent return to the default
+     *  (issue #38, timing controls). */
+    fun setSpeedText(raw: String) {
+        mutate {
+            val parsed = raw.toDoubleOrNull()?.takeIf { one -> one > 0.0 }
+            if (parsed == null) it.copy(speedText = raw)
+            else it.copy(
+                speedText = raw, speedKMH = parsed,
+                useRecorded = false, timingChosen = true, timedRoute = null,
+            ).superseded()
+        }
     }
 
     fun setUseRecorded(use: Boolean) {
@@ -576,6 +608,11 @@ class TripViewModel(
                     snapshot = null,
                     result = null,
                     comparison = null,
+                    // A call in flight for the old source publishes under
+                    // the old generation and is discarded; its work signs
+                    // retire with it, or "working…" would outlive the work.
+                    evaluating = false,
+                    comparing = false,
                     refresh = RefreshState.Idle,
                 )
             }
@@ -780,7 +817,12 @@ class TripViewModel(
             } catch (e: Exception) {
                 _state.update {
                     if (it.draftBase != typed) it
-                    else it.copy(error = ScreenError(ErrorAt.Source, R.string.err_detail, e.localizedMessage))
+                    else it.copy(
+                        error = ScreenError(
+                            ErrorAt.Source, R.string.err_detail,
+                            e.localizedMessage ?: e.javaClass.simpleName,
+                        ),
+                    )
                 }
                 return@launch
             }
@@ -1389,6 +1431,7 @@ class TripViewModel(
                         selectedSegment = if (segments.any { one -> one.index == segment }) segment else 0,
                         useRecorded = travel == "recorded",
                         speedKMH = if (travel == "speed" && speed != null) speed else it.speedKMH,
+                        speedText = if (travel == "speed" && speed != null) speed.toString() else it.speedText,
                         timingChosen = travel.isNotEmpty(),
                     )
                 }

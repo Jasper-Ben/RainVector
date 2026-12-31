@@ -240,7 +240,7 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                     )
                 }
                 RouteCard(state, onPick = { picker.launch(arrayOf("*/*")) }, onSelect = model::selectSegment,
-                    onSpeed = model::setSpeed, onRecorded = model::setUseRecorded)
+                    onSpeedText = model::setSpeedText, onRecorded = model::setUseRecorded)
                 SavedRoutesCard(state, onName = model::setSavedName, onSave = model::saveRoute,
                     onOpen = model::openSaved, onDelete = model::deleteSaved)
                 if (state.segments != null && state.selectedSegment >= 1) {
@@ -259,6 +259,17 @@ fun TripScreen(model: TripViewModel, onPicked: (android.net.Uri?) -> Unit) {
                         Button(onClick = model::evaluate) { Text(stringResource(R.string.evaluate_button)) }
                         WorkingIndicator(state.evaluating)
                     }
+                    // The window belongs to the chosen segment as much as
+                    // the timing does: a route imported and a segment chosen
+                    // but no window card mounted would leave the comparison
+                    // unreachable (issue #42 criterion 2).
+                    WindowCard(
+                        state,
+                        onEarliest = model::setEarliest,
+                        onLatest = model::setLatest,
+                        onSpacing = model::setSpacing,
+                        onCompare = model::compare,
+                    )
                 }
                 state.result?.let { ResultCard(it) }
                 state.comparison?.let { comparison ->
@@ -392,7 +403,10 @@ fun SourceEditor(
                     )
                     // The editor's own guards name their sentence; what the
                     // endpoint answered is quoted beside its kind.
-                    connection.key != 0 -> Text(stringResource(connection.key), color = MaterialTheme.colorScheme.error)
+                    connection.guardKey != null -> Text(
+                        stringResource(connection.guardKey!!),
+                        color = MaterialTheme.colorScheme.error,
+                    )
                     connection.kind == "address" && connection.message == null ->
                         Text(stringResource(R.string.conn_no_address), color = MaterialTheme.colorScheme.error)
                     else -> Text(
@@ -502,7 +516,7 @@ fun RouteCard(
     state: UiState,
     onPick: () -> Unit,
     onSelect: (Long) -> Unit,
-    onSpeed: (Double) -> Unit,
+    onSpeedText: (String) -> Unit,
     onRecorded: (Boolean) -> Unit,
 ) {
     val copy = rememberCopy()
@@ -535,37 +549,54 @@ fun RouteCard(
                 if (state.selectedSegment >= 1) {
                     val chosen = segments.firstOrNull { it.index == state.selectedSegment }
                     Text(stringResource(R.string.route_timing))
-                    Row(Modifier, Arrangement.Start) {
-                        RadioButton(
+                    // Two ways to time a segment, chosen as one mutually
+                    // exclusive decision — a segmented control says that
+                    // better than two radios side by side (issue #38,
+                    // timing controls).
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        SegmentedButton(
                             selected = !state.useRecorded,
-                            onClick = { onSpeed(state.speedKMH) },
-                        )
-                        Text(stringResource(R.string.route_speed))
-                        OutlinedTextField(
-                            value = state.speedKMH.toString(),
-                            onValueChange = { it.toDoubleOrNull()?.let(onSpeed) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.width(110.dp),
-                            singleLine = true,
-                        )
-                        Text(stringResource(R.string.route_kmh))
-                    }
-                    Row(
-                        Modifier.selectable(selected = state.useRecorded, enabled = chosen?.recordedUsable == true,
-                            onClick = { onRecorded(true) }),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(
+                            onClick = { onRecorded(false) },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                        ) { Text(stringResource(R.string.timing_by_speed)) }
+                        SegmentedButton(
                             selected = state.useRecorded,
                             enabled = chosen?.recordedUsable == true,
                             onClick = { onRecorded(true) },
-                        )
-                        Text(
-                            stringResource(
-                                if (chosen?.recordedUsable == false) R.string.route_recorded_none
-                                else R.string.route_recorded,
-                            ),
-                        )
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (chosen?.recordedUsable == false) R.string.route_recorded_none
+                                    else R.string.timing_recorded_trip,
+                                ),
+                            )
+                        }
+                    }
+                    if (!state.useRecorded) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                // The raw text stands in the field until it
+                                // is a number: clearing it must not quietly
+                                // return the trip to a default speed.
+                                value = state.speedText,
+                                onValueChange = onSpeedText,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.width(110.dp),
+                                singleLine = true,
+                            )
+                            Text(stringResource(R.string.route_kmh))
+                        }
+                        if (state.speedText.toDoubleOrNull() == null) {
+                            Text(
+                                stringResource(R.string.route_speed_invalid),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
                 }
             }

@@ -45,12 +45,12 @@ class ScreenCopy(private val context: Context) {
 
     fun formatDuration(seconds: Long?): String = when {
         seconds == null -> "?"
-        seconds < 60 -> str(R.string.dur_seconds, seconds)
-        seconds % 60 == 0L -> str(R.string.dur_minutes, seconds / 60)
+        seconds < 60 -> str(R.string.dur_seconds, seconds.toString())
+        seconds % 60 == 0L -> str(R.string.dur_minutes, (seconds / 60).toString())
         // The odd seconds stay on the duration: a wet stretch of 10 min 40 s
         // and one of 11 min are different answers, and both print "10 min"
         // the moment the seconds are dropped.
-        else -> str(R.string.dur_min_sec, seconds / 60, seconds % 60)
+        else -> str(R.string.dur_min_sec, (seconds / 60).toString(), (seconds % 60).toString())
     }
 
     /** How finely this product answers, in its own units — never another
@@ -92,9 +92,15 @@ class ScreenCopy(private val context: Context) {
      * rounded its percentage up to 100% would state a covered trip
      * (DESIGN.md 6.3) — the one thing coverage exists to keep apart.
      */
+    /** The share, floored to a tenth of a percent: the number which
+     *  survives the durations arriving in whole seconds, and only ever
+     *  rounded down (DESIGN.md 6.3). */
+    private fun shareOf(coveragePercent: Double): String =
+        String.format(Locale.ROOT, "%.1f", floor(coveragePercent * 10.0) / 10.0)
+
     fun coveragePhrase(metrics: TripMetrics): String {
         if (metrics.complete) return str(R.string.cov_complete)
-        val share = String.format(Locale.ROOT, "%.1f", floor(metrics.coveragePercent * 10.0) / 10.0)
+        val share = shareOf(metrics.coveragePercent)
         val covered = formatDuration(metrics.coveredSeconds)
         val total = formatDuration(metrics.totalSeconds)
         // Where the truncated durations do differ they are worth setting out,
@@ -110,7 +116,7 @@ class ScreenCopy(private val context: Context) {
      *  criterion 4). */
     fun resultCoverage(metrics: TripMetrics): String {
         if (metrics.complete) return str(R.string.result_coverage_complete)
-        val share = String.format(Locale.ROOT, "%.1f", floor(metrics.coveragePercent * 10.0) / 10.0)
+        val share = shareOf(metrics.coveragePercent)
         val covered = formatDuration(metrics.coveredSeconds)
         val total = formatDuration(metrics.totalSeconds)
         val where = if (covered == total) "" else str(R.string.cov_durations, covered, total)
@@ -141,12 +147,15 @@ class ScreenCopy(private val context: Context) {
     /** How many candidates the ranking could choose among, of how many
      *  were tested — the count that makes a recommendation what it is. */
     fun comparisonCovered(comparison: Comparison): String =
-        plural(R.plurals.comparison_covered, comparison.candidates.size, comparison.covered, comparison.candidates.size)
+        plural(
+            R.plurals.comparison_covered, comparison.candidates.size,
+            comparison.covered.toString(), comparison.candidates.size.toString(),
+        )
 
     /** What a comparison never can say, stated once for the whole panel
      *  and not per row (issue #50 criterion 4). */
     fun comparisonNote(comparison: Comparison): String =
-        plural(R.plurals.comparison_note, comparison.candidates.size, comparison.candidates.size)
+        plural(R.plurals.comparison_note, comparison.candidates.size, comparison.candidates.size.toString())
 
     /** The window as the instants it was asked with, dates and all: two
      *  endpoints on either side of midnight are not the same window their
@@ -172,9 +181,9 @@ class ScreenCopy(private val context: Context) {
         return when {
             comparison.covered == 1 -> plural(
                 R.plurals.rec_sole, comparison.candidates.size,
-                departure, comparison.candidates.size, by,
+                departure, comparison.candidates.size.toString(), by,
             )
-            else -> str(R.string.rec_best, departure, comparison.covered, by)
+            else -> str(R.string.rec_best, departure, comparison.covered.toString(), by)
         }
     }
 
@@ -191,10 +200,10 @@ class ScreenCopy(private val context: Context) {
             return if (others <= 0) {
                 str(R.string.rank_sole_none)
             } else {
-                plural(R.plurals.rank_sole_others, others, others)
+                plural(R.plurals.rank_sole_others, others, others.toString())
             }
         }
-        return str(R.string.rank_scope, comparison.candidates.size)
+        return str(R.string.rank_scope, comparison.candidates.size.toString())
     }
 
     /**
@@ -287,7 +296,7 @@ class ScreenCopy(private val context: Context) {
             stretch.peakMMPerHour?.takeIf { it > 0.0 }?.let { str(R.string.stretch_peak, fixed1(it)) },
         ).joinToString(", ")
         return listOfNotNull(
-            "${stretch.state} · $whenAlong · $where",
+            "${stretchStateLabel(stretch.state)} · $whenAlong · $where",
             measured.takeIf { it.isNotEmpty() },
             answered,
         ).joinToString(" · ")
@@ -303,7 +312,7 @@ class ScreenCopy(private val context: Context) {
     }
 
     fun savedRow(route: SavedRouteInfo): String =
-        str(R.string.saved_row, route.summary, route.segment, savedTravel(route))
+        str(R.string.saved_row, route.summary, route.segment.toString(), savedTravel(route))
 
     /** What a failed cache request of some kind means in the screen's words. */
     private fun failurePhrase(kind: String?, message: String?): String = when (kind) {
@@ -356,6 +365,16 @@ class ScreenCopy(private val context: Context) {
             else -> done.status
         }
         return "$headline " + done.products.joinToString("; ") { outcomePhrase(it) }
+    }
+
+    /** The timeline state's own word, so a protocol token never prints as
+     *  interface text (issue #42 criterion 4); an unknown token prints as
+     *  the data it is. */
+    private fun stretchStateLabel(state: String): String = when (state) {
+        "dry" -> str(R.string.stretch_state_dry)
+        "wet" -> str(R.string.stretch_state_wet)
+        "below-wet-threshold" -> str(R.string.stretch_state_below)
+        else -> state
     }
 
     /** What the screen states for a failure [ScreenError] the ViewModel named. */
