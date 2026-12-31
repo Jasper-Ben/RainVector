@@ -1156,17 +1156,28 @@ class TripViewModel(
         val registration = _state.updateAndGet {
             // Asking evaluates the same inputs a comparison would rank: an
             // evaluation asked for supersedes — and silences — a compare
-            // still in flight, and the other way round. The snapshot the
-            // call will answer against is read in this same update: a
-            // refresh that published between the read above and this
-            // registration is a refresh this call saw, not one that
-            // supersedes it — otherwise its sign would retire before the
-            // call even registered, and its answer would be discarded for
-            // weather that predates the ask.
-            it.copy(
+            // still in flight, and the other way round. Everything the
+            // request will carry — source, snapshot, window, the candidate
+            // it was asked for — is read in this same update: a save that
+            // switched the source, or a refresh that replaced the
+            // comparison, between the first read above and this
+            // registration has already moved the state, and an answer
+            // must never travel from one source's record into the other's
+            // screen (DESIGN.md 4.3.1; issue #1 story 39).
+            if (fromComparison != null && it.comparison?.stamp != fromComparison) it
+            else it.copy(
                 inputGeneration = it.inputGeneration + 1,
                 evaluating = true, comparing = false,
             )
+        }
+        if (fromComparison != null && registration.comparison?.stamp != fromComparison) {
+            // The comparison this row belongs to retired between the tap's
+            // check and the registration; say so the way a replaced
+            // comparison is said, and ask nothing of the cache.
+            _state.update {
+                it.copy(error = ScreenError(ErrorAt.Window, R.string.err_comparison_replaced))
+            }
+            return
         }
         val mine = registration.inputGeneration
         val weather = registration.snapshotGeneration
@@ -1184,15 +1195,17 @@ class TripViewModel(
         }
         scope.launch(io) {
             try {
-                val timed = timedRoute(current, bytes)
+                val bytesForCall = registration.gpxBytes ?: return@launch
+                val timed = timedRoute(registration, bytesForCall)
                 val request = JSONObject()
                     .put("timedRoute", JSONObject(timed))
                     .put("dir", weatherDir)
-                    // The evaluation reads the selected source's record and
-                    // no other's: after a switch this trip is either
+                    // The evaluation reads the source selected when the
+                    // call was asked — the one this registration names —
+                    // and no other's: after a switch this trip is either
                     // answered from the new cache's weather or it says
                     // there is none (issue #17 criterion 3).
-                    .put("base", current.source.base)
+                    .put("base", registration.source.base)
                     // Blank means now, resolved here: the binding takes only
                     // instants, never words (mobile.EvaluateTrip).
                     .put("departure", departure.ifBlank { Instant.now().toString() })
@@ -1203,7 +1216,7 @@ class TripViewModel(
                     // between the list and the tap, and an older verdict
                     // about which product was too old would greet the
                     // traveler from a fresh clock (issue #50 criterion 5).
-                    _state.value.comparison?.answerTime?.let { request.put("now", it) }
+                    registration.comparison?.answerTime?.let { request.put("now", it) }
                 }
                 val answer = JSONObject(backend.evaluateTrip(request.toString()))
                 if (!answer.optBoolean("installed", true)) {
@@ -1276,9 +1289,10 @@ class TripViewModel(
             return
         }
         val registration = _state.updateAndGet {
-            // The snapshot is registered with the request in one update, as
-            // in evaluateAt: what a comparison answers against is the
-            // weather standing when it was asked, never an earlier reading.
+            // Everything the request will carry — source, snapshot, window
+            // — is registered in one update, as in evaluateAt: a window
+            // compared against one source's weather cannot publish into
+            // another's screen (DESIGN.md 4.3.1).
             it.copy(
                 inputGeneration = it.inputGeneration + 1,
                 comparing = true, evaluating = false,
@@ -1294,14 +1308,15 @@ class TripViewModel(
         scope.launch(io) {
             try {
                 val now = Instant.now().toString()
-                val timed = timedRoute(current, bytes)
+                val bytesForCall = registration.gpxBytes ?: return@launch
+                val timed = timedRoute(registration, bytesForCall)
                 val request = JSONObject()
                     .put("timedRoute", JSONObject(timed))
                     .put("dir", weatherDir)
-                    .put("base", current.source.base)
-                    .put("earliest", current.earliest.ifBlank { now })
-                    .put("latest", current.latest.ifBlank { now })
-                    .put("spacingSeconds", current.spacingMinutes * 60L)
+                    .put("base", registration.source.base)
+                    .put("earliest", registration.earliest.ifBlank { now })
+                    .put("latest", registration.latest.ifBlank { now })
+                    .put("spacingSeconds", registration.spacingMinutes * 60L)
                     // The answer instant travels with the window: the rows
                     // a tap inspects later are re-answered at this very
                     // instant, and the ranking must be the one those verdicts
