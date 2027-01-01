@@ -8,7 +8,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Parcelable
 import android.provider.OpenableColumns
-import android.text.format.DateFormat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -29,7 +28,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -773,6 +771,7 @@ fun SourceEditor(
     onClearCredential: () -> Unit,
     onChooseHosted: () -> Unit,
 ) {
+    val copy = rememberCopy()
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(stringResource(R.string.source_own_title), style = MaterialTheme.typography.titleMedium)
@@ -787,7 +786,7 @@ fun SourceEditor(
                 label = { Text(stringResource(R.string.source_address)) },
                 singleLine = true,
                 isError = state.draftProblem != null,
-                supportingText = state.draftProblem?.let { { Text(it) } },
+                supportingText = state.draftProblem?.let { { Text(stringResource(R.string.cache_invalid)) } },
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
@@ -839,7 +838,7 @@ fun SourceEditor(
                     connection.kind == "address" && connection.message == null ->
                         Text(stringResource(R.string.conn_no_address), color = MaterialTheme.colorScheme.error)
                     else -> Text(
-                        stringResource(R.string.conn_fail, connection.kind ?: "?", connection.message ?: ""),
+                        copy.connectionFailure(connection.kind),
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
@@ -880,7 +879,10 @@ fun SnapshotCard(
             }
             val snapshot = state.snapshot
             when {
-                snapshot == null -> Text(stringResource(R.string.weather_reading))
+                state.snapshotLoading -> Text(stringResource(R.string.weather_reading))
+                state.snapshotStatusFailed -> Text(stringResource(R.string.err_weather_status))
+                snapshot == null -> Unit
+                !snapshot.installed && snapshot.notices.any { it.code == "status-record-unreadable" } -> Unit
                 !snapshot.installed -> Text(stringResource(R.string.weather_none))
                 else -> {
                     // Each product states its own verdict, age and reach: a
@@ -891,9 +893,11 @@ fun SnapshotCard(
                     // bytes came from, which after a source change is not
                     // the one the traveler stands on (issue #43 criterion 5).
                     snapshot.products.forEach { product -> ProductBlock(copy, product) }
-                    snapshot.notes.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
-                    ProvenanceBlock(snapshot.provenance)
+                    ProvenanceBlock(snapshot.provenanceParts)
                 }
+            }
+            if (!state.snapshotLoading) {
+                snapshot?.notices?.forEach { Text(copy.noticeText(it), style = MaterialTheme.typography.bodySmall) }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onRefresh, enabled = state.refresh != RefreshState.Running) {
@@ -909,6 +913,9 @@ fun SnapshotCard(
             // the same screen the app bar opens, from the card the source
             // left behind.
             TextButton(onClick = onSettings) { Text(stringResource(R.string.settings_entry)) }
+            if (state.selectedCredentialReadFailed) {
+                Text(stringResource(R.string.err_credential_read), color = MaterialTheme.colorScheme.error)
+            }
             SectionError(ErrorAt.Weather, state)
         }
     }
@@ -928,10 +935,7 @@ fun ProductBlock(copy: ScreenCopy, product: ProductInfo, live: Boolean = true) {
         when {
             !product.installed -> Text(stringResource(R.string.product_uninstalled))
             !product.usable -> Text(
-                stringResource(
-                    R.string.product_unreadable,
-                    product.failure ?: product.reason ?: "?",
-                ),
+                stringResource(R.string.product_unreadable),
             )
             else -> {
                 val (age, stale) = if (live) liveAge(product, nowTick())
@@ -944,13 +948,15 @@ fun ProductBlock(copy: ScreenCopy, product: ProductInfo, live: Boolean = true) {
                         copy.dateTime(product.validTo),
                     ),
                 )
-                Text(
-                    stringResource(
-                        R.string.product_measured,
-                        copy.dateTime(product.measuredFrom),
-                        copy.dateTime(product.measuredTo),
-                    ),
-                )
+                if (product.measuredFrom != null && product.measuredTo != null) {
+                    Text(
+                        stringResource(
+                            R.string.product_measured,
+                            copy.dateTime(product.measuredFrom),
+                            copy.dateTime(product.measuredTo),
+                        ),
+                    )
+                }
                 Text(copy.resolutionLine(product), style = MaterialTheme.typography.bodySmall)
                 Text(stringResource(R.string.product_from, product.base ?: "?"))
                 // Whichever minutes this product did or did not answer of
@@ -990,7 +996,9 @@ fun RouteCard(
                 WorkingIndicator(state.importing)
             }
             val segments = state.segments
-            if (segments == null && !state.importing) {
+            if (state.openingSavedId != null) {
+                Text(stringResource(R.string.route_opening))
+            } else if (segments == null && !state.importing) {
                 // While a picked file is still being read there is no
                 // answer yet, and "no route imported" would be the wrong
                 // one (issue #42 criterion 6).
@@ -1026,7 +1034,7 @@ fun RouteCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         RadioButton(selected = state.selectedSegment == segment.index, onClick = { onSelect(segment.index) })
-                        Text(segment.summary)
+                        Text(copy.segmentDescription(segment.description))
                     }
                 }
                 if (state.selectedSegment >= 1) {
@@ -1106,7 +1114,11 @@ fun SavedRoutesCard(
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(stringResource(R.string.saved_title), style = MaterialTheme.typography.titleMedium)
-            if (state.saved.isEmpty()) {
+            if (state.savedLoading) {
+                Text(stringResource(R.string.saved_reading))
+            } else if (state.savedListFailed) {
+                Text(stringResource(R.string.err_saved_list))
+            } else if (state.saved.isEmpty()) {
                 Text(stringResource(R.string.saved_empty))
             }
             state.saved.forEach { route ->
@@ -1118,9 +1130,20 @@ fun SavedRoutesCard(
                     Column(Modifier.weight(1f)) {
                         Text(route.name, fontWeight = FontWeight.Bold)
                         Text(copy.savedRow(route), style = MaterialTheme.typography.bodySmall)
+                        if (route.id in state.deletingSavedIds) {
+                            Text(stringResource(R.string.saved_deleting), style = MaterialTheme.typography.bodySmall)
+                        }
                     }
-                    TextButton(onClick = { onOpen(route.id) }) { Text(stringResource(R.string.saved_open)) }
-                    TextButton(onClick = { onDelete(route.id) }) { Text(stringResource(R.string.saved_delete)) }
+                    TextButton(
+                        onClick = { onOpen(route.id) },
+                        enabled = route.id !in state.deletingSavedIds,
+                    ) { Text(stringResource(R.string.saved_open)) }
+                    WorkingIndicator(state.openingSavedId == route.id)
+                    TextButton(
+                        onClick = { onDelete(route.id) },
+                        enabled = route.id !in state.deletingSavedIds && state.openingSavedId != route.id,
+                    ) { Text(stringResource(R.string.saved_delete)) }
+                    WorkingIndicator(route.id in state.deletingSavedIds)
                 }
             }
             OutlinedTextField(
@@ -1130,11 +1153,17 @@ fun SavedRoutesCard(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Button(
-                onClick = onSave,
-                enabled = state.gpxBytes != null && state.selectedSegment >= 1,
-            ) {
-                Text(stringResource(R.string.saved_button))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onSave,
+                    enabled = state.gpxBytes != null && state.selectedSegment >= 1 && !state.savingRoute,
+                ) {
+                    Text(stringResource(R.string.saved_button))
+                }
+                if (state.savingRoute) {
+                    WorkingIndicator(true)
+                    Text(stringResource(R.string.saved_saving))
+                }
             }
             Text(
                 stringResource(R.string.saved_privacy),
@@ -1159,10 +1188,7 @@ fun ResultCard(result: TripResult, selectedBase: String) {
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.error,
                 )
-                Text(
-                    metrics.noEstimateReason
-                        ?: stringResource(R.string.result_no_estimate_default),
-                )
+                Text(copy.noEstimateReason(metrics.noEstimateReason))
             } else {
                 Text(stringResource(R.string.metrics_rain, metrics.rainMM?.let { copy.fixed2(it) } ?: "?"))
                 Text(
@@ -1182,19 +1208,21 @@ fun ResultCard(result: TripResult, selectedBase: String) {
             result.products.forEach { product -> ProductBlock(copy, product, live = !result.fromComparison) }
             copy.mixedSourceNote(result.products)?.let { Text(it) }
             copy.fallbackNotes(result.products, selectedBase).forEach { Text(it) }
-            ProvenanceBlock(result.weather.provenance)
+            result.weather.notices.forEach { Text(copy.noticeText(it)) }
+            ProvenanceBlock(result.weather.provenanceParts)
         }
     }
 }
 
 @Composable
-fun ProvenanceBlock(provenance: List<String>) {
+fun ProvenanceBlock(provenance: List<ProvenancePart>) {
     if (provenance.isEmpty()) return
+    val copy = rememberCopy()
     Text(stringResource(R.string.provenance_title), fontWeight = FontWeight.Bold)
     // The indent belongs to the layout, not to leading spaces in the
     // sentence, so a right-to-left translation indents on its own edge.
     provenance.forEach {
-        Text(it, Modifier.padding(start = 16.dp), style = MaterialTheme.typography.bodySmall)
+        Text(copy.provenanceText(it), Modifier.padding(start = 16.dp), style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -1215,7 +1243,6 @@ private fun DepartureTimeField(
     onPickerVisibilityChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     val copy = rememberCopy()
     val today = LocalDateTime.ofInstant(answerTime, zone).toLocalDate()
     val selected = choice.resolvedLocalDateTime(answerTime, zone)
@@ -1252,7 +1279,7 @@ private fun DepartureTimeField(
         val timePicker = rememberTimePickerState(
             initialHour = selected.hour,
             initialMinute = selected.minute,
-            is24Hour = DateFormat.is24HourFormat(context),
+            is24Hour = copy.use24HourTime(),
         )
         AlertDialog(
             onDismissRequest = {
@@ -1426,6 +1453,7 @@ fun ComparisonCard(
             // (issue #50 criterion 5).
             comparison.weather.products.forEach { product -> ProductBlock(copy, product, live = false) }
             copy.fallbackNotes(comparison.weather.products, selectedBase).forEach { Text(it) }
+            comparison.weather.notices.forEach { Text(copy.noticeText(it)) }
             if (recommendation != null) {
                 Text(copy.recommendationLine(comparison), fontWeight = FontWeight.Bold)
                 Text(copy.rankingScopeNote(comparison))
@@ -1437,10 +1465,7 @@ fun ComparisonCard(
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.error,
                 )
-                Text(
-                    comparison.noRecommendationReason
-                        ?: stringResource(R.string.comparison_no_rec_default),
-                )
+                Text(copy.noRecommendationReason(comparison.noRecommendationReason))
                 Text(copy.comparisonCovered(comparison))
             }
             Text(stringResource(R.string.comparison_all), fontWeight = FontWeight.Bold)
@@ -1480,7 +1505,7 @@ fun ComparisonCard(
             // The comparison answered from one snapshot, so its source is
             // stated once here rather than left to the weather card, which
             // can come back describing a newer forecast.
-            ProvenanceBlock(comparison.weather.provenance)
+            ProvenanceBlock(comparison.weather.provenanceParts)
         }
     }
 }

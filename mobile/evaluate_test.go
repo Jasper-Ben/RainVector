@@ -136,8 +136,8 @@ func TestEvaluateTripSaysThereIsNoEstimateAndWhy(t *testing.T) {
 	if _, there := answer["rainMM"]; there {
 		t.Errorf("a no-estimate answer still prints metrics: %v", answer)
 	}
-	if reason, _ := answer["noEstimateReason"].(string); !strings.Contains(reason, "dry") {
-		t.Errorf("the no-estimate answer does not warn against reading it as dry: %q", reason)
+	if reason := answer["noEstimateReason"]; reason != "no-trip-coverage" {
+		t.Errorf("no estimate reason = %v, want no-trip-coverage", reason)
 	}
 
 	// A directory that never refreshed says the same kind of nothing.

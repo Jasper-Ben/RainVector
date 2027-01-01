@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
@@ -36,6 +35,9 @@ const defaultSpacing = 5 * time.Minute
 // or with no estimate at all, and is never among those ranked: the answer
 // states how many candidates were fully covered and, when that is none, why
 // nothing can be recommended (issue #15 criterion 3).
+// A window over the work limit returns an error token "candidate-limit" and
+// suggestedSpacingSeconds, a whole-second interval to try instead, with a
+// one-minute minimum even where a shorter interval would fit.
 //
 // The recommendation also carries its trip's timeline, which costs one more
 // integration of one departure: a comparison of a thousand candidates should
@@ -113,13 +115,14 @@ func CompareDepartures(request string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("base: %w", err)
 	}
-	products, notes := installedForSource(req.Dir, base)
+	products, notes, notices := installedForSource(req.Dir, base)
 	if !products.anyInstalled() {
-		return answer(map[string]any{"installed": false}), nil
+		out := map[string]any{"installed": false}
+		appendNotices(out, notices)
+		return answer(out), nil
 	}
 	if !products.anyReadable() {
-		return "", fmt.Errorf("the installed snapshots cannot be read; refresh before comparing: %s",
-			strings.Join(products.unreadable(), "; "))
+		return answer(map[string]any{"error": "unreadable-payload", "products": products.unreadableProducts()}), nil
 	}
 
 	// Every candidate is judged against one bound set at one answer time:
@@ -131,6 +134,13 @@ func CompareDepartures(request string) (string, error) {
 		products.combined().ForAnswer(now),
 		forecast.CompareOptions{Options: options, Spacing: spacing})
 	if err != nil {
+		var limit *forecast.CandidateLimitError
+		if errors.As(err, &limit) {
+			return answer(map[string]any{
+				"error":                   "candidate-limit",
+				"suggestedSpacingSeconds": int64(limit.Suggested / time.Second),
+			}), nil
+		}
 		return "", err
 	}
 
@@ -162,6 +172,7 @@ func CompareDepartures(request string) (string, error) {
 	out["ageSeconds"] = int64(comparison.ForecastAge / time.Second)
 	out["stale"] = leanedOnStale(folded)
 	out["provenance"] = comparison.Provenance
+	out["provenanceParts"] = products.provenanceParts()
 	if digest := products.digests(); digest != "" {
 		out["digest"] = digest
 	}
@@ -194,18 +205,12 @@ func CompareDepartures(request string) (string, error) {
 		recommendation["products"] = products.answers(stretches.Products)
 		out["recommendation"] = recommendation
 	} else {
-		out["noRecommendationReason"] = noRecommendationReason
+		out["noRecommendationReason"] = "no-fully-covered-candidate"
 	}
 	appendNotes(out, notes)
+	appendNotices(out, notices)
 	return answer(out), nil
 }
-
-// noRecommendationReason is the sentence the CLI prints when no candidate is
-// wholly covered, so both surfaces explain the absence in the same words:
-// uncovered travel time is not evidence of a dry ride, and the two ways out
-// are a shorter window or newer weather.
-const noRecommendationReason = "every candidate has travel time the forecast cannot speak for, " +
-	"which is not evidence of a dry ride; shorten the window or wait for a newer forecast"
 
 // tripObject is one departure and what the snapshot said about the trip begun
 // at it — the same keys for a candidate row and for a single evaluated trip,
@@ -223,7 +228,7 @@ func tripObject(departure time.Time, result forecast.Result) map[string]any {
 		out["estimate"] = false
 		out["complete"] = false
 		out["coveragePercent"] = 0.0
-		out["noEstimateReason"] = "the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride"
+		out["noEstimateReason"] = "no-trip-coverage"
 		return out
 	}
 	out["estimate"] = true

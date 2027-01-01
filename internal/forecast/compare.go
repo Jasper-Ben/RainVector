@@ -88,6 +88,17 @@ const minimumSuggestedSpacing = time.Minute
 // traveler should ask for instead.
 const maxCandidates = 1000
 
+// CandidateLimitError describes a refused window without losing the suggested spacing.
+type CandidateLimitError struct {
+	Span, Spacing, Suggested time.Duration
+	Count                    uint64
+}
+
+func (e *CandidateLimitError) Error() string {
+	return fmt.Sprintf("forecast: %s at %s spacing needs %d candidates, over the %d limit; ask for at least %s and decide what that skips",
+		e.Span, e.Spacing, e.Count, maxCandidates, e.Suggested)
+}
+
 // depthQuantumMM is a picometre of rain, and comparing depths on a grid rather
 // than bit for bit is a decision about what "less rain first" means. It has to
 // sit between two scales: seven orders under the 0.01 mm the source quantizes a
@@ -267,8 +278,7 @@ func candidates(window DepartureWindow, spacing time.Duration) ([]time.Time, err
 		if suggested < minimumSuggestedSpacing {
 			suggested = minimumSuggestedSpacing
 		}
-		return nil, fmt.Errorf("forecast: %s at %s spacing needs %d candidates, over the %d limit; ask for at least %s and decide what that skips",
-			span, spacing, count, maxCandidates, suggested)
+		return nil, &CandidateLimitError{Span: span, Spacing: spacing, Count: count, Suggested: suggested}
 	}
 	departures := make([]time.Time, 0, int(count))
 	for step := int64(0); step <= int64(steps); step++ {

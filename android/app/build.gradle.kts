@@ -121,6 +121,35 @@ android {
     }
 }
 
+// Check every source-set's text resources before any variant is built. XML
+// parsing decodes entities, and Android's Unicode escapes are decoded too.
+val checkInterfaceCopy = tasks.register("checkInterfaceCopy") {
+    val resources = fileTree("src") { include("**/res/values*/*.xml") }
+    inputs.files(resources)
+    doLast {
+        val factory = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        val unicodeEscape = Regex("""\\u([0-9a-fA-F]{4})""")
+        resources.files.sorted().forEach { resource ->
+            val document = factory.newDocumentBuilder().parse(resource)
+            listOf("string", "plurals", "string-array", "item").forEach { tag ->
+                val entries = document.getElementsByTagName(tag)
+                for (index in 0 until entries.length) {
+                    val entry = entries.item(index)
+                    if (tag == "item" && entry.attributes?.getNamedItem("type")?.nodeValue != "string") continue
+                    val text = unicodeEscape.replace(entry.textContent) {
+                        it.groupValues[1].toInt(16).toChar().toString()
+                    }
+                    if ('—' in text || ';' in text) {
+                        throw GradleException("Forbidden punctuation in $resource: ${entry.attributes.getNamedItem("name")?.nodeValue}")
+                    }
+                }
+            }
+        }
+    }
+}
+tasks.named("preBuild").configure { dependsOn(checkInterfaceCopy) }
+
 // The Android platform jar Robolectric runs the harness against (issue #39),
 // resolved by Gradle at build time instead of by Robolectric at test time:
 // the hash lock below covers it, and `robolectric.offline` below makes the

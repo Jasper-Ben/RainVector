@@ -22,6 +22,7 @@ artifacts by hash so a substituted binary fails the build.
 | org.robolectric:robolectric (test only) | 4.14.1 | MIT ([source](https://github.com/robolectric/robolectric/blob/robolectric-4.14.1/LICENSE.txt)) | runs the screen-level tests on the JVM, no emulator (issue #39) |
 | org.robolectric:android-all-instrumented (test only, resolved by Gradle, never by the test) | 15-robolectric-12650502-i7 | Apache-2.0 (AOSP framework code plus Robolectric's instrumentation; [build recipe](https://github.com/robolectric/android-all)) | the Android 15 platform the harness renders against (issue #39) |
 | Go module `golang.org/x/mobile` (tool) | v0.0.0-20261210021432-8278c22f72ca | BSD-3-Clause | gomobile/gobind; `bind/` runtime linked into the AAR |
+| Go module `golang.org/x/sync` | v0.25.0 | BSD-3-Clause ([source](https://go.googlesource.com/sync/+/refs/tags/v0.25.0/LICENSE)) | coalesces concurrent legacy route recovery in the AAR |
 | `app/libs/rainvector.aar` | built, never downloaded | MIT + BSD-3-Clause (Go runtime) | this repository's `mobile` package |
 
 The screenshot harness (issue #39) reaches the test JVM through those three

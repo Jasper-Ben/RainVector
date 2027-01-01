@@ -267,11 +267,14 @@ func (book Book) NewestReference(product snapshot.Product) time.Time {
 	return newest
 }
 
-// Result is a refresh's outcome as data: the verb the refresh answered with,
-// the snapshot that answer describes, and the notes beside it. An adapter that
-// prints says Verb, State and Notes in that order; an empty Verb means the
-// refresh ended in a failure, and then the error text carries the answer and
-// Notes holds only what that failure had to add beside it.
+// Notice carries the facts behind a refresh note without fixing its wording.
+type Notice struct {
+	Code string   `json:"code"`
+	Args []string `json:"args,omitempty"`
+}
+
+// Result is a refresh's verdict, snapshot, and observations. Notes retain the
+// CLI wording while Notices carry those observations as structured data.
 type Result struct {
 	// Verb is "current", "refreshed" or "keeping", or empty when the refresh
 	// ended in a failure rather than an answer.
@@ -287,12 +290,15 @@ type Result struct {
 	// verdict.
 	State State
 	// Notes are the observations that belong beside the answer or the failure.
-	Notes []string
+	Notes   []string
+	Notices []Notice
 }
 
 // Refresh asks the cache for one product's latest forecast and installs it
 // if, and only if, it is newer than what stands here and proves itself.
-func Refresh(ctx context.Context, client *protocol.Client, dir string, product snapshot.Product) (Result, error) {
+func Refresh(ctx context.Context, client *protocol.Client, dir string, product snapshot.Product) (result Result, failure error) {
+	var notices []Notice
+	defer func() { result.Notices = notices }()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Result{}, err
 	}
@@ -307,6 +313,7 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, product s
 	var notes []string
 	if bookErr != nil {
 		notes = append(notes, fmt.Sprintf("%v; the cache will be asked as though nothing were installed", bookErr))
+		notices = append(notices, Notice{Code: "record-unreadable"})
 	}
 	// The record this refresh reports with is this cache's own. Another
 	// cache's snapshot may still be in this directory, and its age is this
@@ -337,8 +344,12 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, product s
 	// with a promise and no weather. Ask as though nothing were installed.
 	if state.File != "" && !usable(dir, state) {
 		notes = append(notes, fmt.Sprintf("the recorded snapshot %s is not usable here", state.File))
+		notices = append(notices, Notice{Code: "snapshot-unusable", Args: []string{state.File}})
 		state = State{}
 		own = State{}
+	}
+	if state.File != "" && state.Base != base {
+		notices = append(notices, Notice{Code: "other-source-kept", Args: []string{state.Base}})
 	}
 
 	region := product.Region
@@ -359,11 +370,15 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, product s
 	if newest := book.NewestReference(product); (err == nil || errors.Is(err, protocol.ErrNotModified)) && !newest.IsZero() && offered.Before(newest) {
 		kept, _, found := book.NewestUsable(dir, product)
 		if !found {
+			notices = append(notices, Notice{Code: "older-forecast-unreadable", Args: []string{formatTime(offered), formatTime(newest)}})
 			return Result{Notes: notes}, fmt.Errorf("%s: the cache offers a forecast measured at %s, before the freshest one this directory remembers (%s), and none of the snapshots recorded here can still be read",
 				revision, formatTime(offered), formatTime(newest))
 		}
 		notes = append(notes, fmt.Sprintf("%s: the cache published a forecast measured at %s, before the freshest one here, %s",
 			revision, formatTime(offered), formatTime(newest)))
+		notices = append(notices, Notice{Code: "older-forecast", Args: []string{
+			revision, formatTime(offered), formatTime(newest), formatTime(kept.Reference),
+		}})
 		return Result{Verb: "keeping", State: kept, Notes: notes}, nil
 	}
 	switch {
@@ -375,8 +390,9 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, product s
 		}
 		return Result{Verb: "current", State: state, Notes: notes}, nil
 	case err != nil:
-		if note := keptNote(dir, own); note != "" {
+		if note, notice := keptNote(dir, own); note != "" {
 			notes = append(notes, note)
+			notices = append(notices, notice)
 		}
 		return Result{State: own, Notes: notes}, err
 	}
@@ -410,8 +426,9 @@ func Refresh(ctx context.Context, client *protocol.Client, dir string, product s
 	}
 	next, err := install(ctx, client, dir, manifest, etag, book, product)
 	if err != nil {
-		if note := keptNote(dir, own); note != "" {
+		if note, notice := keptNote(dir, own); note != "" {
 			notes = append(notes, note)
+			notices = append(notices, notice)
 		}
 		return Result{State: own, Notes: notes}, err
 	}
@@ -467,6 +484,7 @@ func RefreshAll(ctx context.Context, dir string, attempts []Attempt) []Outcome {
 				"%s publishes no %s: nothing is offered for %s/%s",
 				attempt.Client.Base, attempt.Product.Name,
 				attempt.Product.Region.Provider, attempt.Product.Region.ID))
+			result.Notices = append(result.Notices, Notice{Code: "product-not-published"})
 			result.Verb = ""
 			err = nil
 		}
@@ -844,18 +862,21 @@ func writeBook(dir string, book Book) error {
 // keptNote says what a failed refresh is leaving in place, and only says it
 // when the file really is there and really is the bytes recorded: "keeping"
 // that turns out to be unreadable would be the worst kind of reassurance.
-func keptNote(dir string, state State) string {
+func keptNote(dir string, state State) (string, Notice) {
 	if state.File == "" {
-		return ""
+		return "", Notice{}
 	}
 	digest, err := fsutil.FileDigest(filepath.Join(dir, state.File))
 	if err != nil {
-		return fmt.Sprintf("nothing usable is installed either: %s could not be read (%v)", state.File, err)
+		return fmt.Sprintf("nothing usable is installed either: %s could not be read (%v)", state.File, err),
+			Notice{Code: "kept-unreadable", Args: []string{state.File}}
 	}
 	if digest != state.Digest {
-		return fmt.Sprintf("nothing usable is installed either: %s no longer matches its recorded digest", state.File)
+		return fmt.Sprintf("nothing usable is installed either: %s no longer matches its recorded digest", state.File),
+			Notice{Code: "kept-unreadable", Args: []string{state.File}}
 	}
-	return fmt.Sprintf("the installed snapshot is unchanged and still usable: %s", state.File)
+	return fmt.Sprintf("the installed snapshot is unchanged and still usable: %s", state.File),
+		Notice{Code: "kept-usable", Args: []string{state.File}}
 }
 
 // formatTime prints an instant with every nanosecond it carries, the same

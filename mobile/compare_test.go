@@ -240,8 +240,8 @@ func TestCompareDeparturesExplainsAWindowItCannotRecommend(t *testing.T) {
 	if !there {
 		t.Fatal("a window that cannot recommend gave no reason")
 	}
-	if text, _ := reason.(string); !strings.Contains(text, "not evidence of a dry ride") {
-		t.Errorf("the reason does not say what an unanswered minute is: %q", text)
+	if reason != "no-fully-covered-candidate" {
+		t.Errorf("no recommendation reason = %v, want no-fully-covered-candidate", reason)
 	}
 	if answer["covered"] != float64(0) {
 		t.Errorf("covered = %v, want none", answer["covered"])
@@ -252,8 +252,8 @@ func TestCompareDeparturesExplainsAWindowItCannotRecommend(t *testing.T) {
 		switch estimate := candidate["estimate"]; {
 		case estimate == false:
 			silent++
-			if _, there := candidate["noEstimateReason"]; !there {
-				t.Errorf("a candidate with no coverage gives no reason: %v", candidate)
+			if reason := candidate["noEstimateReason"]; reason != "no-trip-coverage" {
+				t.Errorf("candidate no estimate reason = %v, want no-trip-coverage", reason)
 			}
 			for _, key := range []string{"rainMM", "wetSeconds", "peakMMPerHour"} {
 				if _, there := candidate[key]; there {
@@ -395,10 +395,6 @@ func TestCompareDeparturesRefusesBadAsks(t *testing.T) {
 			"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-13T06:20:00Z",
 			"spacingSeconds": float64(9223372037), "timedRoute": json.RawMessage(route),
 		}, "not a duration"},
-		{"a window wider than the work limit", map[string]any{
-			"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-16T06:00:00Z",
-			"spacingSeconds": float64(60), "timedRoute": json.RawMessage(route),
-		}, "candidates"},
 		{"a departure window with no route", map[string]any{
 			"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-13T06:20:00Z",
 		}, "timed route"},
@@ -413,6 +409,17 @@ func TestCompareDeparturesRefusesBadAsks(t *testing.T) {
 		} else if !strings.Contains(err.Error(), ask.want) {
 			t.Errorf("%s: refused with %q, which does not name %q", ask.name, err, ask.want)
 		}
+	}
+}
+
+func TestCompareDeparturesReportsCandidateLimit(t *testing.T) {
+	dir := installFixture(t)
+	answer := compareOf(t, map[string]any{
+		"dir": dir, "earliest": "2026-12-13T06:00:00Z", "latest": "2026-12-13T07:00:00Z",
+		"spacingSeconds": float64(1), "now": "2026-12-13T06:00:00Z",
+	})
+	if answer["error"] != "candidate-limit" || answer["suggestedSpacingSeconds"] != float64(60) {
+		t.Fatalf("candidate limit must carry a usable spacing: %v", answer)
 	}
 }
 

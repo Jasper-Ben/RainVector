@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 package dev.rainvector.app
 
+import android.content.Context
+import android.provider.Settings
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -9,7 +11,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * The sentences a comparison is read through. They are here because what a
@@ -74,7 +79,7 @@ class ComparisonTextTest {
         recommendation = recommendation,
         noRecommendationReason = null,
         weather = ForecastWeather(products = pair(), reference = null, ageSeconds = 0, stale = false,
-            digest = null, provenance = emptyList()),
+            digest = null),
     )
 
     // The count in the caveat enters its sentence as preformatted text like
@@ -84,9 +89,167 @@ class ComparisonTextTest {
     @Test
     fun `the comparison caveat counts in preformatted words`() {
         val one = copy.comparisonNote(comparison(covered = 1, tested = 1))
-        assertTrue(one, one.contains("over the 1 departure tested"))
+        assertTrue(one, one.contains("1 departure"))
         val four = copy.comparisonNote(comparison(covered = 4, tested = 4))
-        assertTrue(four, four.contains("over the 4 departures tested"))
+        assertTrue(four, four.contains("4 departures"))
+    }
+
+    @Test
+    fun `reason tokens become actionable screen copy`() {
+        val noEstimate = copy.noEstimateReason("no-trip-coverage")
+        assertTrue(noEstimate, noEstimate.contains("does not mean") && noEstimate.contains("refresh"))
+        val noRecommendation = copy.noRecommendationReason("no-fully-covered-candidate")
+        assertTrue(noRecommendation, noRecommendation.contains("Shorten the window") && noRecommendation.contains("refresh"))
+        assertFalse(noEstimate, noEstimate.contains("no-trip-coverage"))
+        assertFalse(noRecommendation, noRecommendation.contains("no-fully-covered-candidate"))
+        assertTrue(copy.noEstimateReason("unknown").contains("could not explain"))
+        assertTrue(copy.noRecommendationReason("unknown").contains("could not explain"))
+    }
+
+    @Test
+    fun `refresh failures distinguish an absent forecast from a missing advertised payload`() {
+        val missing = copy.refreshLine(RefreshState.Done(
+            status = "failed", kind = "missing-product", message = null, notes = emptyList(),
+        ))
+        val broken = copy.refreshLine(RefreshState.Done(
+            status = "failed", kind = "broken-promise", message = null, notes = emptyList(),
+        ))
+        assertTrue(missing, missing.contains("does not provide"))
+        assertTrue(broken, broken.contains("advertised a forecast"))
+        assertTrue(missing, missing.contains("cache operator"))
+        assertTrue(broken, broken.contains("cache operator"))
+    }
+
+    @Test
+    fun `unreadable weather names each affected product`() {
+        val line = copy.errorText(ScreenError(
+            ErrorAt.Timing, R.string.err_weather_products,
+            products = listOf("nowcast", "longer-range"),
+        ))
+        assertTrue(line, line.contains("nowcast") && line.contains("longer-range model"))
+        assertTrue(line, line.contains("Refresh"))
+    }
+
+    @Test
+    fun `model quantization provenance uses resource copy`() {
+        val line = copy.provenanceText(ProvenancePart("model-quantization", listOf("0.01")))
+        assertTrue(line, line.contains("0.01 mm/h"))
+        assertTrue(line, line.contains("unknown, not zero"))
+        assertFalse(line, line.contains(";") || line.contains("—"))
+    }
+
+    @Test
+    fun `an untimable stationary segment asks for another segment`() {
+        val line = copy.segmentDescription(SegmentDescription(
+            points = 2, metres = 0.0, timing = "backwards", timed = 2,
+            unreadable = 0, durationNanos = -1_000_000_000L, speedUsable = false, recordedUsable = false,
+        ))
+        assertTrue(line, line.contains("Choose another continuous segment"))
+        assertFalse(line, line.contains("Time this segment by speed"))
+    }
+
+    @Test
+    fun `zero elapsed time does not imply a usable recording`() {
+        val line = copy.segmentDescription(SegmentDescription(
+            points = 2, metres = 0.0, timing = "recorded", timed = 2,
+            unreadable = 0, durationNanos = 0L, speedUsable = false, recordedUsable = false,
+        ))
+        assertTrue(line, line.contains("Choose another continuous segment"))
+    }
+
+    @Test
+    fun `segment details use resource sentences and preserve fractional timing`() {
+        val line = copy.segmentDescription(SegmentDescription(
+            points = 2, metres = 2732.0, timing = "partial", timed = 1,
+            unreadable = 1, durationNanos = 61_500_000_000L, speedUsable = true, recordedUsable = false,
+        ))
+        assertTrue(line, line.contains("2 points") && line.contains("2.73 km"))
+        assertTrue(line, line.contains("1 of 2 points") && line.contains("61.5 s"))
+        assertTrue(line, line.contains("could not read 1 timestamp"))
+    }
+
+    @Test
+    fun `a missing catalog directs the traveler to its address`() {
+        val line = copy.connectionFailure("missing-catalog")
+        assertTrue(line, line.contains("catalog could not be found"))
+        assertTrue(line, line.contains("address and deployment path"))
+    }
+
+    @Test
+    fun `a missing region is not described as an unsupported protocol`() {
+        val line = copy.connectionFailure("missing-region")
+        assertTrue(line, line.contains("forecast region"))
+        assertFalse(line, line.contains("protocol"))
+    }
+
+    @Test
+    fun `an oversized catalog suggests retrying the tested cache`() {
+        val line = copy.connectionFailure("too-large")
+        assertTrue(line, line.contains("cache operator"))
+        assertFalse(line, line.contains("refresh"))
+    }
+
+    @Test
+    fun `a rejected test login refers to the current editor`() {
+        val line = copy.connectionFailure("unauthorized")
+        assertTrue(line, line.contains("user and password here"))
+        assertFalse(line, line.contains("saved credential"))
+    }
+
+    @Test
+    fun `an unreadable record is explained in screen wording`() {
+        val line = copy.refreshLine(RefreshState.Done(
+            status = "ok", kind = null, message = null, notes = emptyList(),
+            products = listOf(RefreshOutcome("nowcast", "refreshed", null, null,
+                listOf(CacheNotice("record-unreadable")))),
+        ))
+        assertTrue(line, line.contains("record could not be read"))
+        assertTrue(line, line.contains("as if no forecast were installed"))
+        assertFalse(line, line.contains(";"))
+    }
+
+    @Test
+    fun `an unexpected refresh failure includes a next step`() {
+        val line = copy.refreshLine(RefreshState.Done(
+            status = "failed", kind = "other", message = "unexpected reply", notes = emptyList(),
+        ))
+        assertTrue(line, line.contains("could not be completed"))
+        assertTrue(line, line.contains("try again"))
+    }
+
+    @Test
+    fun `clock summaries do not change with the locale default`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val previousLocale = Locale.getDefault()
+        val previousZone = TimeZone.getDefault()
+        val previousClock = Settings.System.getString(context.contentResolver, Settings.System.TIME_12_24)
+        try {
+            Settings.System.putString(context.contentResolver, Settings.System.TIME_12_24, null)
+            val time = LocalDateTime.of(2026, 12, 13, 18, 5)
+            TimeZone.setDefault(TimeZone.getTimeZone("Europe/Amsterdam"))
+            Locale.setDefault(Locale.US)
+            val first = copy.time(time, ZoneId.of("UTC"))
+            Locale.setDefault(Locale.forLanguageTag("ar"))
+            assertTrue(first, first == copy.time(time, ZoneId.of("UTC")))
+            assertTrue(first, first.contains("18") && first.contains("05"))
+        } finally {
+            Settings.System.putString(context.contentResolver, Settings.System.TIME_12_24, previousClock)
+            Locale.setDefault(previousLocale)
+            TimeZone.setDefault(previousZone)
+        }
+    }
+
+    @Test
+    fun `decimal numbers use the same digits and separator across locales`() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertTrue(copy.fixed2(12.5) == "12.50")
+            Locale.setDefault(Locale.forLanguageTag("ar"))
+            assertTrue(copy.fixed2(12.5) == "12.50")
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 
     @Test
@@ -95,9 +258,9 @@ class ComparisonTextTest {
         assertTrue(line, line.contains(copy.dateTime("2026-12-13T06:00:00Z")))
         assertFalse("the interface must not show binding timestamps", line.contains("2026-12-13T"))
         assertTrue(line, line.contains("0.40 mm"))
-        assertTrue(line, line.contains("2 min wet"))
+        assertTrue(line, line.contains("2 min of wet time"))
         assertTrue(line, line.contains("2.5 mm/h"))
-        assertTrue("full coverage has to be said, not assumed: $line", line.contains("all of the trip covered"))
+        assertTrue("full coverage has to be said, not assumed: $line", line.contains("covers all of your trip"))
     }
 
     /** The share as the screen's own formatter writes it: no ambient
@@ -118,7 +281,7 @@ class ComparisonTextTest {
     fun `a partial row qualifies every number on it`() {
         val line = copy.candidateLine(candidate("2026-12-13T06:10:00Z", complete = false, rainMM = 0.2, coveragePercent = 45.8))
         assertTrue("the share, as this locale writes it: $line",
-            line.contains(shareOf(45.8) + "% of the trip covered"))
+            line.contains("covers " + shareOf(45.8) + "% of the trip"))
         assertTrue("the durations are truncated, and are named as such: $line",
             line.contains("5 min of 10 min 55 s, whole seconds rounded down"))
         assertTrue("a partial depth must not read as a whole trip's: $line", line.contains("only"))
@@ -131,7 +294,7 @@ class ComparisonTextTest {
                 coveragePercent = 99.96),
         )
         assertFalse("a partial answer cannot claim a covered trip: $line",
-            line.contains("all of the trip covered"))
+            line.contains("covers all of your trip"))
         assertFalse("rounding a partial up to a whole trip is the one mistake: $line",
             line.contains(shareOf(100.0)))
         assertTrue("the share is floored, whatever the locale writes after it: $line",
@@ -144,7 +307,7 @@ class ComparisonTextTest {
             candidate(
                 "2026-12-13T06:15:00Z", estimate = false, complete = false, rainMM = null,
                 wetSeconds = null, peak = null, coveragePercent = 0.0,
-                noEstimateReason = "the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride",
+                noEstimateReason = "no-trip-coverage",
             ),
         )
         assertTrue(line, line.contains("no estimate"))
@@ -194,7 +357,7 @@ class ComparisonTextTest {
             candidate("2026-12-13T06:10:00Z", complete = false, rainMM = 0.2, coveredSeconds = 600,
                 totalSeconds = 600, coveragePercent = 99.96),
         )
-        assertFalse("0 s of 1 s, or 10 min of 10 min, proves nothing: $line", line.contains("min of"))
+        assertFalse("0 s of 1 s, or 10 min of 10 min, proves nothing: $line", line.contains("10 min of 10 min"))
         assertFalse(line, line.contains(shareOf(100.0)))
         assertTrue("the share alone must carry the claim: $line",
             line.contains(shareOf(99.9) + "% of the trip"))
@@ -210,7 +373,7 @@ class ComparisonTextTest {
             ),
         )
         assertTrue(line, line.contains("wet"))
-        assertTrue("when belongs to the row: $line", line.contains("from 12 min") && line.contains("to 31 min"))
+        assertTrue("when belongs to the row: $line", line.contains("12 min") && line.contains("31 min"))
         assertTrue("where belongs to the row: $line", line.contains("6.4 km") && line.contains("14.9 km"))
         assertTrue(line, line.contains("0.50 mm"))
         assertTrue(line, line.contains("2.0 mm/h"))
@@ -238,7 +401,7 @@ class ComparisonTextTest {
             ),
         )
         assertTrue("past the radar's horizon the model answered, and says so: $answered",
-            answered.contains("longer-range model answered"))
+            answered.contains("longer-range model") && answered.contains("answered"))
 
         val silent = copy.stretchLine(
             Stretch(
@@ -248,7 +411,7 @@ class ComparisonTextTest {
             ),
         )
         assertTrue("even a gap names whose silence it is: $silent",
-            silent.contains("longer-range model answered"))
+            silent.contains("longer-range model") && silent.contains("no forecast"))
     }
 
     // Issue #50 criterion 4: a row answered partly by the model must not
@@ -259,26 +422,26 @@ class ComparisonTextTest {
         val line = copy.candidateLine(
             candidate("2026-12-13T06:05:00Z", products = pair(nowcastSeconds = 655)),
         )
-        assertTrue(line, line.contains("nowcast fresh"))
+        assertTrue(line, line.contains("nowcast is current"))
         assertTrue("an installed model that spoke nothing of this trip is said unused: $line",
-            line.contains("longer-range model unused"))
+            line.contains("longer-range model was not used"))
 
         val beyond = copy.candidateLine(
             candidate("2026-12-13T06:05:00Z", products = pair(nowcastSeconds = 600, modelSeconds = 55)),
         )
         assertTrue("both products spoke, each named: $beyond",
-            beyond.contains("nowcast fresh") && beyond.contains("longer-range model fresh"))
+            beyond.contains("nowcast is current") && beyond.contains("longer-range model is current"))
 
         val missing = copy.candidateLine(
             candidate("2026-12-13T06:05:00Z", products = pair(modelInstalled = false)),
         )
         assertTrue("a machine with no model says the model is absent, not unused: $missing",
-            missing.contains("longer-range model absent"))
+            missing.contains("longer-range model is not installed"))
 
         val aging = copy.candidateLine(
             candidate("2026-12-13T06:05:00Z", products = pair(nowcastStale = true)),
         )
-        assertTrue("a stale product speaks as itself: $aging", aging.contains("nowcast stale"))
+        assertTrue("a stale product speaks as itself: $aging", aging.contains("nowcast is stale"))
     }
 
     @Test
@@ -340,12 +503,12 @@ class ComparisonTextTest {
             status = "ok", kind = null, message = null, notes = emptyList(),
             products = listOf(
                 RefreshOutcome("nowcast", "current", null, null, emptyList()),
-                RefreshOutcome("longer-range", "absent", null, null, listOf("the cache publishes no longer-range")),
+                RefreshOutcome("longer-range", "absent", null, null, listOf(CacheNotice("product-not-published"))),
             ),
         ))
         assertTrue("an absence must be said as an absence: $quiet",
             quiet.contains("This cache publishes nothing of the longer-range model.") &&
-                quiet.contains("Its note said: the cache publishes no longer-range"))
+                quiet.contains("This cache does not publish this forecast."))
         assertTrue("a current product says so plainly: $quiet",
             quiet.contains("The nowcast was already current"))
     }
@@ -353,7 +516,7 @@ class ComparisonTextTest {
     @Test
     fun `a window with an hourly product warns beside the spacing field`() {
         val withModel = SnapshotInfo(
-            installed = true, usable = true, notes = emptyList(),
+            installed = true, usable = true,
             products = listOf(
                 ProductInfo("nowcast", intervalSeconds = 300),
                 ProductInfo("longer-range", intervalSeconds = 3600),
@@ -361,10 +524,10 @@ class ComparisonTextTest {
         )
         val note = copy.coarseAnsweredNote(withModel, 300L)
         assertTrue("the hourly limit is stated beside the 5-minute spacing: $note",
-            note != null && note.contains("hourly") && note.contains("weighed every 5 min"))
+            note != null && note.contains("hourly") && note.contains("compares departures every 5 min"))
 
         val radarOnly = SnapshotInfo(
-            installed = true, usable = true, notes = emptyList(),
+            installed = true, usable = true,
             products = listOf(ProductInfo("nowcast", intervalSeconds = 300)),
         )
         assertNull("a purely five-minute forecast needs no such warning", copy.coarseAnsweredNote(radarOnly, 300L))
@@ -373,11 +536,11 @@ class ComparisonTextTest {
         // interval: with only the model installed, five-minute spacing is
         // still five-minute spacing — answered against hourly totals.
         val modelOnly = SnapshotInfo(
-            installed = true, usable = true, notes = emptyList(),
+            installed = true, usable = true,
             products = listOf(ProductInfo("longer-range", intervalSeconds = 3600)),
         )
         val coarse = copy.coarseAnsweredNote(modelOnly, 300L)
         assertTrue("the chosen spacing stands even with no radar: $coarse",
-            coarse != null && coarse.contains("weighed every 5 min") && !coarse.contains("weighed every 1 h"))
+            coarse != null && coarse.contains("compares departures every 5 min") && !coarse.contains("compares departures every 1 h"))
     }
 }

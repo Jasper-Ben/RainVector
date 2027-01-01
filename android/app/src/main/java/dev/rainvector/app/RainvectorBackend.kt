@@ -2,8 +2,8 @@
 package dev.rainvector.app
 
 /**
- * The narrow face of the Go core: twelve batched calls, JSON in and JSON
- * out, over the same evaluation module the CLI drives (DESIGN.md 6.1/7.1).
+ * The narrow face of the Go core over the same evaluation module the CLI
+ * drives (DESIGN.md 6.1/7.1). Calls use JSON except for name validation.
  * Only [refreshFromCache] and [testCache] can reach a network, and only
  * after an explicit traveler action — both of them speaking to a RainVector
  * cache (issue #52). Import, timing,
@@ -22,6 +22,7 @@ interface RainvectorBackend {
     fun refreshFromCache(request: String): String
     fun testCache(request: String): String
     fun validateCacheAddress(request: String): String
+    fun savedRouteNameProblem(name: String): String
     fun saveRoute(request: String): String
     fun listSavedRoutes(request: String): String
     fun openSavedRoute(request: String): String
@@ -39,6 +40,7 @@ class GoBackend : RainvectorBackend {
     override fun refreshFromCache(request: String): String = mobile.Mobile.refreshFromCache(request)
     override fun testCache(request: String): String = mobile.Mobile.testCache(request)
     override fun validateCacheAddress(request: String): String = mobile.Mobile.validateCacheAddress(request)
+    override fun savedRouteNameProblem(name: String): String = mobile.Mobile.savedRouteNameProblem(name)
     override fun saveRoute(request: String): String = mobile.Mobile.saveRoute(request)
     override fun listSavedRoutes(request: String): String = mobile.Mobile.listSavedRoutes(request)
     override fun openSavedRoute(request: String): String = mobile.Mobile.openSavedRoute(request)

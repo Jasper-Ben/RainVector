@@ -49,18 +49,21 @@ sealed class RefreshState {
         val status: String,
         val kind: String?,
         val message: String?,
-        val notes: List<String>,
+        val notes: List<CacheNotice>,
         val products: List<RefreshOutcome> = emptyList(),
     ) : RefreshState()
 }
 
 /** What one refresh attempt did for one product. */
+data class CacheNotice(val code: String, val args: List<String> = emptyList())
+data class ProvenancePart(val code: String, val args: List<String> = emptyList())
+
 data class RefreshOutcome(
     val product: String,
     val status: String,
     val kind: String?,
     val message: String?,
-    val notes: List<String>,
+    val notes: List<CacheNotice>,
 )
 
 /**
@@ -218,7 +221,10 @@ data class UiState(
     val draftUser: String = "",
     val draftPassword: String = "",
     val hasSavedCredential: Boolean = false,
+    val selectedCredentialReadFailed: Boolean = false,
+    val credentialRevisions: Map<String, Long> = emptyMap(),
     val connection: ConnectionState = ConnectionState.Idle,
+    val connectionGeneration: Long = 0,
     // Which screen the bar frames: the trip screen, or Settings. Opening
     // and closing it changes no input, moves no generation and asks
     // nothing of any network — Settings is a place, not an action
@@ -242,6 +248,8 @@ data class UiState(
     // (issue #16 story 10, "optionally with travel-time preferences").
     val timingChosen: Boolean = false,
     val snapshot: SnapshotInfo? = null,
+    val snapshotLoading: Boolean = true,
+    val snapshotStatusFailed: Boolean = false,
     val refresh: RefreshState = RefreshState.Idle,
     val result: TripResult? = null,
     val timedRoute: String? = null,
@@ -275,6 +283,7 @@ data class UiState(
     // belongs there, where the traveler's finger still is (issue #42
     // criterion 6).
     val inspecting: String? = null,
+    val openingSavedId: String? = null,
     // The bytes of the imported file travel inside the state and under the
     // same generation as the segments published for them, so an evaluation
     // and an answer can never pair newer bytes with an older file's list.
@@ -290,7 +299,11 @@ data class UiState(
     // What the store holds, newest first: names, segments and clocks, never
     // departures (GLOSSARY "Saved route").
     val saved: List<SavedRouteInfo> = emptyList(),
+    val savedLoading: Boolean = true,
+    val savedListFailed: Boolean = false,
     val savedName: String = "",
+    val savingRoute: Boolean = false,
+    val deletingSavedIds: Set<String> = emptySet(),
     // Counted inside the state, like inputGeneration, so a listing's
     // publication cannot pass its check and land after a save or a delete
     // it knew nothing about: the check and the shelf ride the same
@@ -311,6 +324,7 @@ data class ScreenError(
     val at: ErrorAt,
     val key: Int,
     val detail: String? = null,
+    val products: List<String> = emptyList(),
     /** The comparison row this failure belongs to, when it belongs to one:
      *  an answer asked about one departure states itself on that row, not
      *  beside a button the traveler may not even be looking at (issue #42
@@ -352,10 +366,26 @@ data class SavedRouteInfo(
     val segment: Long,
     val travel: String,
     val speedKMH: Double?,
-    val summary: String,
+    val description: SegmentDescription?,
 )
 
-data class SegmentInfo(val index: Long, val summary: String, val speedUsable: Boolean, val recordedUsable: Boolean)
+data class SegmentDescription(
+    val points: Int,
+    val metres: Double,
+    val timing: String,
+    val timed: Int,
+    val unreadable: Int,
+    val durationNanos: Long,
+    val speedUsable: Boolean,
+    val recordedUsable: Boolean,
+)
+
+data class SegmentInfo(
+    val index: Long,
+    val description: SegmentDescription?,
+    val speedUsable: Boolean,
+    val recordedUsable: Boolean,
+)
 
 /**
  * How a route arrived from outside this app. The picked file needs no
@@ -388,12 +418,9 @@ data class RouteOrigin(val name: String?, val via: RouteArrival)
 data class SnapshotInfo(
     val installed: Boolean,
     val usable: Boolean,
-    val notes: List<String>,
     val products: List<ProductInfo>,
-    // Where the installed weather came from, stated once for the weather
-    // card the way a trip answer states it for its own card
-    // (issue #43 criterion 4).
-    val provenance: List<String> = emptyList(),
+    val notices: List<CacheNotice> = emptyList(),
+    val provenanceParts: List<ProvenancePart> = emptyList(),
 )
 
 /**
@@ -430,7 +457,6 @@ data class ProductInfo(
     val base: String? = null,
     val reason: String? = null,
     val failure: String? = null,
-    val provenance: List<String> = emptyList(),
 ) {
     /** Whether this product spoke any minute of the trip being answered. */
     val spoke: Boolean get() = installed && usable && (coveredSeconds ?: 0L) > 0L
@@ -451,7 +477,8 @@ data class ForecastWeather(
     // The joined digests of the payloads the answer was read from, so an
     // answer can be said to be the same weather as another one or not.
     val digest: String?,
-    val provenance: List<String>,
+    val notices: List<CacheNotice> = emptyList(),
+    val provenanceParts: List<ProvenancePart> = emptyList(),
 )
 
 /**
@@ -616,7 +643,7 @@ class TripViewModel(
     /** What starting to read another file — picked or reopened — does to the state. */
     private fun UiState.openingAnotherFile() = copy(
         gpxBytes = null, segments = null, selectedSegment = 0, useRecorded = false, timingChosen = false,
-        timedRoute = null, error = null, importing = false,
+        timedRoute = null, error = null, importing = false, openingSavedId = null,
         // The arriving file replaces the loaded one whole — origin and
         // all, so no trace of the last route's name can outlive it on
         // the card (issue #45 criterion 5).
@@ -641,6 +668,8 @@ class TripViewModel(
     private val savedKindIsKnown =
         gate.sourceKind == SettingsStore.KIND_HOSTED || gate.sourceKind == SettingsStore.KIND_CACHE
 
+    private val credentialMutationLock = Any()
+
     private val _state = MutableStateFlow(
         UiState(
             confirmed = savedKindIsKnown && (gate.hostedConfirmed || savedSource is WeatherSource.SelfHosted),
@@ -656,8 +685,13 @@ class TripViewModel(
         // screen rather than remembered optimistically (issue #1 story 36).
         if (savedSource is WeatherSource.SelfHosted) {
             scope.launch(io) {
-                val held = secrets.has(savedSource.base)
-                _state.update { if (it.source == savedSource) it.copy(hasSavedCredential = held) else it }
+                val revision = _state.value.credentialRevision(savedSource.base)
+                val held = readCredentialStatus(savedSource.base)
+                _state.update {
+                    if (it.source == savedSource && it.credentialRevision(savedSource.base) == revision)
+                        it.withCredentialStatus(savedSource.base, held)
+                    else it
+                }
             }
         }
     }
@@ -857,6 +891,7 @@ class TripViewModel(
                 // slide the traveler back to the hosted draft.
                 it.copy(
                     confirmed = true,
+                    selectedCredentialReadFailed = false,
                     editingSource = source is WeatherSource.SelfHosted,
                     draftBase = (source as? WeatherSource.SelfHosted)?.address ?: it.draftBase,
                     validatedDraftBase =
@@ -867,6 +902,7 @@ class TripViewModel(
                 it.copy(
                     confirmed = true,
                     source = source,
+                    selectedCredentialReadFailed = false,
                     // The picker, if it is standing open, follows what was
                     // saved: a Save of one's own cache leaves the draft
                     // naming that cache, not the hosted choice beside it
@@ -927,8 +963,13 @@ class TripViewModel(
             // answer from another address's draft must not stand here
             // (issue #1 story 36; issue #43).
             scope.launch(io) {
-                val held = secrets.has(ownBase)
-                _state.update { if (it.validatedDraftBase == ownBase) it.copy(hasSavedCredential = held) else it }
+                val revision = _state.value.credentialRevision(ownBase)
+                val held = readCredentialStatus(ownBase)
+                _state.update {
+                    if (it.validatedDraftBase == ownBase && it.credentialRevision(ownBase) == revision)
+                        it.withCredentialStatus(ownBase, held)
+                    else it
+                }
             }
         } else {
             _state.update { it.copy(hasSavedCredential = false) }
@@ -974,8 +1015,13 @@ class TripViewModel(
         }
         if (base.isNotBlank()) {
             scope.launch(io) {
-                val held = secrets.has(base)
-                _state.update { if (it.validatedDraftBase == base) it.copy(hasSavedCredential = held) else it }
+                val revision = _state.value.credentialRevision(base)
+                val held = readCredentialStatus(base)
+                _state.update {
+                    if (it.validatedDraftBase == base && it.credentialRevision(base) == revision)
+                        it.withCredentialStatus(base, held)
+                    else it
+                }
             }
         }
     }
@@ -994,24 +1040,31 @@ class TripViewModel(
         // the address and the typed password retires with it, before it
         // could be offered to a different front door (issue #1 story 38).
         _state.update {
-            it.copy(draftBase = value, validatedDraftBase = null, draftProblem = null, draftPassword = "", connection = ConnectionState.Idle)
+            it.copy(
+                draftBase = value,
+                validatedDraftBase = null,
+                draftProblem = null,
+                draftPassword = "",
+                hasSavedCredential = false,
+                connection = ConnectionState.Idle,
+                error = it.error?.takeUnless { error -> error.key == R.string.err_credential_read },
+            )
         }
-        if (value.isBlank()) {
-            _state.update { it.copy(hasSavedCredential = false) }
-            return
-        }
+        if (value.isBlank()) return
         scope.launch(io) {
             val answer = JSONObject(backend.validateCacheAddress(JSONObject().put("base", value).toString()))
             val canonical = if (answer.optBoolean("ok")) answer.optString("canonical") else null
             // The vault is consulted here, on the io thread: whether this
             // very address already holds a credential is what the password
             // field promises about being left blank (issue #1 story 36).
-            val held = canonical != null && secrets.has(canonical)
+            val revision = canonical?.let { _state.value.credentialRevision(it) }
+            val held = if (canonical != null) readCredentialStatus(canonical) else false
             _state.update {
                 if (it.draftBase != value) it
-                else if (canonical != null)
-                    it.copy(validatedDraftBase = canonical, draftProblem = null, hasSavedCredential = held)
-                else it.copy(draftProblem = answer.optString("error"), hasSavedCredential = false)
+                else if (canonical != null) {
+                    val validated = it.copy(validatedDraftBase = canonical, draftProblem = null)
+                    if (it.credentialRevision(canonical) == revision) validated.withCredentialStatus(canonical, held) else validated
+                } else it.copy(draftProblem = answer.optString("error"), hasSavedCredential = false)
             }
         }
     }
@@ -1038,7 +1091,13 @@ class TripViewModel(
         val typed = draft.draftBase
         val typedUser = draft.draftUser
         val typedPassword = draft.draftPassword
-        _state.update { it.copy(connection = ConnectionState.Running, error = null) }
+        val mine = _state.updateAndGet {
+            it.copy(connection = ConnectionState.Running, error = null, connectionGeneration = it.connectionGeneration + 1)
+        }.connectionGeneration
+        fun UiState.isCurrentTest(): Boolean = draftBase == typed && connectionGeneration == mine
+        fun UiState.changedTest(): UiState = copy(
+            connection = ConnectionState.Done("failed", null, null, emptyList(), R.string.err_test_credential_changed),
+        )
         if (typed.isBlank()) {
             // The button is never disabled for an empty field; the empty
             // field itself is the answer, as the actionable kind the
@@ -1055,12 +1114,12 @@ class TripViewModel(
             val validated = try {
                 JSONObject(backend.validateCacheAddress(JSONObject().put("base", typed).toString()))
             } catch (e: Exception) {
-                _state.update { if (it.draftBase != typed) it else it.copy(connection = failConnection(e)) }
+                _state.update { if (!it.isCurrentTest()) it else it.copy(connection = failConnection(e)) }
                 return@launch
             }
             if (!validated.optBoolean("ok")) {
                 _state.update {
-                    if (it.draftBase != typed) it
+                    if (!it.isCurrentTest()) it
                     else it.copy(
                         draftProblem = validated.optString("error"),
                         connection = ConnectionState.Done("failed", "address", validated.optString("error"), emptyList()),
@@ -1074,7 +1133,7 @@ class TripViewModel(
                 // question the self-hosted editor exists to ask — the
                 // hosted cache is chosen, not tested (issue #1 story 37).
                 _state.update {
-                    if (it.draftBase != typed) it
+                    if (!it.isCurrentTest()) it
                     else it.copy(
                         connection = ConnectionState.Done(
                             "failed", "address", null, emptyList(), R.string.conn_hosted_guard,
@@ -1089,7 +1148,7 @@ class TripViewModel(
                 // cache's weather (issue #18 criterion 3, kept by issue
                 // #52).
                 _state.update {
-                    if (it.draftBase != typed) it
+                    if (!it.isCurrentTest()) it
                     else it.copy(
                         connection = ConnectionState.Done(
                             "failed", "address", null, emptyList(), R.string.conn_knmi_guard,
@@ -1099,13 +1158,55 @@ class TripViewModel(
                 return@launch
             }
             val request = JSONObject().put("base", typed)
-            val credential = typedPassword.takeIf { it.isNotEmpty() }?.let { Credential(typedUser, it) }
-                ?: secrets.credential(canonical)
+            val credential = try {
+                typedPassword.takeIf { it.isNotEmpty() }?.let { Credential(typedUser, it) }
+                    ?: secrets.credential(canonical)
+            } catch (e: Exception) {
+                _state.update {
+                    if (!it.isCurrentTest()) it
+                    else if (typedPassword.isEmpty() &&
+                        it.credentialRevision(canonical) != draft.credentialRevision(canonical))
+                        it.changedTest()
+                    else it.copy(
+                        connection = ConnectionState.Done("failed", null, null, emptyList(), R.string.err_credential_read),
+                        selectedCredentialReadFailed = it.selectedCredentialReadFailed ||
+                            (it.credentialRevision(canonical) == draft.credentialRevision(canonical) &&
+                                (it.source as? WeatherSource.SelfHosted)?.base == canonical),
+                    )
+                }
+                return@launch
+            }
+            if (typedPassword.isEmpty()) {
+                _state.update {
+                    if (!it.isCurrentTest() || it.credentialRevision(canonical) != draft.credentialRevision(canonical)) it
+                    else it.copy(
+                        hasSavedCredential = credential != null,
+                        selectedCredentialReadFailed =
+                            if ((it.source as? WeatherSource.SelfHosted)?.base == canonical) false
+                            else it.selectedCredentialReadFailed,
+                        error = it.error?.takeUnless { error -> error.key == R.string.err_credential_read },
+                    )
+                }
+            }
+            if (!_state.value.isCurrentTest()) return@launch
+            if (typedPassword.isEmpty() &&
+                _state.value.credentialRevision(canonical) != draft.credentialRevision(canonical)) {
+                _state.update { if (it.isCurrentTest()) it.changedTest() else it }
+                return@launch
+            }
             credential?.let { request.put("user", it.user).put("password", it.password) }
             val answer = try {
                 JSONObject(backend.testCache(request.toString()))
             } catch (e: Exception) {
-                _state.update { if (it.draftBase != typed) it else it.copy(connection = failConnection(e)) }
+                _state.update {
+                    when {
+                        !it.isCurrentTest() -> it
+                        typedPassword.isEmpty() &&
+                            it.credentialRevision(canonical) != draft.credentialRevision(canonical) ->
+                            it.changedTest()
+                        else -> it.copy(connection = failConnection(e))
+                    }
+                }
                 return@launch
             }
             val forecasts = answer.optJSONArray("forecasts").let { list ->
@@ -1125,7 +1226,15 @@ class TripViewModel(
                 else answer.optString("message").ifEmpty { null },
                 forecasts = forecasts,
             )
-            _state.update { if (it.draftBase != typed) it else it.copy(connection = connection) }
+            _state.update {
+                when {
+                    !it.isCurrentTest() -> it
+                    typedPassword.isEmpty() &&
+                        it.credentialRevision(canonical) != draft.credentialRevision(canonical) ->
+                        it.changedTest()
+                    else -> it.copy(connection = connection)
+                }
+            }
         }
     }
 
@@ -1191,15 +1300,41 @@ class TripViewModel(
                 }
                 return@launch
             }
-            if (typedPassword.isNotEmpty()) {
-                secrets.save(canonical, Credential(typedUser, typedPassword))
+            val (held, credentialRevision) = try {
+                if (typedPassword.isNotEmpty()) {
+                    synchronized(credentialMutationLock) {
+                        secrets.save(canonical, Credential(typedUser, typedPassword))
+                        val updated = _state.updateAndGet {
+                            it.copy(
+                                credentialRevisions = it.credentialRevisions +
+                                    (canonical to (it.credentialRevision(canonical) + 1)),
+                                hasSavedCredential = if (it.draftBase == typed) true else it.hasSavedCredential,
+                            )
+                        }
+                        true to updated.credentialRevision(canonical)
+                    }
+                } else {
+                    val revision = _state.value.credentialRevision(canonical)
+                    secrets.has(canonical) to revision
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    if (it.draftBase != typed) it
+                    else it.copy(error = ScreenError(ErrorAt.Source, R.string.err_credential_save))
+                }
+                return@launch
             }
-            val held = if (typedPassword.isNotEmpty()) true else secrets.has(canonical)
             gate.sourceKind = SettingsStore.KIND_CACHE
             gate.cacheBase = canonical
             _state.update {
                 if (it.draftBase != typed) it
-                else it.copy(validatedDraftBase = canonical, draftPassword = "", hasSavedCredential = held, error = null)
+                else it.copy(
+                    validatedDraftBase = canonical,
+                    draftPassword = "",
+                    hasSavedCredential =
+                        if (it.credentialRevision(canonical) == credentialRevision) held else it.hasSavedCredential,
+                    error = null,
+                )
             }
             switchTo(WeatherSource.SelfHosted(canonical))
         }
@@ -1207,6 +1342,25 @@ class TripViewModel(
 
     private fun failConnection(e: Exception): ConnectionState.Done =
         ConnectionState.Done("failed", "other", e.localizedMessage ?: e.toString(), emptyList())
+
+    private fun UiState.credentialRevision(base: String): Long = credentialRevisions[base] ?: 0
+
+    private fun readCredentialStatus(base: String): Boolean? = try {
+        secrets.has(base)
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun UiState.withCredentialStatus(base: String, held: Boolean?): UiState = copy(
+        hasSavedCredential = held == true,
+        selectedCredentialReadFailed =
+            if ((source as? WeatherSource.SelfHosted)?.base == base) held == null else selectedCredentialReadFailed,
+        error = when {
+            held == null && (settingsOpen || editingSource) -> ScreenError(ErrorAt.Source, R.string.err_credential_read)
+            held != null -> error?.takeUnless { it.key == R.string.err_credential_read }
+            else -> error
+        },
+    )
 
     /** Self-hosted mode must not contact the hosted server, even on another
      *  port or path. The hosted source is selected only through confirmation. */
@@ -1241,8 +1395,27 @@ class TripViewModel(
     fun clearCredential() {
         val base = _state.value.validatedDraftBase ?: return
         scope.launch(io) {
-            secrets.clear(base)
-            _state.update { if (it.validatedDraftBase == base) it.copy(hasSavedCredential = false) else it }
+            try {
+                synchronized(credentialMutationLock) {
+                    secrets.clear(base)
+                    _state.update {
+                        val draftMatches = it.validatedDraftBase == base
+                        it.copy(
+                            credentialRevisions = it.credentialRevisions + (base to (it.credentialRevision(base) + 1)),
+                            hasSavedCredential = if (draftMatches) false else it.hasSavedCredential,
+                            selectedCredentialReadFailed =
+                                if ((it.source as? WeatherSource.SelfHosted)?.base == base) false else it.selectedCredentialReadFailed,
+                            error = if (draftMatches) it.error?.takeUnless { error ->
+                                error.key == R.string.err_credential_delete || error.key == R.string.err_credential_read
+                            } else it.error,
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    if (it.validatedDraftBase == base) it.copy(error = ScreenError(ErrorAt.Source, R.string.err_credential_delete)) else it
+                }
+            }
         }
     }
 
@@ -1278,27 +1451,39 @@ class TripViewModel(
         }
         _state.update { it.copy(refresh = RefreshState.Running, error = null) }
         scope.launch(io) {
-            val request = JSONObject()
-                .put("base", source.base)
-                .put("dir", weatherDir)
-            if (source is WeatherSource.SelfHosted) {
-                secrets.credential(source.base)?.let {
-                    request.put("user", it.user).put("password", it.password)
-                }
-            }
-            // The shelf is read straight from disk for the retirement
-            // decision, with its own status-shaped request rather than this
-            // action's: a status answer names a directory and a source and
-            // nothing else, and any number of status reads can be in
-            // flight (a confirmation reloads, an opening reloads) — the
-            // verdict may not depend on which one last touched the shared
-            // screen (issue #50 criterion 5).
-            val statusRequest = JSONObject()
-                .put("dir", weatherDir)
-                .put("base", source.base)
-                .toString()
-            val held = runCatching { diskDigests(statusRequest) }.getOrNull()
             try {
+                val request = JSONObject()
+                    .put("base", source.base)
+                    .put("dir", weatherDir)
+                if (source is WeatherSource.SelfHosted) {
+                    val credentialRevision = _state.value.credentialRevision(source.base)
+                    val credential = try {
+                        secrets.credential(source.base)
+                    } catch (e: Exception) {
+                        _state.update {
+                            if (it.snapshotGeneration != weather) it
+                            else it.copy(
+                                refresh = RefreshState.Idle,
+                                selectedCredentialReadFailed =
+                                    it.selectedCredentialReadFailed || it.credentialRevision(source.base) == credentialRevision,
+                                error = if (it.credentialRevision(source.base) != credentialRevision)
+                                    ScreenError(ErrorAt.Weather, R.string.err_credential_changed) else it.error,
+                            )
+                        }
+                        return@launch
+                    }
+                    _state.update {
+                        if (it.snapshotGeneration != weather || it.credentialRevision(source.base) != credentialRevision) it
+                        else it.copy(selectedCredentialReadFailed = false)
+                    }
+                    credential?.let { request.put("user", it.user).put("password", it.password) }
+                }
+                // Compare the installed set before and after the refresh.
+                val statusRequest = JSONObject()
+                    .put("dir", weatherDir)
+                    .put("base", source.base)
+                    .toString()
+                val held = runCatching { diskDigests(statusRequest) }.getOrNull()
                 // One binding call per product, not one call for both: a
                 // gomobile call already under way cannot be recalled, but
                 // the next one can still be declined — which is the whole
@@ -1309,7 +1494,7 @@ class TripViewModel(
                 var status = "ok"
                 var kind: String? = null
                 var message: String? = null
-                var notes: List<String> = emptyList()
+                var notes: List<CacheNotice> = emptyList()
                 for (product in listOf("nowcast", "longer-range")) {
                     if (_state.value.snapshotGeneration != weather) break
                     val answer = JSONObject(
@@ -1324,7 +1509,7 @@ class TripViewModel(
                             // product would only ask the same closed door.
                             kind = answer.optString("kind").ifEmpty { null }
                             message = answer.optString("message").ifEmpty { null }
-                            notes = answer.optJSONArray("notes").stringList()
+                            notes = answer.optJSONArray("notices").notices()
                             break
                         }
                     }
@@ -1401,7 +1586,10 @@ class TripViewModel(
                 // old source's failure is no news after a switch.
                 _state.update {
                     if (it.snapshotGeneration != weather) it
-                    else it.copy(error = ScreenError(ErrorAt.Weather, R.string.err_detail, e.message ?: e.javaClass.simpleName))
+                    else it.copy(
+                        refresh = RefreshState.Idle,
+                        error = ScreenError(ErrorAt.Weather, R.string.err_detail, e.message ?: e.javaClass.simpleName),
+                    )
                 }
             }
         }
@@ -1549,6 +1737,21 @@ class TripViewModel(
                     request.put("timeline", true)
                 }
                 val answer = JSONObject(backend.evaluateTrip(request.toString()))
+                if (answer.optString("error") == "unreadable-payload") {
+                    _state.update {
+                        if (superseded(it)) it else it.copy(
+                            evaluating = false,
+                            inspecting = null,
+                            error = ScreenError(
+                                if (fromComparison != null) ErrorAt.Window else ErrorAt.Timing,
+                                R.string.err_weather_products,
+                                products = answer.optJSONArray("products").stringList(),
+                                row = if (fromComparison != null) departure else null,
+                            ),
+                        )
+                    }
+                    return@launch
+                }
                 if (!answer.optBoolean("installed", true)) {
                     _state.update {
                         if (superseded(it)) it else it.copy(
@@ -1557,7 +1760,8 @@ class TripViewModel(
                             inspecting = null,
                             error = ScreenError(
                                 if (fromComparison != null) ErrorAt.Window else ErrorAt.Timing,
-                                R.string.err_no_forecast,
+                                if (answer.optJSONArray("notices").notices().any { it.code == "status-record-unreadable" })
+                                    R.string.err_weather_status else R.string.err_no_forecast,
                                 row = if (fromComparison != null) departure else null,
                             ),
                         )
@@ -1674,12 +1878,42 @@ class TripViewModel(
                     .put("now", answerTime.toString())
                     .toString()
                 val answer = JSONObject(backend.compareDepartures(request))
+                if (answer.optString("error") == "unreadable-payload") {
+                    _state.update {
+                        if (superseded(it)) it else it.copy(
+                            comparing = false,
+                            error = ScreenError(
+                                ErrorAt.Window, R.string.err_weather_products,
+                                products = answer.optJSONArray("products").stringList(),
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+                if (answer.optString("error") == "candidate-limit") {
+                    _state.update {
+                        if (superseded(it)) it else it.copy(
+                            comparing = false,
+                            error = ScreenError(
+                                ErrorAt.Window, R.string.err_candidate_limit,
+                                BigDecimal.valueOf(answer.getLong("suggestedSpacingSeconds"))
+                                    .divide(BigDecimal.valueOf(60), 3, RoundingMode.DOWN)
+                                    .stripTrailingZeros().toPlainString(),
+                            ),
+                        )
+                    }
+                    return@launch
+                }
                 if (!answer.optBoolean("installed", true)) {
                     _state.update {
                         if (superseded(it)) it else it.copy(
                             comparison = null,
                             comparing = false,
-                            error = ScreenError(ErrorAt.Window, R.string.err_no_forecast),
+                            error = ScreenError(
+                                ErrorAt.Window,
+                                if (answer.optJSONArray("notices").notices().any { it.code == "status-record-unreadable" })
+                                    R.string.err_weather_status else R.string.err_no_forecast,
+                            ),
                         )
                     }
                     return@launch
@@ -1722,6 +1956,7 @@ class TripViewModel(
 
     /** Read the shelf. Like the weather status, a purely local listing. */
     fun refreshSaved() {
+        _state.update { it.copy(savedLoading = true) }
         scope.launch(io) {
             // Counted on this thread, as late as it can be and still
             // precede the disk read: the store may change between the
@@ -1733,9 +1968,20 @@ class TripViewModel(
                 val list = answer.optJSONArray("routes")
                 val saved = if (list == null) emptyList()
                     else (0 until list.length()).map { one -> savedRouteOf(list.getJSONObject(one)) }
-                _state.update { if (it.shelfGeneration != shelf) it else it.copy(saved = saved) }
+                _state.update {
+                    if (it.shelfGeneration != shelf) it else it.copy(
+                        saved = saved,
+                        savedLoading = false,
+                        savedListFailed = false,
+                    )
+                }
             } catch (e: Exception) {
-                fail(e)
+                _state.update {
+                    if (it.shelfGeneration != shelf) it else it.copy(
+                        savedLoading = false,
+                        savedListFailed = true,
+                    )
+                }
             }
         }
     }
@@ -1749,16 +1995,24 @@ class TripViewModel(
      */
     fun saveRoute() {
         val current = _state.value
+        if (current.savingRoute) return
         val bytes = current.gpxBytes
-        val name = current.savedName.trim()
+        val name = current.savedName
         if (bytes == null || current.selectedSegment < 1) {
             _state.update { it.copy(error = ScreenError(ErrorAt.Saved, R.string.err_saved_nothing)) }
             return
         }
-        if (name.isEmpty()) {
-            _state.update { it.copy(error = ScreenError(ErrorAt.Saved, R.string.err_saved_name)) }
-            return
+        when (backend.savedRouteNameProblem(name)) {
+            "empty" -> {
+                _state.update { it.copy(error = ScreenError(ErrorAt.Saved, R.string.err_saved_name)) }
+                return
+            }
+            "too-long" -> {
+                _state.update { it.copy(error = ScreenError(ErrorAt.Saved, R.string.err_saved_name_long)) }
+                return
+            }
         }
+        _state.update { it.copy(savingRoute = true, error = it.error?.takeUnless { error -> error.at == ErrorAt.Saved }) }
         scope.launch(io) {
             try {
                 val request = JSONObject()
@@ -1782,7 +2036,7 @@ class TripViewModel(
                         // this save was made from: a name typed while the
                         // save was on its way is a newer intent, not a copy
                         // this save may overwrite.
-                        savedName = if (it.savedName.trim() == name) "" else it.savedName,
+                        savedName = if (it.savedName == name) "" else it.savedName,
                         error = null,
                     )
                 }
@@ -1793,6 +2047,8 @@ class TripViewModel(
                 refreshSaved()
             } catch (e: Exception) {
                 fail(e)
+            } finally {
+                _state.update { it.copy(savingRoute = false) }
             }
         }
     }
@@ -1809,7 +2065,7 @@ class TripViewModel(
         // The same opening an import gets: everything the screen was
         // answering for retires first, so a stale answer cannot publish
         // onto the reopened route.
-        val mine = _state.updateAndGet { it.openingAnotherFile() }.inputGeneration
+        val mine = _state.updateAndGet { it.openingAnotherFile().copy(openingSavedId = id) }.inputGeneration
         scope.launch(io) {
             try {
                 val answer = JSONObject(
@@ -1826,6 +2082,8 @@ class TripViewModel(
                         gpxBytes = bytes,
                         segments = segments,
                         selectedSegment = if (segments.any { one -> one.index == segment }) segment else 0,
+                        importing = false,
+                        openingSavedId = null,
                         useRecorded = travel == "recorded",
                         speedKMH = if (travel == "speed" && speed != null) speed else it.speedKMH,
                         speedText = if (travel == "speed" && speed != null) speed.toString() else it.speedText,
@@ -1835,7 +2093,7 @@ class TripViewModel(
             } catch (e: Exception) {
                 _state.update {
                     if (it.inputGeneration != mine) it
-                    else it.copy(error = ScreenError(ErrorAt.Saved, R.string.err_detail, e.message ?: e.javaClass.simpleName))
+                    else it.copy(importing = false, openingSavedId = null, error = ScreenError(ErrorAt.Saved, R.string.err_saved_open))
                 }
             }
         }
@@ -1848,6 +2106,10 @@ class TripViewModel(
      * already open on the screen is state, not stored, and stays.
      */
     fun deleteSaved(id: String) {
+        if (id in _state.value.deletingSavedIds) return
+        _state.update {
+            it.copy(deletingSavedIds = it.deletingSavedIds + id, error = it.error?.takeUnless { error -> error.at == ErrorAt.Saved })
+        }
         scope.launch(io) {
             try {
                 backend.deleteSavedRoute(JSONObject().put("dir", routesDir).put("id", id).toString())
@@ -1863,11 +2125,14 @@ class TripViewModel(
                 refreshSaved()
             } catch (e: Exception) {
                 fail(e)
+            } finally {
+                _state.update { it.copy(deletingSavedIds = it.deletingSavedIds - id) }
             }
         }
     }
 
     fun refreshStatus() {
+        _state.update { it.copy(snapshotLoading = true) }
         scope.launch(io) { refreshStatusNow() }
     }
 
@@ -1880,17 +2145,24 @@ class TripViewModel(
         // switch says nothing about the new one.
         val current = _state.value
         val weather = current.snapshotGeneration
+        _state.update { if (it.snapshotGeneration == weather) it.copy(snapshotLoading = true) else it }
         val request = JSONObject()
             .put("dir", weatherDir)
             .put("base", current.source.base)
             .toString()
         try {
             val status = parseSnapshot(JSONObject(backend.snapshotStatus(request)))
-            _state.update { if (it.snapshotGeneration != weather) it else it.copy(snapshot = status) }
+            _state.update {
+                if (it.snapshotGeneration != weather) it else it.copy(
+                    snapshot = status,
+                    snapshotLoading = false,
+                    snapshotStatusFailed = false,
+                )
+            }
         } catch (e: Exception) {
             _state.update {
                 if (it.snapshotGeneration != weather) it
-                else it.copy(error = ScreenError(ErrorAt.Weather, R.string.err_detail, e.message ?: e.javaClass.simpleName))
+                else it.copy(snapshotLoading = false, snapshotStatusFailed = true)
             }
         }
     }
@@ -1909,7 +2181,7 @@ fun inspectSegments(raw: String): List<SegmentInfo> {
         val one = list.getJSONObject(i)
         SegmentInfo(
             index = one.getLong("index"),
-            summary = one.getString("summary"),
+            description = one.optJSONObject("description")?.let(::segmentDescriptionOf),
             speedUsable = one.getBoolean("speedUsable"),
             recordedUsable = one.getBoolean("recordedUsable"),
         )
@@ -1924,7 +2196,18 @@ fun savedRouteOf(record: JSONObject) = SavedRouteInfo(
     travel = record.optString("travel"),
     // A recorded route's record names no speed: absent, never zero.
     speedKMH = record.optDoubleOrNull("speedKMH"),
-    summary = record.optString("summary"),
+    description = record.optJSONObject("description")?.let(::segmentDescriptionOf),
+)
+
+private fun segmentDescriptionOf(one: JSONObject) = SegmentDescription(
+    points = one.getInt("points"),
+    metres = one.getDouble("metres"),
+    timing = one.getString("timing"),
+    timed = one.getInt("timed"),
+    unreadable = one.getInt("unreadable"),
+    durationNanos = one.getLong("durationNanos"),
+    speedUsable = one.getBoolean("speedUsable"),
+    recordedUsable = one.getBoolean("recordedUsable"),
 )
 
 fun parseSnapshot(answer: JSONObject): SnapshotInfo {
@@ -1935,9 +2218,9 @@ fun parseSnapshot(answer: JSONObject): SnapshotInfo {
         // panel shows each product's own verdict; this aggregate only says
         // whether anything installed is broken.
         usable = products.filter { it.installed }.all { it.usable },
-        notes = answer.optJSONArray("notes").stringList(),
         products = products,
-        provenance = answer.optJSONArray("provenance").stringList(),
+        notices = answer.optJSONArray("notices").notices(),
+        provenanceParts = answer.optJSONArray("provenanceParts").provenanceParts(),
     )
 }
 
@@ -1952,7 +2235,7 @@ fun refreshOutcomes(answer: JSONObject): List<RefreshOutcome> =
                 status = one.optString("status"),
                 kind = one.optStringOrNull("kind"),
                 message = one.optStringOrNull("message"),
-                notes = one.optJSONArray("notes").stringList(),
+                notes = one.optJSONArray("notices").notices(),
             )
         }
     }
@@ -1980,7 +2263,6 @@ fun productOf(one: JSONObject): ProductInfo = ProductInfo(
     base = one.optStringOrNull("base"),
     reason = one.optStringOrNull("reason"),
     failure = one.optStringOrNull("failure"),
-    provenance = one.optJSONArray("provenance").stringList(),
 )
 
 fun productsOf(answer: JSONObject): List<ProductInfo> =
@@ -1996,7 +2278,8 @@ fun weatherOf(answer: JSONObject): ForecastWeather = ForecastWeather(
     ageSeconds = answer.optLongOrNull("ageSeconds"),
     stale = answer.optBoolean("stale", false),
     digest = answer.optStringOrNull("digest"),
-    provenance = answer.optJSONArray("provenance").stringList(),
+    notices = answer.optJSONArray("notices").notices(),
+    provenanceParts = answer.optJSONArray("provenanceParts").provenanceParts(),
 )
 
 fun metricsOf(answer: JSONObject) = TripMetrics(
@@ -2059,6 +2342,18 @@ private fun JSONArray?.stretches(): List<Stretch> =
             peakMMPerHour = one.optDoubleOrNull("peakMMPerHour"),
             product = one.optStringOrNull("product"),
         )
+    }
+
+private fun JSONArray?.provenanceParts(): List<ProvenancePart> =
+    if (this == null) emptyList() else (0 until length()).map { index ->
+        val item = getJSONObject(index)
+        ProvenancePart(item.getString("code"), item.optJSONArray("args").stringList())
+    }
+
+private fun JSONArray?.notices(): List<CacheNotice> =
+    if (this == null) emptyList() else (0 until length()).map { index ->
+        val item = getJSONObject(index)
+        CacheNotice(item.getString("code"), item.optJSONArray("args").stringList())
     }
 
 private fun JSONArray?.stringList(): List<String> =

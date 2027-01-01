@@ -12,11 +12,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/fsutil"
+	"golang.org/x/sync/singleflight"
 )
 
 // The saved-route store (issue #16; issue #1 stories 10 to 12). A traveler
@@ -35,6 +37,25 @@ const maxSavedRouteRecord = 64 << 10
 // savedRouteNameMax bounds the name as typed. It is shown to the traveler
 // and never used as a path, so it needs no further shape.
 const savedRouteNameMax = 200
+
+func savedRouteName(name string) (string, string) {
+	name = strings.TrimSpace(name)
+	switch {
+	case name == "":
+		return name, "empty"
+	case len(name) > savedRouteNameMax:
+		return name, "too-long"
+	default:
+		return name, ""
+	}
+}
+
+// SavedRouteNameProblem reports why the store cannot use name, or an empty
+// string when it can. It uses the same normalization and limit as SaveRoute.
+func SavedRouteNameProblem(name string) string {
+	_, problem := savedRouteName(name)
+	return problem
+}
 
 // savedIdentity is the only name a store entry may have on disk, and an
 // opening or a deleting may name only this shape: an identity the store
@@ -58,6 +79,147 @@ var savedStaging = regexp.MustCompile(`^\.[0-9a-f]{16}\.part$`)
 // live — and the save filling it holds the mutex — or residue, and must go.
 var savedWork sync.Mutex
 
+// Legacy records lack structured descriptions. Cache recovery results against
+// the saved GPX's identity and file metadata, and retire them with the route.
+type legacyDescriptionKey struct {
+	path    string
+	segment int64
+}
+
+const legacyDirectoryLimit = 8
+
+var legacyDescriptions = struct {
+	sync.Mutex
+	entries     map[legacyDescriptionKey]legacyDescriptionEntry
+	directories []string
+}{entries: make(map[legacyDescriptionKey]legacyDescriptionEntry)}
+
+type legacyDescriptionEntry struct {
+	info        os.FileInfo
+	description *segmentDescription
+}
+
+var legacyRecoveries singleflight.Group
+
+func cachedLegacyDescription(key legacyDescriptionKey, info os.FileInfo) (legacyDescriptionEntry, bool) {
+	legacyDescriptions.Lock()
+	cached, found := legacyDescriptions.entries[key]
+	legacyDescriptions.Unlock()
+	if found && os.SameFile(info, cached.info) && info.Size() == cached.info.Size() &&
+		info.Mode() == cached.info.Mode() && info.ModTime().Equal(cached.info.ModTime()) {
+		return cached, true
+	}
+	return legacyDescriptionEntry{}, false
+}
+
+func legacyDescription(dir string, record savedRoute) *segmentDescription {
+	path := savedPath(dir, record.ID, "route.gpx")
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	key := legacyDescriptionKey{path: path, segment: record.Segment}
+	if cached, found := cachedLegacyDescription(key, info); found {
+		return cached.description
+	}
+	value, _, _ := legacyRecoveries.Do(path+"\x00"+strconv.FormatInt(record.Segment, 10), func() (any, error) {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, nil
+		}
+		if cached, found := cachedLegacyDescription(key, info); found {
+			return cached, nil
+		}
+		gpx, err := fsutil.ReadLimited(path, maxGPXBytes)
+		if err != nil {
+			return nil, nil
+		}
+		var description *segmentDescription
+		if segment, err := chosenSegment(gpx, record.Segment); err == nil {
+			facts := describeSegment(segment)
+			description = &facts
+		}
+		legacyDescriptions.Lock()
+		after, err := os.Stat(path)
+		if err != nil || !os.SameFile(info, after) || info.Size() != after.Size() ||
+			info.Mode() != after.Mode() || !info.ModTime().Equal(after.ModTime()) {
+			legacyDescriptions.Unlock()
+			return nil, nil
+		}
+		entry := legacyDescriptionEntry{info: after, description: description}
+		for _, held := range legacyDescriptions.directories {
+			if held == filepath.Clean(dir) {
+				legacyDescriptions.entries[key] = entry
+				break
+			}
+		}
+		legacyDescriptions.Unlock()
+		return entry, nil
+	})
+	if value == nil {
+		return nil
+	}
+	entry := value.(legacyDescriptionEntry)
+	if !os.SameFile(info, entry.info) || info.Size() != entry.info.Size() ||
+		info.Mode() != entry.info.Mode() || !info.ModTime().Equal(entry.info.ModTime()) {
+		return nil
+	}
+	return entry.description
+}
+
+func touchLegacyDirectory(dir string) {
+	root := filepath.Clean(dir)
+	legacyDescriptions.Lock()
+	defer legacyDescriptions.Unlock()
+	for index, held := range legacyDescriptions.directories {
+		if held == root {
+			legacyDescriptions.directories = append(append(legacyDescriptions.directories[:index],
+				legacyDescriptions.directories[index+1:]...), root)
+			return
+		}
+	}
+	if len(legacyDescriptions.directories) == legacyDirectoryLimit {
+		oldest := legacyDescriptions.directories[0]
+		for key := range legacyDescriptions.entries {
+			if filepath.Dir(filepath.Dir(key.path)) == oldest {
+				delete(legacyDescriptions.entries, key)
+			}
+		}
+		legacyDescriptions.directories = legacyDescriptions.directories[1:]
+	}
+	legacyDescriptions.directories = append(legacyDescriptions.directories, root)
+}
+
+func pruneLegacyDescriptions(dir string, live map[string]bool) {
+	root := filepath.Clean(dir)
+	legacyDescriptions.Lock()
+	for key := range legacyDescriptions.entries {
+		if filepath.Dir(filepath.Dir(key.path)) == root && !live[key.path] {
+			delete(legacyDescriptions.entries, key)
+		}
+	}
+	if len(live) == 0 {
+		for index, held := range legacyDescriptions.directories {
+			if held == root {
+				legacyDescriptions.directories = append(legacyDescriptions.directories[:index], legacyDescriptions.directories[index+1:]...)
+				break
+			}
+		}
+	}
+	legacyDescriptions.Unlock()
+}
+
+func forgetLegacyDescription(dir, identity string) {
+	path := savedPath(dir, identity, "route.gpx")
+	legacyDescriptions.Lock()
+	for key := range legacyDescriptions.entries {
+		if key.path == path {
+			delete(legacyDescriptions.entries, key)
+		}
+	}
+	legacyDescriptions.Unlock()
+}
+
 // maxSavedGPXRequest bounds the encoded file before it is decoded: a
 // traveler's largest honest route costs maxGPXBytes decoded, so a request
 // longer than that encoding can describe is refused without allocating an
@@ -70,13 +232,14 @@ const maxSavedGPXRequest = int64((maxGPXBytes/3 + 1) * 4)
 // carries a travel-time preference optionally, never a departure and never
 // a weather source (issue #1 stories 10 and 12, GLOSSARY "Saved route").
 type savedRoute struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	SavedAt  string   `json:"savedAt"`
-	Segment  int64    `json:"segment"`
-	Travel   string   `json:"travel,omitempty"`
-	SpeedKMH *float64 `json:"speedKMH,omitempty"`
-	Summary  string   `json:"summary"`
+	ID          string              `json:"id"`
+	Name        string              `json:"name"`
+	SavedAt     string              `json:"savedAt"`
+	Segment     int64               `json:"segment"`
+	Travel      string              `json:"travel,omitempty"`
+	SpeedKMH    *float64            `json:"speedKMH,omitempty"`
+	Summary     string              `json:"summary"`
+	Description *segmentDescription `json:"description,omitempty"`
 }
 
 // fields states the record the way every answer states what it holds: a
@@ -90,6 +253,9 @@ func (r savedRoute) fields() map[string]any {
 		"savedAt": r.SavedAt,
 		"segment": r.Segment,
 		"summary": r.Summary,
+	}
+	if r.Description != nil {
+		field["description"] = r.Description
 	}
 	if r.Travel != "" {
 		field["travel"] = r.Travel
@@ -134,11 +300,11 @@ func SaveRoute(request string) (string, error) {
 	if ask.Dir == "" {
 		return "", fmt.Errorf("saving names no directory to save into")
 	}
-	name := strings.TrimSpace(ask.Name)
-	switch {
-	case name == "":
+	name, nameProblem := savedRouteName(ask.Name)
+	switch nameProblem {
+	case "empty":
 		return "", fmt.Errorf("a saved route needs the name its traveler will look for it under")
-	case len(name) > savedRouteNameMax:
+	case "too-long":
 		return "", fmt.Errorf("the name is %d bytes, longer than the %d byte limit", len(name), savedRouteNameMax)
 	}
 	if int64(len(ask.GPXBase64)) > maxSavedGPXRequest {
@@ -160,11 +326,12 @@ func SaveRoute(request string) (string, error) {
 		if namedSpeed {
 			speed = *ask.SpeedKMH
 		}
-		encoded, summary, err := timeSegment(gpx, ask.Segment, speed, namedRecorded)
+		encoded, segment, err := timeSegment(gpx, ask.Segment, speed, namedRecorded)
 		if err != nil {
 			return "", err
 		}
-		record.Travel, record.Summary = encoded.Travel, summary
+		description := describeSegment(segment)
+		record.Travel, record.Summary, record.Description = encoded.Travel, description.Summary(), &description
 		if namedSpeed {
 			kept := speed
 			record.SpeedKMH = &kept
@@ -187,7 +354,8 @@ func SaveRoute(request string) (string, error) {
 				return "", fmt.Errorf("neither a speed nor the recorded timings can time this segment: keeping it for reuse would keep a route that can never run")
 			}
 		}
-		record.Summary = one.Summary()
+		description := describeSegment(one)
+		record.Summary, record.Description = description.Summary(), &description
 	}
 	sweepSavedStaging(ask.Dir)
 	if err := os.MkdirAll(ask.Dir, 0o700); err != nil {
@@ -270,8 +438,9 @@ func writeSavedFile(dir, name string, data []byte) error {
 	return os.Rename(staging, filepath.Join(dir, name))
 }
 
-// ListSavedRoutes states what the store holds, newest save first, reading
-// only the records themselves. A directory of the store's own shape whose
+// ListSavedRoutes states what the store holds, newest save first. Legacy
+// records need their saved GPX to recover the structured segment description.
+// A directory of the store's own shape whose
 // record cannot be read is not a saved route and is not shown: the listing
 // states what the store can stand behind, the same rule by which a cache
 // never answers about an object no manifest names.
@@ -288,12 +457,14 @@ func ListSavedRoutes(request string) (string, error) {
 	entries, err := os.ReadDir(ask.Dir)
 	if err != nil {
 		if os.IsNotExist(err) {
+			pruneLegacyDescriptions(ask.Dir, nil)
 			return answer(map[string]any{"routes": []map[string]any{}}), nil
 		}
 		return "", err
 	}
 	sweepSavedStaging(ask.Dir)
 	routes := make([]savedRoute, 0, len(entries))
+	legacyPaths := make(map[string]bool)
 	for _, entry := range entries {
 		if !entry.IsDir() || !savedIdentity.MatchString(entry.Name()) {
 			continue
@@ -302,8 +473,16 @@ func ListSavedRoutes(request string) (string, error) {
 		if err != nil {
 			continue
 		}
+		if record.Description == nil {
+			if len(legacyPaths) == 0 {
+				touchLegacyDirectory(ask.Dir)
+			}
+			legacyPaths[savedPath(ask.Dir, record.ID, "route.gpx")] = true
+			record.Description = legacyDescription(ask.Dir, record)
+		}
 		routes = append(routes, record)
 	}
+	pruneLegacyDescriptions(ask.Dir, legacyPaths)
 	sort.Slice(routes, func(i, j int) bool {
 		// Newest save first, ordered by the instants themselves: text order
 		// on RFC 3339Nano would put ":00Z" before ":00.1Z" because Go trims
@@ -394,6 +573,7 @@ func DeleteSavedRoute(request string) (string, error) {
 	if err := os.RemoveAll(routeDir); err != nil {
 		return "", fmt.Errorf("deleting the saved route: %w", err)
 	}
+	forgetLegacyDescription(ask.Dir, ask.ID)
 	return answer(map[string]any{"id": ask.ID, "name": name}), nil
 }
 

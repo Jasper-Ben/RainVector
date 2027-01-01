@@ -277,40 +277,91 @@ func (s Segment) AtDurations(durations []time.Duration) (forecast.TimedRoute, er
 // refused, because a flat guess about the minute that is missing would be
 // presented as something the file said.
 func (s Segment) AtRecordedTimes() (forecast.TimedRoute, error) {
+	start, failure := s.recordedTimingStart()
+	if failure.kind != 0 {
+		return forecast.TimedRoute{}, failure.err(s)
+	}
 	points := make([]forecast.RoutePoint, 0, len(s.Points))
+	for _, point := range s.Points {
+		points = append(points, forecast.RoutePoint{Position: point.Position, Offset: point.At.Sub(start)})
+	}
+	return timedRoute(points)
+}
+
+// RecordedTimeUsable checks the recorded clock without allocating a timed route.
+func (s Segment) RecordedTimeUsable() bool {
+	_, failure := s.recordedTimingStart()
+	return failure.kind == 0
+}
+
+type recordedTimingFailure struct {
+	kind  uint8
+	point int
+}
+
+const (
+	recordedMissing uint8 = iota + 1
+	recordedUnreadable
+	recordedBackwards
+	recordedMotionless
+	recordedOverflow
+	recordedTooFew
+	recordedZero
+)
+
+func (failure recordedTimingFailure) err(segment Segment) error {
+	switch failure.kind {
+	case recordedMissing:
+		return fmt.Errorf("route: point %d records no time", failure.point+1)
+	case recordedUnreadable:
+		return fmt.Errorf("route: point %d records %q, which is not an instant", failure.point+1, segment.Points[failure.point].unreadable)
+	case recordedBackwards:
+		return fmt.Errorf("route: point %d is %s before the point before it; a clock running backwards times nothing",
+			failure.point+1, segment.Points[failure.point-1].At.Sub(segment.Points[failure.point].At))
+	case recordedMotionless:
+		return fmt.Errorf("route: point %d is %.0f m away from point %d with no time between them",
+			failure.point+1, metresFrom(segment.Points[failure.point-1], segment.Points[failure.point]), failure.point)
+	case recordedOverflow:
+		return errors.New("route: the recorded span is wider than any travel time can be")
+	case recordedTooFew:
+		return fmt.Errorf("route: %d positions, need at least two", len(segment.Points))
+	default:
+		return errors.New("route: this segment takes no time to travel")
+	}
+}
+
+func (s Segment) recordedTimingStart() (time.Time, recordedTimingFailure) {
 	var start, previous time.Time
 	var before Point
 	for i, point := range s.Points {
 		if point.At.IsZero() {
 			if point.unreadable != "" {
-				return forecast.TimedRoute{}, fmt.Errorf("route: point %d records %q, which is not an instant", i+1, point.unreadable)
+				return time.Time{}, recordedTimingFailure{kind: recordedUnreadable, point: i}
 			}
-			return forecast.TimedRoute{}, fmt.Errorf("route: point %d records no time", i+1)
+			return time.Time{}, recordedTimingFailure{kind: recordedMissing, point: i}
 		}
 		if i > 0 {
 			if point.At.Before(previous) {
-				return forecast.TimedRoute{}, fmt.Errorf("route: point %d is %s before the point before it; a clock running backwards times nothing",
-					i+1, previous.Sub(point.At))
+				return time.Time{}, recordedTimingFailure{kind: recordedBackwards, point: i}
 			}
 			if point.At.Equal(previous) && point.Position != before.Position {
-				return forecast.TimedRoute{}, fmt.Errorf("route: point %d is %.0f m away from point %d with no time between them",
-					i+1, metresFrom(before, point), i)
+				return time.Time{}, recordedTimingFailure{kind: recordedMotionless, point: i}
 			}
-		}
-		if i == 0 {
+		} else {
 			start = point.At
 		}
 		previous, before = point.At, point
-		points = append(points, forecast.RoutePoint{Position: point.Position, Offset: point.At.Sub(start)})
 	}
-	// Elapsed time saturates rather than failing, so a recording spanning more
-	// than the ~292 years a Duration holds would answer with a trip that ends
-	// earlier than it was recorded. Adding the span back must give the last
-	// timestamp; when it does not, the span says nothing about the trip.
-	if last := len(points) - 1; last >= 0 && !start.Add(points[last].Offset).Equal(s.Points[last].At) {
-		return forecast.TimedRoute{}, errors.New("route: the recorded span is wider than any travel time can be")
+	if len(s.Points) > 0 && !start.Add(previous.Sub(start)).Equal(previous) {
+		return time.Time{}, recordedTimingFailure{kind: recordedOverflow}
 	}
-	return timedRoute(points)
+	if len(s.Points) < 2 {
+		return time.Time{}, recordedTimingFailure{kind: recordedTooFew}
+	}
+	if previous.Sub(start) <= 0 {
+		return time.Time{}, recordedTimingFailure{kind: recordedZero}
+	}
+	return start, recordedTimingFailure{}
 }
 
 // metresFrom is the ground covered between two recorded positions.
@@ -333,34 +384,38 @@ func timedRoute(points []forecast.RoutePoint) (forecast.TimedRoute, error) {
 	return forecast.TimedRoute{Points: points}, nil
 }
 
-// Summary describes a segment in the terms a traveler chooses between: how
-// many positions, how far, and what the recording says about the clock. It is
-// for showing the choices a file offers, not for computing anything, which is
-// why an unreadable timestamp is reported as one rather than as no timestamp:
-// the traveler choosing between segments cannot be told the file was silent
-// when it only mumbled.
-func (s Segment) Summary() string {
+// SegmentDescription records the facts a traveler uses to choose a segment.
+type SegmentDescription struct {
+	Points        int     `json:"points"`
+	Metres        float64 `json:"metres"`
+	Timing        string  `json:"timing"`
+	Timed         int     `json:"timed"`
+	Unreadable    int     `json:"unreadable"`
+	DurationNanos int64   `json:"durationNanos"`
+}
+
+// Describe states the facts behind a segment's summary without choosing wording.
+func (s Segment) Describe() SegmentDescription {
 	var (
-		metres     float64
-		timed      int
-		unreadable int
-		backwards  bool
-		motionless bool
-		first      time.Time
-		last       time.Time
-		before     Point
+		description SegmentDescription
+		backwards   bool
+		motionless  bool
+		first       time.Time
+		last        time.Time
+		before      Point
 	)
+	description.Points = len(s.Points)
 	for i, point := range s.Points {
 		if i > 0 {
-			metres += metresFrom(s.Points[i-1], point)
+			description.Metres += metresFrom(s.Points[i-1], point)
 		}
 		if point.At.IsZero() {
 			if point.unreadable != "" {
-				unreadable++
+				description.Unreadable++
 			}
 			continue
 		}
-		if timed > 0 {
+		if description.Timed > 0 {
 			switch {
 			case point.At.Before(last):
 				backwards = true
@@ -370,39 +425,54 @@ func (s Segment) Summary() string {
 		} else {
 			first = point.At
 		}
-		timed++
+		description.Timed++
 		last, before = point.At, point
 	}
-	text := fmt.Sprintf("%d points, %.2f km", len(s.Points), metres/1000)
-	// The span is the difference the timing would take, saturating rather than
-	// overflowing. Anything the timing would refuse — a clock that went
-	// backwards, a position that moved while the clock stood still, a span no
-	// travel time can hold — is named rather than shown as a duration, because
-	// the listing is a promise that the choice it offers works.
 	span := last.Sub(first)
+	description.DurationNanos = int64(span)
 	switch {
 	case backwards:
-		text += ", clock runs backwards"
+		description.Timing = "backwards"
 	case motionless:
-		text += ", movement without elapsed time"
-	case timed == 0:
-		if unreadable > 0 {
-			text += fmt.Sprintf(", %d unreadable timestamps", unreadable)
-		} else {
-			text += ", no timestamps"
-		}
+		description.Timing = "motionless"
+	case description.Timed == 0 && description.Unreadable > 0:
+		description.Timing = "unreadable"
+	case description.Timed == 0:
+		description.Timing = "none"
 	case !first.Add(span).Equal(last):
-		text += ", clock spans more than a travel time can hold"
-	case timed < len(s.Points):
-		text += fmt.Sprintf(", recorded %s across %d of %d points", span, timed, len(s.Points))
+		description.Timing = "overflow"
+	case description.Timed < description.Points:
+		description.Timing = "partial"
 	default:
-		text += fmt.Sprintf(", recorded %s", span)
+		description.Timing = "recorded"
 	}
-	// A broken clock does not explain away the timestamps that could not be
-	// read: a file that mumbled and a file that stayed silent would otherwise
-	// print alike, and only one of them can be fixed by a recorder update.
-	if unreadable > 0 && timed > 0 {
-		text += fmt.Sprintf(", %d unreadable", unreadable)
+	return description
+}
+
+// Summary retains the command line's established segment wording.
+func (s Segment) Summary() string { return s.Describe().Summary() }
+
+// Summary renders the same facts in the command line's established wording.
+func (d SegmentDescription) Summary() string {
+	text := fmt.Sprintf("%d points, %.2f km", d.Points, d.Metres/1000)
+	switch d.Timing {
+	case "backwards":
+		text += ", clock runs backwards"
+	case "motionless":
+		text += ", movement without elapsed time"
+	case "unreadable":
+		text += fmt.Sprintf(", %d unreadable timestamps", d.Unreadable)
+	case "none":
+		text += ", no timestamps"
+	case "overflow":
+		text += ", clock spans more than a travel time can hold"
+	case "partial":
+		text += fmt.Sprintf(", recorded %s across %d of %d points", time.Duration(d.DurationNanos), d.Timed, d.Points)
+	case "recorded":
+		text += fmt.Sprintf(", recorded %s", time.Duration(d.DurationNanos))
+	}
+	if d.Unreadable > 0 && d.Timed > 0 {
+		text += fmt.Sprintf(", %d unreadable", d.Unreadable)
 	}
 	return text
 }

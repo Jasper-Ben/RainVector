@@ -4,6 +4,7 @@ package mobile
 
 import (
 	"context"
+	"errors"
 
 	"github.com/Jasper-Ben/RainVector/internal/cacheclient"
 	"github.com/Jasper-Ben/RainVector/internal/protocol"
@@ -85,9 +86,13 @@ func TestCache(request string) (string, error) {
 	}
 	report, err := client.Test(context.Background(), snapshot.RegionKNMI)
 	if err != nil {
+		kind := failureKind(err)
+		if errors.Is(err, protocol.ErrMissing) {
+			kind = "missing-catalog"
+		}
 		return answer(map[string]any{
 			"status":  "failed",
-			"kind":    failureKind(err),
+			"kind":    kind,
 			"message": err.Error(),
 		}), nil
 	}

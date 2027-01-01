@@ -7,9 +7,11 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasSetTextAction
@@ -103,6 +105,56 @@ class TripScreenScreenshotTest {
     }
 
     @Test
+    fun `forecast rows omit measured times when the model has none`() {
+        val copy = ScreenCopy(compose.activity)
+        val from = "2026-12-13T05:55:00Z"
+        val to = "2026-12-13T06:00:00Z"
+        compose.setContent {
+            MaterialTheme {
+                Column {
+                    ProductBlock(copy, ProductInfo("nowcast", measuredFrom = from, measuredTo = to), live = false)
+                    ProductBlock(copy, ProductInfo("longer-range"), live = false)
+                }
+            }
+        }
+        compose.onNodeWithText(compose.activity.getString(
+            R.string.product_measured, copy.dateTime(from), copy.dateTime(to),
+        )).assertExists()
+        compose.onNodeWithText(compose.activity.getString(R.string.product_measured, "?", "?")).assertDoesNotExist()
+    }
+
+    @Test
+    fun `weather shows a saved login read failure`() {
+        val state = UiState(
+            source = WeatherSource.SelfHosted("https://private.example/"),
+            snapshotLoading = false,
+            selectedCredentialReadFailed = true,
+        )
+        compose.setContent {
+            MaterialTheme { SnapshotCard(state, onRefresh = {}, onSettings = {}) }
+        }
+        compose.onNodeWithText(compose.activity.getString(R.string.err_credential_read)).assertExists()
+    }
+
+    @Test
+    fun `saved route actions show progress at their controls`() {
+        val route = SavedRouteInfo("id", "Commute", "2026-12-24T00:00:00Z", 1, "", null, null)
+        val state = UiState(
+            saved = listOf(route), savedLoading = false, savingRoute = true,
+            deletingSavedIds = setOf(route.id), gpxBytes = byteArrayOf(1), selectedSegment = 1,
+        )
+        compose.setContent {
+            MaterialTheme {
+                SavedRoutesCard(state, onName = {}, onSave = {}, onOpen = {}, onDelete = {})
+            }
+        }
+        compose.onNodeWithText(compose.activity.getString(R.string.saved_saving)).assertExists()
+        compose.onNodeWithText(compose.activity.getString(R.string.saved_deleting)).assertExists()
+        compose.onNodeWithText(compose.activity.getString(R.string.saved_button)).assertIsNotEnabled()
+        compose.onNodeWithText(compose.activity.getString(R.string.saved_delete)).assertIsNotEnabled()
+    }
+
+    @Test
     fun `the real screen renders a tapped frame and leaves a picture on disk`() {
         val fake = TripViewModelTest.Fake()
         // Weather that reads as just refreshed: one installed nowcast,
@@ -121,7 +173,8 @@ class TripScreenScreenshotTest {
                  "intervalSeconds":300,"cellSize":[1,1],"cellUnits":"KM,KM",
                  "digest":"aaaa","base":"https://cache.example/",
                  "provenance":["forecast: KNMI"]},
-                {"product":"longer-range","installed":false}]}
+                {"product":"longer-range","installed":false}],
+             "provenanceParts":[{"code":"attribution","args":["KNMI","KNMI forecasts","CC BY 4.0","https://creativecommons.org/licenses/by/4.0/"]}]}
         """.trimIndent()
         val dirs = createTempDirectory("rainvector-screenshot-harness").toFile()
         val model = TripViewModel(
@@ -212,7 +265,7 @@ class TripScreenScreenshotTest {
         // The cell sizes render as the binding carries them — decimal
         // doubles — which is exactly the wording on screen today.
         compose.onNodeWithText(
-            text(R.string.resolution_5min) + text(R.string.resolution_cells, "1.0", "1.0", "KM,KM"),
+            text(R.string.resolution_5min) + " " + text(R.string.resolution_cells, "1.0", "1.0", "KM,KM"),
         ).assertExists()
 
         // A second interaction: a refresh through the fake binding, so the

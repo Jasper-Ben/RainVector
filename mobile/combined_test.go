@@ -29,6 +29,67 @@ import (
 // tests use (cmd/rainvector/combined_test.go, issue #49): five rows of six
 // cells rather than the published 390 by 390.
 
+func TestRefreshReportsUnreadableRecordAsNotice(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, cacheclient.StateName), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cache := serveProducts(t,
+		servedPublication{payload: published(t), at: time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC)},
+	)
+	raw, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": dir, "base": cache.address()}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusNotices, _ := answerJSON(t, raw)["notices"].([]any)
+	if len(statusNotices) == 0 || statusNotices[0].(map[string]any)["code"] != "status-record-unreadable" {
+		t.Fatalf("status did not report the unreadable record: %v", statusNotices)
+	}
+	for name, result := range map[string]map[string]any{
+		"trip": evaluate(t, map[string]any{
+			"dir": dir, "base": cache.address(), "departure": "2026-12-13T06:00:00Z",
+		}),
+		"comparison": compareOf(t, map[string]any{
+			"dir": dir, "base": cache.address(), "earliest": "2026-12-13T06:00:00Z",
+			"latest": "2026-12-13T06:05:00Z",
+		}),
+	} {
+		notices, _ := result["notices"].([]any)
+		if len(notices) == 0 || notices[0].(map[string]any)["code"] != "status-record-unreadable" {
+			t.Errorf("%s did not report the unreadable record: %v", name, result)
+		}
+	}
+	answer := refresh(t, cache.address(), dir)
+	one := productOf(t, answer, "nowcast")
+	notices, _ := one["notices"].([]any)
+	if len(notices) == 0 || notices[0].(map[string]any)["code"] != "record-unreadable" {
+		t.Fatalf("unreadable record did not carry its notice: %v", one)
+	}
+}
+
+func TestAllUnreadableProductsReportFailure(t *testing.T) {
+	dir := t.TempDir()
+	cache := serveProducts(t,
+		servedPublication{payload: published(t), at: time.Date(2026, 12, 13, 6, 5, 0, 0, time.UTC)},
+	)
+	refresh(t, cache.address(), dir)
+	corruptInstalledProduct(t, dir, cache, "nowcast")
+	for name, result := range map[string]map[string]any{
+		"trip": evaluate(t, map[string]any{
+			"dir": dir, "base": cache.address(), "departure": "2026-12-13T06:00:00Z",
+		}),
+		"comparison": compareOf(t, map[string]any{
+			"dir": dir, "base": cache.address(), "earliest": "2026-12-13T06:00:00Z",
+			"latest": "2026-12-13T06:05:00Z",
+		}),
+	} {
+		products, _ := result["products"].([]any)
+		if result["error"] != "unreadable-payload" || len(products) != 1 || products[0] != "nowcast" {
+			t.Errorf("%s did not name the unreadable forecast: %v", name, result)
+		}
+	}
+}
+
 // narrowerLongerRangeGrid narrows the pinned longer-range grid to the synthetic
 // run's extent for the duration of one test and puts the pin back afterwards.
 func narrowerLongerRangeGrid(t *testing.T) {
@@ -491,6 +552,43 @@ func TestEvaluateTripAnswersInstalledWeatherForACacheItWasNeverAsked(t *testing.
 	for _, key := range []string{"nowcast", "longer-range"} {
 		if productOf(t, status, key)["installed"] != true {
 			t.Errorf("the %s reads uninstalled for a source the weather has not moved to yet", key)
+		}
+	}
+}
+
+func TestStatusCarriesStructuredProvenance(t *testing.T) {
+	dir, cache := bothFixture(t)
+	raw, err := SnapshotStatus(requestJSON(t, map[string]any{"dir": dir, "base": cache.address()}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := answerJSON(t, raw)
+	parts, _ := answer["provenanceParts"].([]any)
+	found := map[string]bool{}
+	for _, rawPart := range parts {
+		part := rawPart.(map[string]any)
+		code := part["code"].(string)
+		found[code] = true
+		if code == "external-modification" {
+			t.Errorf("a first-party transformation was not structured: %v", part)
+		}
+	}
+	for _, code := range []string{"source", "attribution", "radar-rates", "model-quantization", "model-cycle"} {
+		if !found[code] {
+			t.Errorf("provenance lacks %s: %v", code, parts)
+		}
+	}
+	for name, result := range map[string]map[string]any{
+		"trip": evaluate(t, map[string]any{
+			"dir": dir, "base": cache.address(), "departure": "2026-12-13T06:00:00Z",
+		}),
+		"comparison": compareOf(t, map[string]any{
+			"dir": dir, "base": cache.address(), "earliest": "2026-12-13T06:00:00Z",
+			"latest": "2026-12-13T06:05:00Z",
+		}),
+	} {
+		if entries, _ := result["provenanceParts"].([]any); len(entries) == 0 {
+			t.Errorf("%s lost structured provenance: %v", name, result)
 		}
 	}
 }

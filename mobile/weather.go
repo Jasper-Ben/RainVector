@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"time"
 
@@ -134,6 +135,7 @@ func RefreshFromCache(request string) (string, error) {
 			failed++
 		}
 		appendNotes(one, outcome.Result.Notes)
+		appendNotices(one, outcome.Result.Notices)
 		products = append(products, one)
 	}
 	out := map[string]any{"products": products}
@@ -163,6 +165,7 @@ func reportRefreshState(out map[string]any, base string, state cacheclient.State
 	if state.Base != base {
 		appendNotes(out, []string{fmt.Sprintf(
 			"the newest snapshot this directory keeps came from %s, not from the cache you selected", state.Base)})
+		appendNotices(out, []cacheclient.Notice{{Code: "other-source-kept", Args: []string{state.Base}}})
 		return
 	}
 	key := "snapshot"
@@ -208,10 +211,13 @@ func SnapshotStatus(request string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("now: %w", err)
 	}
-	products, notes := installedForSource(req.Dir, base)
+	products, notes, notices := installedForSource(req.Dir, base)
 	out := map[string]any{
 		"installed": products.anyInstalled(),
 		"products":  products.statuses(now),
+	}
+	if parts := products.provenanceParts(); len(parts) > 0 {
+		out["provenanceParts"] = parts
 	}
 	if where := products.provenances(); len(where) > 0 {
 		// Where the weather on this machine came from, stated once for the
@@ -219,6 +225,7 @@ func SnapshotStatus(request string) (string, error) {
 		out["provenance"] = where
 	}
 	appendNotes(out, notes)
+	appendNotices(out, notices)
 	return answer(out), nil
 }
 
@@ -274,7 +281,11 @@ func stateObject(state cacheclient.State) map[string]any {
 // can say "nothing at that address" or "that certificate is not trusted"
 // instead of pasting an error string (issue #1 story 35).
 func failureKind(err error) string {
+	var missingRegion *protocol.MissingRegionError
+	var emptyCatalog *protocol.EmptyCatalogError
 	switch {
+	case errors.As(err, &missingRegion), errors.As(err, &emptyCatalog):
+		return "missing-region"
 	case errors.Is(err, protocol.ErrNotModified):
 		return "not-modified"
 	case errors.Is(err, protocol.ErrUnknownHost):
@@ -283,6 +294,10 @@ func failureKind(err error) string {
 		return "untrusted"
 	case errors.Is(err, protocol.ErrUnauthorized):
 		return "unauthorized"
+	case errors.Is(err, protocol.ErrBrokenPromise):
+		return "broken-promise"
+	case errors.Is(err, protocol.ErrMissing):
+		return "missing-product"
 	case errors.Is(err, protocol.ErrIncompatible):
 		return "incompatible"
 	case errors.Is(err, protocol.ErrDigest):
@@ -294,6 +309,26 @@ func failureKind(err error) string {
 	default:
 		return "other"
 	}
+}
+
+func appendNotices(out map[string]any, notices []cacheclient.Notice) {
+	if len(notices) == 0 {
+		return
+	}
+	held, _ := out["notices"].([]cacheclient.Notice)
+	for _, notice := range notices {
+		duplicate := false
+		for _, existing := range held {
+			if existing.Code == notice.Code && slices.Equal(existing.Args, notice.Args) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			held = append(held, notice)
+		}
+	}
+	out["notices"] = held
 }
 
 func appendNotes(out map[string]any, notes []string) {

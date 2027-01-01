@@ -2,6 +2,7 @@
 package dev.rainvector.app
 
 import android.content.Context
+import android.provider.Settings
 import android.text.format.DateFormat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -13,6 +14,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.floor
 
 /**
@@ -46,20 +48,27 @@ class ScreenCopy(private val context: Context) {
         val hasSecondPrecision = includeSeconds || instant.nano != 0 || instant.epochSecond % 60L != 0L
         return str(
             R.string.date_time,
-            DateFormat.getDateFormat(context).format(date),
+            SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(date),
             formatClockTime(date, hasSecondPrecision),
         )
     }
 
     fun time(localDateTime: LocalDateTime, zone: ZoneId): String =
-        formatClockTime(Date.from(localDateTime.atZone(zone).toInstant()))
+        formatClockTime(Date.from(localDateTime.atZone(zone).toInstant()), zone = zone)
 
-    private fun formatClockTime(date: Date, includeSeconds: Boolean = false): String {
-        if (!includeSeconds) return DateFormat.getTimeFormat(context).format(date)
-        val locale = context.resources.configuration.locales[0]
-        val skeleton = if (DateFormat.is24HourFormat(context)) "Hms" else "hms"
-        val pattern = DateFormat.getBestDateTimePattern(locale, skeleton)
-        return SimpleDateFormat(pattern, locale).format(date)
+    fun use24HourTime(): Boolean =
+        Settings.System.getString(context.contentResolver, Settings.System.TIME_12_24) != "12"
+
+    private fun formatClockTime(date: Date, includeSeconds: Boolean = false, zone: ZoneId = ZoneId.systemDefault()): String {
+        val use24Hours = use24HourTime()
+        val skeleton = when {
+            use24Hours && includeSeconds -> "Hms"
+            use24Hours -> "Hm"
+            includeSeconds -> "hms"
+            else -> "hm"
+        }
+        val pattern = DateFormat.getBestDateTimePattern(Locale.ROOT, skeleton)
+        return SimpleDateFormat(pattern, Locale.ROOT).apply { timeZone = TimeZone.getTimeZone(zone) }.format(date)
     }
 
 
@@ -94,7 +103,7 @@ class ScreenCopy(private val context: Context) {
             3600L -> str(R.string.resolution_hourly)
             else -> str(R.string.resolution_every, formatDuration(product.intervalSeconds))
         } + (product.cellSize?.let {
-            str(R.string.resolution_cells, it[0].toString(), it[1].toString(), product.cellUnits ?: "")
+            " " + str(R.string.resolution_cells, it[0].toString(), it[1].toString(), product.cellUnits ?: "")
         } ?: "")
 
     /**
@@ -138,16 +147,14 @@ class ScreenCopy(private val context: Context) {
         // and named as what they are: the binding floors each duration at a
         // whole second, so 0.9 s of answered travel arrives as 0 s and never
         // as the second nearest to it.
-        val where = if (covered == total) "" else str(R.string.cov_durations, covered, total)
-        return str(R.string.cov_partial, share, where)
+        return if (covered == total) str(R.string.cov_partial, share)
+        else str(R.string.cov_partial_durations, share, covered, total)
     }
 
     /** The trip panel's coverage line, complete or not: one whole sentence
      *  either way, never a sentence half built in code (issue #42
      *  criterion 4). */
-    fun resultCoverage(metrics: TripMetrics): String =
-        if (metrics.complete) str(R.string.result_coverage_complete)
-        else str(R.string.result_coverage, coveragePhrase(metrics))
+    fun resultCoverage(metrics: TripMetrics): String = coveragePhrase(metrics)
 
     /**
      * The coarse product the installed forecast contains, if any: a name for
@@ -283,7 +290,7 @@ class ScreenCopy(private val context: Context) {
      * (issue #50 criterion 4 — a row that leaned on the model must not read
      * as a nowcast).
      */
-    fun productSuffix(products: List<ProductInfo>): String = products.joinToString(" + ") { product ->
+    fun productSuffix(products: List<ProductInfo>): String = products.joinToString(", ") { product ->
         val name = lower(productName(product.product))
         when {
             !product.installed -> str(R.string.suffix_absent, name)
@@ -291,6 +298,17 @@ class ScreenCopy(private val context: Context) {
             product.stale == true -> str(R.string.suffix_stale, name)
             else -> str(R.string.suffix_fresh, name)
         }
+    }
+
+    /** The binding sends reason tokens, not CLI prose. These reasons have no arguments. */
+    fun noEstimateReason(reason: String?): String = when (reason) {
+        "no-trip-coverage", null -> str(R.string.result_no_estimate_default)
+        else -> str(R.string.result_no_estimate_unknown)
+    }
+
+    fun noRecommendationReason(reason: String?): String = when (reason) {
+        "no-fully-covered-candidate", null -> str(R.string.comparison_no_rec_default)
+        else -> str(R.string.comparison_no_rec_unknown)
     }
 
     /** One candidate row, as it is read: the numbers, and how much of the trip they describe. */
@@ -305,7 +323,7 @@ class ScreenCopy(private val context: Context) {
             return str(
                 R.string.cand_no_estimate,
                 dateTime(candidate.departure, includeSeconds),
-                metrics.noEstimateReason ?: str(R.string.cand_no_estimate_default),
+                noEstimateReason(metrics.noEstimateReason),
                 suffix,
             )
         }
@@ -322,64 +340,129 @@ class ScreenCopy(private val context: Context) {
 
     /** One stretch of a trip, said by when and by where at once. */
     fun stretchLine(stretch: Stretch): String {
-        val whenAlong = str(
-            R.string.stretch_when,
-            formatDuration(stretch.fromNanos / 1_000_000_000),
-            formatDuration(stretch.toNanos / 1_000_000_000),
-        )
-        val where = str(
-            R.string.stretch_where,
-            fixed1(stretch.fromMetres / 1000), fixed1(stretch.toMetres / 1000),
-        )
-        // Whichever product was asked about these minutes is named whatever
-        // its answer, so a stretch the forecast could not speak for still
-        // says whose silence it is (issue #50 criterion 4).
-        val answered = stretch.product?.let { str(R.string.stretch_answered, lower(productName(it))) }
+        val from = formatDuration(stretch.fromNanos / 1_000_000_000)
+        val to = formatDuration(stretch.toNanos / 1_000_000_000)
+        val fromKm = fixed1(stretch.fromMetres / 1000)
+        val toKm = fixed1(stretch.toMetres / 1000)
+        val product = stretch.product?.let { lower(productName(it)) }
         if (stretch.state == "unknown") {
-            // One sentence per template: the silence, its place, and whose
-            // silence it is, stated by the resource and not joined in code.
-            return if (answered != null) {
-                str(R.string.stretch_unknown_line_answered, whenAlong, where, lower(productName(stretch.product!!)))
-            } else {
-                str(R.string.stretch_unknown_line, whenAlong, where)
-            }
+            return if (product != null)
+                str(R.string.stretch_unknown_line_answered, from, to, fromKm, toKm, product)
+            else str(R.string.stretch_unknown_line, from, to, fromKm, toKm)
         }
-        // Minutes that recorded no rain at all are named by their state
-        // alone: a zero is an answer of its own, and printing one beside
-        // "dry" would make the state look like an inference from it.
-        val measured = listOfNotNull(
+        return listOfNotNull(
+            str(R.string.stretch_known_line, from, to, fromKm, toKm, stretchStateLabel(stretch.state)),
             stretch.rainMM?.takeIf { it > 0.0 }?.let { str(R.string.stretch_depth, fixed2(it)) },
             stretch.peakMMPerHour?.takeIf { it > 0.0 }?.let { str(R.string.stretch_peak, fixed1(it)) },
-        ).joinToString(", ")
-        return listOfNotNull(
-            "${stretchStateLabel(stretch.state)} · $whenAlong · $where",
-            measured.takeIf { it.isNotEmpty() },
-            answered,
-        ).joinToString(" · ")
+            product?.let { str(R.string.stretch_answered, it) },
+        ).joinToString(" ")
     }
 
-    /** The shelf's row: a name, a segment, and the clock the store kept. */
-    fun savedTravel(route: SavedRouteInfo): String = when (route.travel) {
-        "recorded" -> str(R.string.saved_travel_recorded)
-        "speed" -> str(R.string.saved_travel_speed, route.speedKMH?.toString() ?: "?")
-        // A route saved without a preference says so, rather than wearing
-        // the screen's default.
-        else -> str(R.string.saved_travel_none)
+    private fun recordedDuration(nanos: Long): String {
+        val seconds = nanos / 1_000_000_000L
+        val fraction = nanos % 1_000_000_000L
+        return if (fraction == 0L) formatDuration(seconds)
+        else str(R.string.dur_seconds, String.format(Locale.ROOT, "%d.%09d", seconds, fraction).trimEnd('0'))
     }
 
-    fun savedRow(route: SavedRouteInfo): String =
-        str(R.string.saved_row, route.summary, route.segment.toString(), savedTravel(route))
+    /** A segment's facts arrive separately from the command line's wording. */
+    fun segmentDescription(description: SegmentDescription?): String {
+        if (description == null) return str(R.string.segment_details_unavailable)
+        val count = description.points.toString()
+        val distance = fixed2(description.metres / 1000)
+        val facts = plural(R.plurals.segment_points, description.points, count, distance)
+        val timing = when (description.timing) {
+            "backwards" -> str(R.string.segment_clock_backwards)
+            "motionless" -> str(R.string.segment_clock_stopped)
+            "unreadable" -> plural(R.plurals.segment_unreadable, description.unreadable, description.unreadable.toString())
+            "none" -> str(R.string.segment_no_times)
+            "overflow" -> str(R.string.segment_clock_overflow)
+            "partial" -> str(R.string.segment_partial_times, description.timed.toString(), count, recordedDuration(description.durationNanos))
+            "recorded" -> str(R.string.segment_recorded_times, recordedDuration(description.durationNanos))
+            else -> str(R.string.segment_details_unavailable)
+        }
+        val unreadable = if (description.unreadable > 0 && description.timed > 0)
+            plural(R.plurals.segment_unreadable, description.unreadable, description.unreadable.toString()) else null
+        val recovery = when {
+            !description.speedUsable && !description.recordedUsable -> str(R.string.segment_choose_another)
+            !description.recordedUsable -> str(R.string.segment_try_speed)
+            !description.speedUsable -> str(R.string.segment_use_recorded)
+            else -> null
+        }
+        return listOfNotNull(facts, timing, unreadable, recovery).joinToString(" ")
+    }
+
+    fun savedRow(route: SavedRouteInfo): String {
+        val timing = when (route.travel) {
+            "recorded" -> str(R.string.saved_row_recorded, route.segment.toString())
+            "speed" -> str(R.string.saved_row_speed, route.segment.toString(), route.speedKMH?.toString() ?: "?")
+            else -> str(R.string.saved_row_none, route.segment.toString())
+        }
+        return "$timing ${segmentDescription(route.description)}"
+    }
 
     /** What a failed cache request of some kind means in the screen's words. */
-    private fun failureSentences(kind: String?, message: String?): List<String> = when (kind) {
+    private fun failureSentences(kind: String?): List<String> = when (kind) {
         "unavailable" -> listOf(str(R.string.fail_unavailable))
         "unknown-host" -> listOf(str(R.string.fail_unknown_host))
         "untrusted" -> listOf(str(R.string.fail_untrusted))
         "unauthorized" -> listOf(str(R.string.fail_unauthorized))
         "incompatible" -> listOf(str(R.string.fail_incompatible))
         "digest", "too-large" -> listOf(str(R.string.fail_bytes))
+        "missing-product" -> listOf(str(R.string.fail_missing_product))
+        "broken-promise" -> listOf(str(R.string.fail_broken_promise))
         "address" -> listOf(str(R.string.fail_address))
-        else -> listOf(message?.let { str(R.string.said_line, it) } ?: str(R.string.fail_default))
+        else -> listOf(str(R.string.fail_default))
+    }
+
+    fun connectionFailure(kind: String?): String = when (kind) {
+        "unauthorized" -> str(R.string.conn_unauthorized)
+        "untrusted" -> str(R.string.conn_tls)
+        "unavailable" -> str(R.string.conn_unavailable)
+        "missing-region" -> str(R.string.conn_missing_region)
+        "missing-catalog" -> str(R.string.conn_missing_catalog)
+        else -> (listOf(str(R.string.conn_fail)) + failureSentences(kind)).joinToString("\n")
+    }
+
+    fun noticeText(notice: CacheNotice): String {
+        fun arg(index: Int) = notice.args.getOrNull(index) ?: "?"
+        return when (notice.code) {
+            "record-unreadable" -> str(R.string.notice_record_unreadable)
+            "status-record-unreadable" -> str(R.string.notice_status_record_unreadable)
+            "status-product-unreadable" -> str(R.string.notice_status_product_unreadable, lower(productName(arg(0))))
+            "other-source-kept" -> str(R.string.notice_other_source, arg(0))
+            "snapshot-unusable" -> str(R.string.notice_snapshot_unusable, arg(0))
+            "older-forecast" -> str(R.string.notice_older_forecast, arg(0), dateTime(arg(1)), dateTime(arg(2)), dateTime(arg(3)))
+            "older-forecast-unreadable" -> str(R.string.notice_older_unreadable, dateTime(arg(0)), dateTime(arg(1)))
+            "kept-unreadable" -> str(R.string.notice_kept_unreadable, arg(0))
+            "kept-usable" -> str(R.string.notice_kept_usable, arg(0))
+            "product-not-published" -> str(R.string.notice_not_published)
+            else -> str(R.string.notice_unknown)
+        }
+    }
+
+    fun provenanceText(part: ProvenancePart): String {
+        fun arg(index: Int) = part.args.getOrNull(index) ?: "?"
+        return when (part.code) {
+            "source" -> if (arg(3).isEmpty()) str(
+                R.string.provenance_source_without_record,
+                arg(0), arg(1), arg(2), arg(4), arg(5), arg(6),
+            ) else str(
+                R.string.provenance_source, arg(0), arg(1), arg(2), arg(3), arg(4), arg(5), arg(6),
+            )
+            "attribution" -> str(R.string.provenance_attribution, arg(0), arg(1), arg(2), arg(3))
+            "normalization" -> str(R.string.provenance_normalization, arg(0))
+            "radar-rates" -> str(R.string.provenance_radar_rates)
+            "radar-mask" -> str(R.string.provenance_radar_mask)
+            "radar-mask-reference" -> str(R.string.provenance_radar_mask_reference)
+            "model-rates" -> str(R.string.provenance_model_rates, recordedDuration(arg(0).toLong()))
+            "model-quantization" -> str(R.string.provenance_model_quantization, arg(0))
+            "model-cycle" -> str(R.string.provenance_model_cycle, arg(0))
+            "model-grid" -> str(R.string.provenance_model_grid)
+            "model-mask" -> str(R.string.provenance_model_mask)
+            "external-modification" -> str(R.string.provenance_external_modification, arg(0))
+            else -> str(R.string.provenance_unknown)
+        }
     }
 
     /** What one product's refresh attempt did, in the panel's words. */
@@ -400,13 +483,13 @@ class ScreenCopy(private val context: Context) {
             "absent" -> str(R.string.outcome_absent, product)
             "failed" -> return ((
                 listOf(str(R.string.outcome_failed, product)) +
-                    failureSentences(outcome.kind, outcome.message) +
-                    outcome.notes.map { str(R.string.outcome_note_line, it) }
+                    failureSentences(outcome.kind) +
+                    outcome.notes.map { noticeText(it) }
                 ).joinToString("\n")
             )
             else -> str(R.string.outcome_status, product, outcome.status)
         }
-        return (listOf(sentence) + outcome.notes.map { str(R.string.outcome_note_line, it) }).joinToString("\n")
+        return (listOf(sentence) + outcome.notes.map { noticeText(it) }).joinToString("\n")
     }
 
     /**
@@ -420,8 +503,8 @@ class ScreenCopy(private val context: Context) {
             // An address-level failure: nothing was asked of any product.
             return (
                 listOf(str(R.string.refresh_headline_failed)) +
-                    failureSentences(done.kind, done.message) +
-                    done.notes.map { str(R.string.outcome_note_line, it) }
+                    failureSentences(done.kind) +
+                    done.notes.map { noticeText(it) }
                 ).joinToString("\n")
         }
         val headline = when (done.status) {
@@ -444,8 +527,23 @@ class ScreenCopy(private val context: Context) {
     }
 
     /** What the screen states for a failure [ScreenError] the ViewModel named. */
-    fun errorText(error: ScreenError): String =
-        error.detail?.let { str(error.key, it) } ?: str(error.key)
+    fun errorText(error: ScreenError): String {
+        if (error.key == R.string.err_weather_products) {
+            return str(error.key, error.products.joinToString(", ") { lower(productName(it)) })
+        }
+        if (error.key == R.string.err_detail) {
+            val resource = when (error.at) {
+                ErrorAt.Weather -> R.string.err_weather_detail
+                ErrorAt.Source -> R.string.err_source_detail
+                ErrorAt.Route -> R.string.err_route_detail
+                ErrorAt.Saved -> R.string.err_saved_detail
+                ErrorAt.Timing -> R.string.err_trip_detail
+                ErrorAt.Window -> R.string.err_window_detail
+            }
+            return str(resource)
+        }
+        return error.detail?.let { str(error.key, it) } ?: str(error.key)
+    }
 }
 
 /** The screen's sentences, as this configuration's resources speak them. */

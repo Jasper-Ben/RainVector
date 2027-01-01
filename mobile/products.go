@@ -59,11 +59,13 @@ type installedSet []installedProduct
 // such rather than ending the answer the other product can still give —
 // the same independence a refresh reports, on the reading side of the same
 // book (issue #48 criterion 1, issue #49 criterion 3, issue #43 criterion 5).
-func installedForSource(dir, base string) (installedSet, []string) {
+func installedForSource(dir, base string) (installedSet, []string, []cacheclient.Notice) {
 	book, bookErr := cacheclient.ReadBook(dir)
 	var notes []string
+	var notices []cacheclient.Notice
 	if bookErr != nil {
 		notes = append(notes, bookErr.Error())
+		notices = append(notices, cacheclient.Notice{Code: "status-record-unreadable"})
 	}
 	products := make(installedSet, 0, len(snapshot.Products))
 	for _, product := range snapshot.Products {
@@ -100,13 +102,14 @@ func installedForSource(dir, base string) (installedSet, []string) {
 				notes = append(notes, fmt.Sprintf(
 					"the %s forecast this directory holds could not be read (%s); the answer is built from the products that could be",
 					product.Key, one.failure))
+				notices = append(notices, cacheclient.Notice{Code: "status-product-unreadable", Args: []string{product.Key}})
 			} else {
 				one.opened = opened
 			}
 		}
 		products = append(products, one)
 	}
-	return products, notes
+	return products, notes, notices
 }
 
 func (products installedSet) anyInstalled() bool {
@@ -127,13 +130,11 @@ func (products installedSet) anyReadable() bool {
 	return false
 }
 
-// unreadable names the products a record claims and the disk cannot show,
-// for the refusal that has to say which ones.
-func (products installedSet) unreadable() []string {
+func (products installedSet) unreadableProducts() []string {
 	var names []string
 	for _, one := range products {
 		if one.state.File != "" && one.opened == nil {
-			names = append(names, fmt.Sprintf("the %s forecast cannot be read (%s)", one.product.Key, one.failure))
+			names = append(names, one.product.Key)
 		}
 	}
 	return names

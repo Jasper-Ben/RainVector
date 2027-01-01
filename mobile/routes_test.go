@@ -13,6 +13,28 @@ import (
 // side by side and joined by nothing, and says what each segment's clock did,
 // so the choice of segment and of timing is the traveler's (issue #7 rules,
 // issue #14 criterion 2).
+func TestInspectGPXReportsActualTimingUsability(t *testing.T) {
+	gpx := []byte(`<?xml version="1.0"?>
+<gpx version="1.1" creator="test"><trk>
+<trkseg><trkpt lat="52" lon="5"><time>2026-12-13T06:00:00Z</time></trkpt><trkpt lat="52" lon="5"><time>2026-12-13T06:00:00Z</time></trkpt></trkseg>
+<trkseg><trkpt lat="52" lon="5"><time>2026-12-13T06:00:00Z</time></trkpt><trkpt lat="52" lon="5.1"><time>2026-12-13T06:00:00Z</time></trkpt></trkseg>
+<trkseg><trkpt lat="52" lon="5"><time>2026-12-13T06:00:00Z</time></trkpt><trkpt lat="52" lon="5"><time>2026-12-13T06:01:00Z</time></trkpt></trkseg>
+</trk></gpx>`)
+	raw, err := InspectGPX(gpx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := answerJSON(t, raw)
+	segments := answer["segments"].([]any)
+	for index, want := range [][2]bool{{false, false}, {true, false}, {false, true}} {
+		one := segments[index].(map[string]any)
+		description := one["description"].(map[string]any)
+		if description["speedUsable"] != want[0] || description["recordedUsable"] != want[1] {
+			t.Errorf("segment %d timing verdicts = %v, want %v", index+1, description, want)
+		}
+	}
+}
+
 func TestInspectGPXListsEveryContinuousSegmentWithItsClock(t *testing.T) {
 	gpx := []byte(`<?xml version="1.0"?>
 <gpx version="1.1" creator="test">
@@ -31,10 +53,14 @@ func TestInspectGPXListsEveryContinuousSegmentWithItsClock(t *testing.T) {
 	}
 	var report struct {
 		Segments []struct {
-			Index          int64  `json:"index"`
-			Summary        string `json:"summary"`
-			SpeedUsable    bool   `json:"speedUsable"`
-			RecordedUsable bool   `json:"recordedUsable"`
+			Index       int64  `json:"index"`
+			Summary     string `json:"summary"`
+			Description struct {
+				Points int    `json:"points"`
+				Timing string `json:"timing"`
+			} `json:"description"`
+			SpeedUsable    bool `json:"speedUsable"`
+			RecordedUsable bool `json:"recordedUsable"`
 		} `json:"segments"`
 	}
 	if err := json.Unmarshal([]byte(out), &report); err != nil {
@@ -44,6 +70,10 @@ func TestInspectGPXListsEveryContinuousSegmentWithItsClock(t *testing.T) {
 		t.Fatalf("a file with two track segments reported %d:\n%s", len(report.Segments), out)
 	}
 	first, second := report.Segments[0], report.Segments[1]
+	if first.Description.Points != 2 || first.Description.Timing != "recorded" ||
+		second.Description.Points != 2 || second.Description.Timing != "none" {
+		t.Errorf("segment facts lost their timing or point count: %+v", report.Segments)
+	}
 	if first.Index != 1 || second.Index != 2 {
 		t.Errorf("segments are numbered from 1 for the traveler; got %d and %d", first.Index, second.Index)
 	}

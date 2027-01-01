@@ -20,13 +20,29 @@ const maxGPXBytes = 32 << 20
 // file says about it, and whether each of the two clocks can time it. The
 // traveler selects a segment and a timing method; nothing here chooses for
 // them (issue #7).
+type segmentDescription struct {
+	route.SegmentDescription
+	SpeedUsable    bool `json:"speedUsable"`
+	RecordedUsable bool `json:"recordedUsable"`
+}
+
+func describeSegment(segment route.Segment) segmentDescription {
+	description := segment.Describe()
+	return segmentDescription{
+		SegmentDescription: description,
+		SpeedUsable:        description.Metres > 0,
+		RecordedUsable:     segment.RecordedTimeUsable(),
+	}
+}
+
 type segmentReport struct {
 	// Index is the segment's 1-based position in the file, the number
 	// BuildTimedRoute asks for.
-	Index          int64  `json:"index"`
-	Summary        string `json:"summary"`
-	SpeedUsable    bool   `json:"speedUsable"`
-	RecordedUsable bool   `json:"recordedUsable"`
+	Index          int64              `json:"index"`
+	Summary        string             `json:"summary"`
+	Description    segmentDescription `json:"description"`
+	SpeedUsable    bool               `json:"speedUsable"`
+	RecordedUsable bool               `json:"recordedUsable"`
 }
 
 // InspectGPX reports the continuous segments a GPX file holds, in the file's
@@ -46,12 +62,19 @@ func InspectGPX(gpx []byte) (string, error) {
 		Segments []segmentReport `json:"segments"`
 	}{Segments: make([]segmentReport, 0, len(segments))}
 	for index, segment := range segments {
-		_, recordedErr := segment.AtRecordedTimes()
+		recordedUsable := segment.RecordedTimeUsable()
+		facts := segment.Describe()
+		description := segmentDescription{
+			SegmentDescription: facts,
+			SpeedUsable:        facts.Metres > 0,
+			RecordedUsable:     recordedUsable,
+		}
 		report.Segments = append(report.Segments, segmentReport{
 			Index:          int64(index + 1),
-			Summary:        segment.Summary(),
-			SpeedUsable:    segment.Length() > 0,
-			RecordedUsable: recordedErr == nil,
+			Summary:        facts.Summary(),
+			Description:    description,
+			SpeedUsable:    description.SpeedUsable,
+			RecordedUsable: description.RecordedUsable,
 		})
 	}
 	raw, err := json.Marshal(report)
@@ -124,16 +147,16 @@ func chosenSegment(gpx []byte, segment int64) (route.Segment, error) {
 // save cannot accept what a timing call would refuse, and cannot state a
 // segment in words different from the listing it came from (issue #7's rule,
 // that nothing chooses or repairs for the traveler).
-func timeSegment(gpx []byte, segment int64, speedKMH float64, recorded bool) (timedRouteJSON, string, error) {
+func timeSegment(gpx []byte, segment int64, speedKMH float64, recorded bool) (timedRouteJSON, route.Segment, error) {
 	if speedKMH > 0 && recorded {
-		return timedRouteJSON{}, "", fmt.Errorf("speed and recorded timings are one timing each: name one, not both")
+		return timedRouteJSON{}, route.Segment{}, fmt.Errorf("speed and recorded timings are one timing each: name one, not both")
 	}
 	if speedKMH <= 0 && !recorded {
-		return timedRouteJSON{}, "", fmt.Errorf("name one timing: a speed in km/h, or recorded=true to reuse the travel times the file records")
+		return timedRouteJSON{}, route.Segment{}, fmt.Errorf("name one timing: a speed in km/h, or recorded=true to reuse the travel times the file records")
 	}
 	one, err := chosenSegment(gpx, segment)
 	if err != nil {
-		return timedRouteJSON{}, "", err
+		return timedRouteJSON{}, route.Segment{}, err
 	}
 	var (
 		timed  forecast.TimedRoute
@@ -142,13 +165,13 @@ func timeSegment(gpx []byte, segment int64, speedKMH float64, recorded bool) (ti
 	if recorded {
 		timed, err = one.AtRecordedTimes()
 		if err != nil {
-			return timedRouteJSON{}, "", fmt.Errorf("the recorded timings cannot time this segment; time it by speed instead: %w", err)
+			return timedRouteJSON{}, route.Segment{}, fmt.Errorf("the recorded timings cannot time this segment; time it by speed instead: %w", err)
 		}
 		travel = "recorded"
 	} else {
 		timed, err = one.AtSpeed(speedKMH)
 		if err != nil {
-			return timedRouteJSON{}, "", err
+			return timedRouteJSON{}, route.Segment{}, err
 		}
 		travel = "speed"
 	}
@@ -163,7 +186,7 @@ func timeSegment(gpx []byte, segment int64, speedKMH float64, recorded bool) (ti
 			ElapsedNanos: int64(point.Offset),
 		})
 	}
-	return out, one.Summary(), nil
+	return out, one, nil
 }
 
 // decodeTimedRoute reads back what BuildTimedRoute produced.

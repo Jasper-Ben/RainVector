@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/Jasper-Ben/RainVector/internal/forecast"
@@ -88,13 +87,14 @@ func EvaluateTrip(request string) (string, error) {
 		return "", err
 	}
 
-	products, notes := installedForSource(req.Dir, base)
+	products, notes, notices := installedForSource(req.Dir, base)
 	if !products.anyInstalled() {
-		return answer(map[string]any{"installed": false}), nil
+		out := map[string]any{"installed": false}
+		appendNotices(out, notices)
+		return answer(out), nil
 	}
 	if !products.anyReadable() {
-		return "", fmt.Errorf("the installed snapshots cannot be read; refresh before evaluating: %s",
-			strings.Join(products.unreadable(), "; "))
+		return answer(map[string]any{"error": "unreadable-payload", "products": products.unreadableProducts()}), nil
 	}
 
 	result, err := forecast.Evaluate(context.Background(), timed, departure,
@@ -130,10 +130,12 @@ func EvaluateTrip(request string) (string, error) {
 	out["ageSeconds"] = int64(result.ForecastAge / time.Second)
 	out["stale"] = leanedOnStale(result.Products)
 	out["provenance"] = result.Provenance
+	out["provenanceParts"] = products.provenanceParts()
 	if digest := products.digests(); digest != "" {
 		out["digest"] = digest
 	}
 	appendNotes(out, notes)
+	appendNotices(out, notices)
 	return answer(out), nil
 }
 

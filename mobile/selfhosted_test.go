@@ -147,6 +147,25 @@ func TestTestCacheNamesEveryWayAnEndpointCanFail(t *testing.T) {
 	garbage.TLS = &tls.Config{Certificates: []tls.Certificate{theAuthority.certificate}}
 	garbage.StartTLS()
 	t.Cleanup(garbage.Close)
+	otherRegion := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(protocol.Catalog{
+			ProtocolVersion: protocol.Version,
+			Forecasts:       []protocol.CatalogEntry{{Provider: "dwd", Region: "de"}},
+		})
+	}))
+	otherRegion.TLS = &tls.Config{Certificates: []tls.Certificate{theAuthority.certificate}}
+	otherRegion.StartTLS()
+	t.Cleanup(otherRegion.Close)
+	emptyCatalog := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(protocol.Catalog{ProtocolVersion: protocol.Version, Forecasts: []protocol.CatalogEntry{}})
+	}))
+	emptyCatalog.TLS = &tls.Config{Certificates: []tls.Certificate{theAuthority.certificate}}
+	emptyCatalog.StartTLS()
+	t.Cleanup(emptyCatalog.Close)
+	missingCatalog := httptest.NewUnstartedServer(http.NotFoundHandler())
+	missingCatalog.TLS = &tls.Config{Certificates: []tls.Certificate{theAuthority.certificate}}
+	missingCatalog.StartTLS()
+	t.Cleanup(missingCatalog.Close)
 
 	for _, one := range []struct {
 		address string
@@ -159,6 +178,9 @@ func TestTestCacheNamesEveryWayAnEndpointCanFail(t *testing.T) {
 		{gone, "unknown-host"},
 		{untrusted.URL, "untrusted"},
 		{garbage.URL, "incompatible"},
+		{otherRegion.URL, "missing-region"},
+		{emptyCatalog.URL, "missing-region"},
+		{missingCatalog.URL, "missing-catalog"},
 	} {
 		out, err := TestCache(requestJSON(t, map[string]any{"base": one.address}))
 		if err != nil {

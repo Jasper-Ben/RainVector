@@ -48,7 +48,7 @@ private val comparisonAnswer = """
                       "coveredSeconds":300},{"product":"longer-range","installed":false}]},
         {"departure":"2026-12-13T06:15:00Z","estimate":false,"complete":false,
          "coveredSeconds":0,"totalSeconds":655,"coveragePercent":0.0,
-         "noEstimateReason":"the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride",
+         "noEstimateReason":"no-trip-coverage",
          "products":[{"product":"nowcast","installed":true,"usable":true,"stale":false,"ageSeconds":0,
                       "coveredSeconds":0},{"product":"longer-range","installed":false}]}],
      "recommendation":{"departure":"2026-12-13T06:05:00Z","estimate":true,"complete":true,"rainMM":0.1,
@@ -66,8 +66,10 @@ private val comparisonAnswer = """
 class TripViewModelTest {
     class Fake : RainvectorBackend {
         val calls = mutableListOf<String>()
-        var inspect = """{"segments":[{"index":1,"summary":"2 points, recorded 11m0s","speedUsable":true,"recordedUsable":true},
-            {"index":2,"summary":"2 points, no timestamps","speedUsable":true,"recordedUsable":false}]}"""
+        var inspect = """{"segments":[{"index":1,"summary":"2 points, recorded 11m0s","speedUsable":true,"recordedUsable":true,
+             "description":{"points":2,"metres":2732.0,"timing":"recorded","timed":2,"unreadable":0,"durationNanos":660000000000,"speedUsable":true,"recordedUsable":true}},
+            {"index":2,"summary":"2 points, no timestamps","speedUsable":true,"recordedUsable":false,
+             "description":{"points":2,"metres":2732.0,"timing":"none","timed":0,"unreadable":0,"durationNanos":0,"speedUsable":true,"recordedUsable":false}}]}"""
         var timed = """{"travel":"speed","speedKMH":15,"durationNanos":655000000000,
             "points":[{"lat":52.1,"lon":5.18,"elapsedNanos":0},{"lat":52.1,"lon":5.22,"elapsedNanos":655000000000}]}"""
         var evaluate = """{"installed":true,"estimate":true,"complete":true,"rainMM":0.25,"wetSeconds":60,
@@ -94,6 +96,10 @@ class TripViewModelTest {
         // Makes a comparison call fail the way one does when the cache it was
         // reading was replaced underneath it.
         var failCompare = false
+        var failRefresh = false
+        var failStatus = false
+        var failList = false
+        var failOpen = false
         // The store's shelf, one record, and an opening whose bytes are the
         // bytes an import would have carried ("gpx", base64'd). The hooks
         // fire while a call is on its way, which is how the shelf races the
@@ -101,6 +107,8 @@ class TripViewModelTest {
         var afterRefresh: ((String) -> Unit)? = null
         var onList: (() -> Unit)? = null
         var onSave: (() -> Unit)? = null
+        var onDelete: (() -> Unit)? = null
+        var onTest: (() -> Unit)? = null
         var savedList = """{"routes":[]}"""
         var savedRecord = """{"id":"0123456789abcdef","name":"Commute","savedAt":"2026-12-24T00:00:00Z",
             "segment":2,"travel":"recorded","summary":"2 points, recorded 11m0s"}"""
@@ -118,6 +126,7 @@ class TripViewModelTest {
         }
         override fun snapshotStatus(request: String): String {
             calls += "status($request)"
+            if (failStatus) throw IllegalStateException("read failed")
             // The binding's real status call fails loudly on fields it
             // never learned; the fake refuses them too, so a test cannot
             // bless a request the binding would reject (issue #50).
@@ -129,6 +138,7 @@ class TripViewModelTest {
         }
         override fun refreshFromCache(request: String): String {
             calls += "refresh($request)"
+            if (failRefresh) throw IllegalStateException("connection failed")
             val answer = refresh
             // Fires after this call has returned but before the ViewModel
             // decides whether another request may still be made: the screen
@@ -137,9 +147,17 @@ class TripViewModelTest {
             afterRefresh?.invoke(request)
             return answer
         }
-        override fun testCache(request: String): String { calls += "test($request)"; return test }
+        override fun testCache(request: String): String { calls += "test($request)"; onTest?.invoke(); return test }
         override fun validateCacheAddress(request: String): String {
             calls += "validate($request)"; return validate
+        }
+        override fun savedRouteNameProblem(name: String): String {
+            val trimmed = name.trim { it.isWhitespace() || it == '\u0085' }
+            return when {
+                trimmed.isEmpty() -> "empty"
+                trimmed.toByteArray(Charsets.UTF_8).size > 200 -> "too-long"
+                else -> ""
+            }
         }
         override fun saveRoute(request: String): String {
             calls += "save($request)"; onSave?.invoke()
@@ -162,6 +180,7 @@ class TripViewModelTest {
         }
         override fun listSavedRoutes(request: String): String {
             calls += "listSaved"
+            if (failList) throw IllegalStateException("listing failed")
             // What the store held when the read began — the hook that
             // races the read must not silently improve the answer it
             // carries back.
@@ -169,9 +188,14 @@ class TripViewModelTest {
             onList?.invoke()
             return read
         }
-        override fun openSavedRoute(request: String): String { calls += "openSaved($request)"; return openResult }
+        override fun openSavedRoute(request: String): String {
+            calls += "openSaved($request)"
+            if (failOpen) throw IllegalStateException("opening failed")
+            return openResult
+        }
         override fun deleteSavedRoute(request: String): String {
             calls += "deleteSaved($request)"
+            onDelete?.invoke()
             val id = JSONObject(request).getString("id")
             var removed = ""
             editListed { next, kept ->
@@ -204,17 +228,29 @@ class TripViewModelTest {
     class Secrets : CredentialStore {
         val saved = mutableMapOf<String, Credential>()
         val calls = mutableListOf<String>()
+        var failSave = false
+        var failClear = false
+        var failRead = false
+        var onCredential: (() -> Unit)? = null
         override fun credential(base: String): Credential? {
             calls += "credential($base)"
-            return saved[base]
+            if (failRead) throw IllegalStateException("read failed")
+            val result = saved[base]
+            onCredential?.invoke()
+            return result
         }
-        override fun has(base: String): Boolean = saved.containsKey(base)
+        override fun has(base: String): Boolean {
+            if (failRead) throw IllegalStateException("read failed")
+            return saved.containsKey(base)
+        }
         override fun save(base: String, credential: Credential) {
             calls += "save-credential($base)"
+            if (failSave) throw IllegalStateException("write failed")
             saved[base] = credential
         }
         override fun clear(base: String) {
             calls += "clear-credential($base)"
+            if (failClear) throw IllegalStateException("delete failed")
             saved.remove(base)
         }
     }
@@ -419,6 +455,24 @@ class TripViewModelTest {
                 "newer.gpx", model.state.value.routeOrigin?.name,
             )
             assertEquals(RouteArrival.Shared, model.state.value.routeOrigin?.via)
+        }
+    }
+
+    @Test
+    fun `an unexpected refresh failure stops working and can be retried`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.confirmHosted()
+            runCurrent()
+            fake.failRefresh = true
+            model.refresh()
+            runCurrent()
+            assertEquals(RefreshState.Idle, model.state.value.refresh)
+            assertEquals(ErrorAt.Weather, model.state.value.error?.at)
+            fake.failRefresh = false
+            model.refresh()
+            runCurrent()
+            assertTrue(model.state.value.refresh is RefreshState.Done)
         }
     }
 
@@ -634,13 +688,13 @@ class TripViewModelTest {
             model.selectSegment(1)
             fake.evaluate = """{"installed":true,"estimate":false,"complete":false,"coveredSeconds":0,
                 "totalSeconds":655,"coveragePercent":0.0,"departure":"2026-12-13T09:00:00Z","ageSeconds":0,
-                "stale":false,"noEstimateReason":"the forecast gives no rate anywhere on this trip; that is not evidence of a dry ride"}"""
+                "stale":false,"noEstimateReason":"no-trip-coverage"}"""
             model.evaluate()
             runCurrent()
             val result = model.state.value.result!!
             assertFalse(result.metrics.estimate)
             assertNull(result.metrics.rainMM)
-            assertTrue(result.metrics.noEstimateReason!!.contains("dry"))
+            assertEquals("no-trip-coverage", result.metrics.noEstimateReason)
 
             fake.evaluate = """{"installed":false}"""
             model.evaluate()
@@ -895,18 +949,86 @@ class TripViewModelTest {
     }
 
     @Test
+    fun `trip and comparison retain structured provenance`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            val parts = JSONArray().put(JSONObject().put("code", "model-quantization")
+                .put("args", JSONArray().put("0.01")))
+            fake.evaluate = JSONObject(fake.evaluate).put("provenanceParts", parts).toString()
+            model.evaluate()
+            runCurrent()
+            assertEquals("model-quantization", model.state.value.result?.weather?.provenanceParts?.first()?.code)
+
+            fake.compare = JSONObject(fake.compare).put("provenanceParts", parts).toString()
+            model.compare()
+            runCurrent()
+            assertEquals("model-quantization", model.state.value.comparison?.weather?.provenanceParts?.first()?.code)
+        }
+    }
+
+    @Test
+    fun `an unreadable weather record is not reported as an empty install`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            val answer = """{"installed":false,"notices":[{"code":"status-record-unreadable"}]}"""
+            fake.evaluate = answer
+            model.evaluate()
+            runCurrent()
+            assertEquals(R.string.err_weather_status, model.state.value.error?.key)
+
+            fake.compare = answer
+            model.compare()
+            runCurrent()
+            assertEquals(R.string.err_weather_status, model.state.value.error?.key)
+
+            fake.evaluate = """{"error":"unreadable-payload","products":["nowcast"]}"""
+            model.evaluate()
+            runCurrent()
+            assertEquals(R.string.err_weather_products, model.state.value.error?.key)
+            assertEquals(listOf("nowcast"), model.state.value.error?.products)
+            fake.compare = """{"error":"unreadable-payload","products":["nowcast"]}"""
+            model.compare()
+            runCurrent()
+            assertEquals(R.string.err_weather_products, model.state.value.error?.key)
+            assertEquals(listOf("nowcast"), model.state.value.error?.products)
+        }
+    }
+
+    @Test
+    fun `a comparison limit gives the usable spacing`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            withWindow(model)
+            fake.compare = """{"error":"candidate-limit","suggestedSpacingSeconds":60}"""
+            model.compare()
+            runCurrent()
+            assertEquals(R.string.err_candidate_limit, model.state.value.error?.key)
+            assertEquals("1", model.state.value.error?.detail)
+            assertFalse(model.state.value.comparing)
+
+            fake.compare = """{"error":"candidate-limit","suggestedSpacingSeconds":61}"""
+            model.compare()
+            runCurrent()
+            assertEquals("1.016", model.state.value.error?.detail)
+            assertEquals(61L, parseSpacingSeconds(model.state.value.error!!.detail!!))
+        }
+    }
+
+    @Test
     fun `nothing fully covered is explained rather than ranked`() {
         val fake = Fake()
         viewModel(fake, Gate()) { model, _ ->
             withWindow(model)
             fake.compare = fake.compare
                 .replace("\"covered\":2", "\"covered\":0")
-                .replace("\"recommendation\":", "\"noRecommendationReason\":\"every candidate has travel time the forecast cannot speak for, which is not evidence of a dry ride\",\"unused\":")
+                .replace("\"recommendation\":", "\"noRecommendationReason\":\"no-fully-covered-candidate\",\"unused\":")
             model.compare()
             runCurrent()
             val comparison = model.state.value.comparison!!
             assertNull("a window with no covered candidate recommended one", comparison.recommendation)
-            assertTrue(comparison.noRecommendationReason!!.contains("dry"))
+            assertEquals("no-fully-covered-candidate", comparison.noRecommendationReason)
             assertEquals(0, comparison.covered)
         }
     }
@@ -1163,7 +1285,9 @@ class TripViewModelTest {
             model.setSpeedText("20")
             model.setSavedName("Commute")
             model.saveRoute()
+            assertTrue("the save is visible while disk work is pending", model.state.value.savingRoute)
             runCurrent()
+            assertFalse(model.state.value.savingRoute)
             val saved = fake.calls.filter { it.startsWith("save(") }
             assertEquals(1, saved.size)
             assertTrue("the save names the directory it writes into", saved[0].contains("/data/routes"))
@@ -1173,6 +1297,56 @@ class TripViewModelTest {
             assertFalse("a save contacts nothing", fake.calls.any { it.startsWith("refresh") })
             assertNull(model.state.value.error)
             assertEquals(listOf("Commute"), model.state.value.saved.map { it.name })
+        }
+    }
+
+    @Test
+    fun `route saves reject names over the store's UTF-8 limit`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.setSavedName("é".repeat(101))
+            model.saveRoute()
+            assertEquals(R.string.err_saved_name_long, model.state.value.error?.key)
+            assertFalse(fake.calls.any { it.startsWith("save(") })
+            model.setSavedName("é".repeat(100))
+            model.saveRoute()
+            runCurrent()
+            assertNull(model.state.value.error)
+            assertTrue(fake.calls.any { it.startsWith("save(") })
+            model.setSavedName("a".repeat(200) + "\u0085")
+            model.saveRoute()
+            runCurrent()
+            assertNull("the store trims U+0085 before applying the byte limit", model.state.value.error)
+        }
+    }
+
+    @Test
+    fun `failed route writes stop their working indicators`() {
+        val fake = Fake()
+        fake.savedList = """{"routes":[{"id":"0123456789abcdef","name":"Commute","savedAt":"2026-12-24T00:00:00Z",
+            "segment":1,"summary":"2 points"}]}"""
+        viewModel(fake, Gate()) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.selectSegment(1)
+            model.setSavedName("Commute")
+            fake.onSave = { throw IllegalStateException("write failed") }
+            model.saveRoute()
+            assertTrue(model.state.value.savingRoute)
+            runCurrent()
+            assertFalse(model.state.value.savingRoute)
+            assertEquals(ErrorAt.Saved, model.state.value.error?.at)
+
+            fake.onDelete = { throw IllegalStateException("delete failed") }
+            model.deleteSaved("0123456789abcdef")
+            assertTrue("0123456789abcdef" in model.state.value.deletingSavedIds)
+            runCurrent()
+            assertFalse("0123456789abcdef" in model.state.value.deletingSavedIds)
+            assertEquals(ErrorAt.Saved, model.state.value.error?.at)
+            assertEquals("Commute", model.state.value.saved.single().name)
         }
     }
 
@@ -1259,6 +1433,27 @@ class TripViewModelTest {
     }
 
     @Test
+    fun `opening a saved route reports work and failure`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            fake.failOpen = true
+            model.openSaved("0123456789abcdef")
+            assertFalse(model.state.value.importing)
+            assertEquals("0123456789abcdef", model.state.value.openingSavedId)
+            runCurrent()
+            assertFalse(model.state.value.importing)
+            assertNull(model.state.value.openingSavedId)
+            assertEquals(R.string.err_saved_open, model.state.value.error?.key)
+            fake.failOpen = false
+            model.openSaved("0123456789abcdef")
+            assertEquals("0123456789abcdef", model.state.value.openingSavedId)
+            runCurrent()
+            assertFalse(model.state.value.importing)
+            assertNotNull(model.state.value.segments)
+        }
+    }
+
+    @Test
     fun `reopening a saved route restores its segment and clock and asks nobody anything`() {
         val fake = Fake()
         viewModel(fake, Gate()) { model, _ ->
@@ -1292,7 +1487,9 @@ class TripViewModelTest {
             runCurrent()
             assertNotNull(model.state.value.result)
             model.deleteSaved("0123456789abcdef")
+            assertTrue("the row shows that deletion is pending", "0123456789abcdef" in model.state.value.deletingSavedIds)
             runCurrent()
+            assertFalse("0123456789abcdef" in model.state.value.deletingSavedIds)
             assertEquals(0, model.state.value.saved.size)
             assertNotNull("the trip open on the screen is state, not the store, and deleting does not touch it",
                 model.state.value.result)
@@ -1382,6 +1579,73 @@ class TripViewModelTest {
     }
 
     @Test
+    fun `credential failures leave the source and login unchanged`() {
+        val fake = Fake()
+        val gate = Gate(hostedConfirmed = true)
+        val secrets = Secrets()
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.startCacheSetup()
+            model.setDraftBase("https://private.example/rainvector")
+            runCurrent()
+            model.setDraftPassword("password")
+            secrets.failSave = true
+            model.savePrivateSource()
+            runCurrent()
+            assertEquals(R.string.err_credential_save, model.state.value.error?.key)
+            assertTrue(model.state.value.source is WeatherSource.Hosted)
+
+            secrets.failSave = false
+            model.savePrivateSource()
+            runCurrent()
+            secrets.failClear = true
+            model.clearCredential()
+            runCurrent()
+            assertEquals(R.string.err_credential_delete, model.state.value.error?.key)
+            assertTrue(secrets.saved.containsKey(privateCanonical))
+            secrets.failClear = false
+            model.clearCredential()
+            runCurrent()
+            assertNull(model.state.value.error)
+            assertFalse(secrets.saved.containsKey(privateCanonical))
+        }
+    }
+
+    @Test
+    fun `failed local reads do not masquerade as empty and can recover`() {
+        val fake = Fake()
+        viewModel(fake, Gate(hostedConfirmed = true)) { model, _ ->
+            fake.failStatus = true
+            model.refreshStatus()
+            runCurrent()
+            assertTrue(model.state.value.snapshotStatusFailed)
+            assertFalse(model.state.value.snapshotLoading)
+            model.importStarted()
+            assertTrue(model.state.value.snapshotStatusFailed)
+            fake.failStatus = false
+            model.refreshStatus()
+            assertTrue(model.state.value.snapshotLoading)
+            runCurrent()
+            assertFalse(model.state.value.snapshotStatusFailed)
+            assertFalse(model.state.value.snapshotLoading)
+
+            fake.failList = true
+            model.refreshSaved()
+            assertTrue(model.state.value.savedLoading)
+            runCurrent()
+            assertTrue(model.state.value.savedListFailed)
+            assertFalse(model.state.value.savedLoading)
+            model.refresh()
+            runCurrent()
+            assertTrue(model.state.value.savedListFailed)
+            fake.failList = false
+            model.refreshSaved()
+            runCurrent()
+            assertFalse(model.state.value.savedListFailed)
+            assertFalse(model.state.value.savedLoading)
+        }
+    }
+
+    @Test
     fun `a self-hosted refresh names its own address and its own credential`() {
         val (gate, secrets) = privateGate("rain-gates")
         val fake = Fake()
@@ -1420,6 +1684,130 @@ class TripViewModelTest {
             assertTrue("the status after the failure asks the same source",
                 fake.calls.filter { it.startsWith("status(") }.all { it.contains(privateCanonical) })
             assertFalse(fake.calls.any { it.contains(SettingsStore.HOSTED_BASE) })
+        }
+    }
+
+    @Test
+    fun `an unreadable selected login is visible on weather and refresh can recover`() {
+        val fake = Fake()
+        val (gate, secrets) = privateGate("password")
+        secrets.failRead = true
+        viewModel(fake, gate, secrets) { model, _ ->
+            assertTrue(model.state.value.selectedCredentialReadFailed)
+            model.openSettings()
+            runCurrent()
+            assertEquals(R.string.err_credential_read, model.state.value.error?.key)
+            secrets.failRead = false
+            model.testConnection()
+            runCurrent()
+            assertTrue("a successful saved-login read restores its controls", model.state.value.hasSavedCredential)
+            assertFalse(model.state.value.selectedCredentialReadFailed)
+            assertNull(model.state.value.error)
+            secrets.failRead = true
+            model.openSettings()
+            runCurrent()
+            model.closeSettings()
+            assertTrue("closing settings keeps the selected source warning", model.state.value.selectedCredentialReadFailed)
+            model.refresh()
+            runCurrent()
+            assertTrue(model.state.value.selectedCredentialReadFailed)
+            assertTrue(model.state.value.refresh is RefreshState.Idle)
+            assertFalse(fake.calls.any { it.startsWith("refresh(") })
+            secrets.failRead = false
+            model.refresh()
+            runCurrent()
+            assertNull(model.state.value.error)
+            assertFalse(model.state.value.selectedCredentialReadFailed)
+            assertTrue(fake.calls.any { it.startsWith("refresh(") })
+        }
+    }
+
+    @Test
+    fun `changing an invalid draft clears its old login warning but keeps the selected source warning`() {
+        val fake = Fake()
+        val (gate, secrets) = privateGate("password")
+        secrets.failRead = true
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.openSettings()
+            runCurrent()
+            assertEquals(R.string.err_credential_read, model.state.value.error?.key)
+            assertTrue(model.state.value.selectedCredentialReadFailed)
+            fake.validate = """{"ok":false,"error":"invalid address"}"""
+            model.setDraftBase("not a cache")
+            runCurrent()
+            assertNull(model.state.value.error)
+            assertNotNull(model.state.value.draftProblem)
+            assertTrue("the selected cache still has an unreadable login", model.state.value.selectedCredentialReadFailed)
+            assertFalse(model.state.value.hasSavedCredential)
+        }
+    }
+
+    @Test
+    fun `a connection test cannot restore a login deleted while it was reading`() {
+        val fake = Fake()
+        val (gate, secrets) = privateGate("password")
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.openSettings()
+            runCurrent()
+            assertTrue(model.state.value.hasSavedCredential)
+            secrets.onCredential = {
+                secrets.onCredential = null
+                model.clearCredential()
+                runCurrent()
+            }
+            model.testConnection()
+            runCurrent()
+            assertFalse(secrets.saved.containsKey(privateCanonical))
+            assertFalse("a stale read must not restore the delete control", model.state.value.hasSavedCredential)
+            assertFalse("the deleted login must not be sent", fake.calls.any { it.startsWith("test(") })
+            assertEquals(R.string.err_test_credential_changed, (model.state.value.connection as ConnectionState.Done).guardKey)
+        }
+    }
+
+    @Test
+    fun `a connection test discards a late failure after its login was deleted`() {
+        val fake = Fake()
+        val (gate, secrets) = privateGate("password")
+        viewModel(fake, gate, secrets) { model, _ ->
+            model.openSettings()
+            runCurrent()
+            fake.onTest = {
+                model.clearCredential()
+                runCurrent()
+                throw IllegalStateException("old test failed")
+            }
+            model.testConnection()
+            runCurrent()
+            assertFalse(secrets.saved.containsKey(privateCanonical))
+            assertFalse(model.state.value.hasSavedCredential)
+            assertEquals("the old result must stop the indicator without replacing the deletion",
+                R.string.err_test_credential_changed, (model.state.value.connection as ConnectionState.Done).guardKey)
+        }
+    }
+
+    @Test
+    fun `a saved login read failure is actionable and does not send a request`() {
+        val fake = Fake()
+        val secrets = Secrets()
+        viewModel(fake, Gate(hostedConfirmed = true), secrets) { model, _ ->
+            model.startCacheSetup()
+            secrets.failRead = true
+            model.setDraftBase("https://private.example/rainvector")
+            runCurrent()
+            assertEquals(R.string.err_credential_read, model.state.value.error?.key)
+            model.testConnection()
+            runCurrent()
+            val failed = model.state.value.connection as ConnectionState.Done
+            assertEquals(R.string.err_credential_read, failed.guardKey)
+            assertFalse(fake.calls.any { it.startsWith("test(") })
+            model.setDraftUser("cyclist")
+            model.setDraftPassword("replacement")
+            model.testConnection()
+            runCurrent()
+            val tested = model.state.value.connection as ConnectionState.Done
+            assertEquals("ok", tested.status)
+            assertFalse("a typed test password is not saved", model.state.value.hasSavedCredential)
+            assertTrue(fake.calls.any { it.startsWith("test(") && it.contains("replacement") })
         }
     }
 

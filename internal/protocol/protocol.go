@@ -153,6 +153,14 @@ func isDigest(value string) bool {
 
 const sha256Bytes = 32
 
+// EmptyCatalogError identifies a cache that has not published any forecast yet.
+type EmptyCatalogError struct{}
+
+func (*EmptyCatalogError) Error() string {
+	return "protocol: the catalog lists no forecast: " + ErrIncompatible.Error()
+}
+func (*EmptyCatalogError) Unwrap() error { return ErrIncompatible }
+
 // CheckVersions refuses a document this client cannot read. It is the first
 // thing done with any response, before a single field is trusted.
 func (c *Catalog) CheckVersions() error {
@@ -161,7 +169,7 @@ func (c *Catalog) CheckVersions() error {
 			c.ProtocolVersion, Version, ErrIncompatible)
 	}
 	if len(c.Forecasts) == 0 {
-		return fmt.Errorf("protocol: the catalog lists no forecast: %w", ErrIncompatible)
+		return &EmptyCatalogError{}
 	}
 	for _, entry := range c.Forecasts {
 		if !identifier.MatchString(entry.Provider) || !identifier.MatchString(entry.Region) {

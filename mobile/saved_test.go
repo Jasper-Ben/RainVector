@@ -17,6 +17,26 @@ import (
 	"time"
 )
 
+func TestSavedRouteNameProblemMatchesStore(t *testing.T) {
+	tests := []struct {
+		name, problem string
+	}{
+		{"\u0085 ", "empty"},
+		{strings.Repeat("é", 101), "too-long"},
+		{strings.Repeat("é", 100), ""},
+		{strings.Repeat("a", 200) + "\u0085", ""},
+	}
+	for _, test := range tests {
+		if got := SavedRouteNameProblem(test.name); got != test.problem {
+			t.Fatalf("SavedRouteNameProblem(%q) = %q, want %q", test.name, got, test.problem)
+		}
+	}
+	saved := saveTheFixture(t, t.TempDir(), strings.Repeat("a", 200)+"\u0085")
+	if saved["name"] != strings.Repeat("a", 200) {
+		t.Fatalf("stored name = %q", saved["name"])
+	}
+}
+
 // saveTheFixture stores the straight fixture's one segment at 15 km/h under
 // one name, and returns the record the save answered with.
 func saveTheFixture(t *testing.T, dir, name string) map[string]any {
@@ -59,7 +79,7 @@ func listTheSaved(t *testing.T, dir string) []map[string]any {
 // records no trip (issue #1 stories 10 and 11, GLOSSARY "Saved route"). A
 // route saved without a preference states the same list without the clock:
 // "optionally" means absent, not defaulted (issue #16 story 10).
-var recordFields = []string{"id", "name", "savedAt", "segment", "speedKMH", "summary", "travel"}
+var recordFields = []string{"description", "id", "name", "savedAt", "segment", "speedKMH", "summary", "travel"}
 
 func assertRecordFields(t *testing.T, record map[string]any, where string, want ...string) {
 	t.Helper()
@@ -73,6 +93,100 @@ func assertRecordFields(t *testing.T, record map[string]any, where string, want 
 	sort.Strings(keys)
 	if got := strings.Join(keys, ","); got != strings.Join(want, ",") {
 		t.Errorf("the %s states [%s], not [%s]: %v", where, got, strings.Join(want, ","), record)
+	}
+}
+
+func TestLegacySavedRouteGetsStructuredDescription(t *testing.T) {
+	dir := t.TempDir()
+	raw, err := SaveRoute(requestJSON(t, map[string]any{
+		"dir": dir, "name": "Legacy", "gpxBase64": base64.StdEncoding.EncodeToString([]byte(straightGPX)),
+		"segment": 1,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := answerJSON(t, raw)
+	id := saved["id"].(string)
+	path := filepath.Join(dir, id, "record.json")
+	recordBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(recordBytes, &record); err != nil {
+		t.Fatal(err)
+	}
+	delete(record, "description")
+	legacy, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	request := requestJSON(t, map[string]any{"dir": dir})
+	type reply struct {
+		raw string
+		err error
+	}
+	start := make(chan struct{})
+	replies := make(chan reply, 4)
+	for range 4 {
+		go func() {
+			<-start
+			result, err := ListSavedRoutes(request)
+			replies <- reply{raw: result, err: err}
+		}()
+	}
+	close(start)
+	for range 4 {
+		got := <-replies
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		routes := answerJSON(t, got.raw)["routes"].([]any)
+		if len(routes) != 1 || routes[0].(map[string]any)["description"] == nil {
+			t.Fatalf("concurrent listing lost legacy details: %v", routes)
+		}
+	}
+	listed := listTheSaved(t, dir)
+	if len(listed) != 1 {
+		t.Fatalf("legacy route disappeared: %v", listed)
+	}
+	description, _ := listed[0]["description"].(map[string]any)
+	if description["points"] != float64(2) || description["timing"] == "" {
+		t.Fatalf("legacy route lost its segment facts: %v", listed[0])
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(legacy) {
+		t.Fatalf("listing changed the stored record: %s (%v)", after, err)
+	}
+	gpxPath := filepath.Join(dir, id, "route.gpx")
+	info, err := os.Stat(gpxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := filepath.Join(dir, id, "replacement.gpx")
+	if err := os.WriteFile(replacement, []byte(strings.Replace(straightGPX, "5.22", "5.32", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, gpxPath); err != nil {
+		t.Fatal(err)
+	}
+	replaced := listTheSaved(t, dir)
+	replacedDescription, _ := replaced[0]["description"].(map[string]any)
+	if replacedDescription["metres"] == description["metres"] {
+		t.Fatalf("a replaced GPX kept an obsolete description: %v", replaced[0])
+	}
+	if err := os.WriteFile(gpxPath, []byte("damaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed := listTheSaved(t, dir)
+	if len(changed) != 1 || changed[0]["description"] != nil {
+		t.Fatalf("a changed GPX kept an obsolete description: %v", changed)
 	}
 }
 
@@ -439,7 +553,7 @@ func TestSaveRouteRoundTripsThroughTheStore(t *testing.T) {
 // when the route is finally used.
 func TestSaveRouteKeepsARouteWithoutAPreference(t *testing.T) {
 	routes := t.TempDir()
-	bareFields := []string{"id", "name", "savedAt", "segment", "summary"}
+	bareFields := []string{"description", "id", "name", "savedAt", "segment", "summary"}
 
 	out, err := SaveRoute(requestJSON(t, map[string]any{
 		"dir":       routes,

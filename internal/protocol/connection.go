@@ -55,6 +55,18 @@ func (r *Report) Covers(region snapshot.Region) *CatalogEntry {
 	return nil
 }
 
+// MissingRegionError says the catalog does not offer the required forecast region.
+type MissingRegionError struct {
+	Address, Available, Provider, Region string
+}
+
+func (e *MissingRegionError) Error() string {
+	return fmt.Sprintf("protocol: %s serves %s, and not the %s/%s this client refreshes: %s",
+		e.Address, e.Available, e.Provider, e.Region, ErrIncompatible)
+}
+
+func (e *MissingRegionError) Unwrap() error { return ErrIncompatible }
+
 // Test asks an endpoint the one question a connection test is entitled to ask —
 // would a refresh work here? — by fetching its catalog and reading it as a refresh
 // would (DESIGN.md 4.3.1, issue #1 story 35).
@@ -80,8 +92,10 @@ func (c *Client) Test(ctx context.Context, want snapshot.Region) (*Report, error
 	}
 	entry := report.Covers(want)
 	if entry == nil {
-		return nil, fmt.Errorf("protocol: %s serves %s, and not the %s/%s this client refreshes: %w",
-			c.Base, listing(catalog.Forecasts), want.Provider, want.ID, ErrIncompatible)
+		return nil, &MissingRegionError{
+			Address: c.Base.String(), Available: listing(catalog.Forecasts),
+			Provider: want.Provider, Region: want.ID,
+		}
 	}
 	if entry.SchemaVersion > SupportedSchema {
 		return nil, fmt.Errorf("protocol: %s packages %s/%s in schema %d, past the %d this client can read: %w",
