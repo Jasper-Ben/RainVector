@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT
 package dev.rainvector.app
 
+import android.content.ContentResolver
+import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Bundle
+import android.os.Parcelable
+import android.provider.OpenableColumns
 import android.text.format.DateFormat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -58,6 +63,14 @@ class MainActivity : ComponentActivity() {
     // mine is lost but the bytes that had not arrived yet.
     private val readScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    // The signature of the arrival this screen has already taken in,
+    // written into the instance state and read back: a recreation hands
+    // the launch intent over again, and replaying it would replace the
+    // route the traveler loaded since with the file that first opened
+    // the app (issue #42 criterion 3). Only a different arrival — or one
+    // arriving through onNewIntent, which is always news — is news.
+    private var consumedArrival: String? = null
+
     // The one way the screen gets its view model (issue #42 criterion 3): a
     // viewModels() delegate hands out the same instance across a rotation,
     // and nothing is written to app storage to achieve it. The directories
@@ -95,8 +108,65 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    companion object {
+        private const val KEY_CONSUMED_ARRIVAL = "dev.rainvector.app.consumedArrival"
+
+        /** An arriving route as the intent states it, with a signature
+         *  that says which arrival it was across a recreation. */
+        internal data class Arrival(val uri: Uri, val via: RouteArrival, val signature: String)
+
+        /**
+         * The one door a route enters through from another app — the
+         * share sheet's SEND stream, a SEND_MULTIPLE bundle holding
+         * exactly one, or an open-with's VIEW file. Which types are
+         * accepted is stated in the manifest, never guessed here from a
+         * file's name; a file whose bytes are not GPX fails at the
+         * decoder, not at an extension (issue #45 criterion 1). Nothing
+         * is copied into app storage to receive it, and no permission of
+         * our own is asked for: the sender's grant is the read
+         * (issue #45 criterion 3). A many-file share earns [onTooMany]
+         * instead of one of them arriving in secret (issue #45
+         * criterion 6).
+         */
+        internal fun arrivalOf(intent: Intent, onTooMany: () -> Unit): Arrival? =
+            when (intent.action) {
+                // The share sheet's stream is readable under the grant
+                // the sender attached.
+                Intent.ACTION_SEND -> intent.streamUri()?.let {
+                    Arrival(it, RouteArrival.Shared, "${intent.action}:$it")
+                }
+                Intent.ACTION_SEND_MULTIPLE -> multiArrivalOf(intent, onTooMany)
+                Intent.ACTION_VIEW -> intent.data?.let {
+                    Arrival(it, RouteArrival.Opened, "${intent.action}:$it")
+                }
+                else -> null
+            }
+
+        // This activity is exported: a sender's extra is read as data,
+        // never blindly cast. A parcelable of the wrong kind reads as no
+        // arrival rather than a crash (issue #45 criterion 3).
+        @Suppress("DEPRECATION")
+        private fun Intent.streamUri(): Uri? =
+            (getParcelableExtra<Parcelable>(Intent.EXTRA_STREAM) as? Uri)
+
+        /** A SEND_MULTIPLE's stream list, accepted only when it carries
+         *  the one file a route arrival is. */
+        @Suppress("DEPRECATION")
+        private fun multiArrivalOf(intent: Intent, onTooMany: () -> Unit): Arrival? {
+            val items = intent.getParcelableArrayListExtra<Parcelable>(Intent.EXTRA_STREAM)
+                ?: return null
+            if (items.size > 1) {
+                onTooMany()
+                return null
+            }
+            val uri = items.singleOrNull() as? Uri ?: return null
+            return Arrival(uri, RouteArrival.Shared, "${intent.action}:$uri")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        consumedArrival = savedInstanceState?.getString(KEY_CONSUMED_ARRIVAL)
         // Edge to edge is kept, not declined (issue #42): the system bars
         // stay visible exactly where Android puts them, the scaffold lays
         // content into the space that is actually on screen, and the auto
@@ -112,39 +182,87 @@ class MainActivity : ComponentActivity() {
         applySystemBarAppearance(window, isDark(stored, nightIn))
         setContent {
             RainVectorApp(model) { contentUri ->
-                    contentUri?.let { uri ->
-                        // The generation is taken at the pick, before any
-                        // reading: if a second file is picked while this one
-                        // is still being read, this read's answer can no
-                        // longer be published. The file itself is read off
-                        // the main thread and bounded while reading, so the
-                        // binding's 32 MiB limit holds even for a file that
-                        // would exhaust memory before Go would check it
-                        // (DESIGN.md 8).
-                        val generation = model.importStarted()
-                        readScope.launch {
-                            // A rotation or a cancel drops this read in
-                            // silence: the file itself did not fail, and a
-                            // cancellation is no news to the screen that
-                            // outlives the activity whose read it stopped.
-                            val bytes = try {
-                                withContext(Dispatchers.IO) {
-                                    contentResolver.openInputStream(uri)?.use { readBounded(it, 32L shl 20) }
-                                }
-                            } catch (cancelled: CancellationException) {
-                                model.importCancelled(generation)
-                                throw cancelled
-                            } catch (e: Exception) {
-                                model.importFailed(e.message, generation)
-                                return@launch
-                            }
-                            if (bytes != null) model.imported(bytes, generation)
-                            else model.importEmpty(generation)
-                        }
-                    }
+                contentUri?.let { receiveRoute(it, via = null) }
+            }
+        }
+        // A route shared in or opened to arrive before this activity
+        // exists too; its intent is read here, through the same path a
+        // pick takes (issue #45).
+        receiveLaunch(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        consumedArrival?.let { outState.putString(KEY_CONSUMED_ARRIVAL, it) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // The activity stays singleTask so this is where a route arriving
+        // while the screen is already open lands: the loaded route is
+        // replaced on the traveler's own screen, and no second screen
+        // opens to hold the new file (issue #45 criterion 5). An intent
+        // delivered here is always news — it did not exist until it was
+        // handed over.
+        // The delivered intent becomes the activity's launch intent, so a
+        // later recreation replays this newest arrival into the guard
+        // that already consumed it rather than the stale launch one.
+        setIntent(intent)
+        val arrival = arrivalOf(intent) { model.importTooMany() } ?: return
+        receive(arrival)
+    }
+
+    /** Take an arrival in under the guard: it is the arrival the screen
+     *  has now taken in, and it replaces whatever stood on the screen. */
+    private fun receive(arrival: Arrival) {
+        consumedArrival = arrival.signature
+        receiveRoute(arrival.uri, arrival.via)
+    }
+
+    /** A launch delivery: news once, and a recreation's replay of the
+     *  same arrival is not (issue #42 criterion 3). */
+    private fun receiveLaunch(intent: Intent) {
+        val arrival = arrivalOf(intent) { model.importTooMany() } ?: return
+        if (arrival.signature == consumedArrival) return
+        receive(arrival)
+    }
+
+    /** Read one arriving file — picked, shared in or opened — and hand
+     *  its bytes to the view model: the one import path every route
+     *  takes, size limit and all (issue #45 criterion 6). */
+    private fun receiveRoute(uri: Uri, via: RouteArrival?) {
+        // The generation is taken at the arrival, before any reading: if
+        // a second file arrives while this one is still being read, this
+        // read's answer can no longer be published. The file itself is
+        // read off the main thread and bounded while reading, so the
+        // binding's 32 MiB limit holds even for a file that would
+        // exhaust memory before Go would check it (DESIGN.md 8).
+        val generation = model.importStarted()
+        readScope.launch {
+            // A rotation or a cancel drops this read in silence: the file
+            // itself did not fail, and a cancellation is no news to the
+            // screen that outlives the activity whose read it stopped.
+            // The name is asked off the main thread too: one provider is
+            // another app, and a slow answer must not freeze the screen
+            // that is about to show the import's work sign (DESIGN.md 8).
+            try {
+                val name =
+                    if (via != null) withContext(Dispatchers.IO) { receivedRouteName(contentResolver, uri) }
+                    else null
+                val bytes = withContext(Dispatchers.IO) {
+                    readReceivedRoute(contentResolver, uri, 32L shl 20)
                 }
+                if (bytes != null) model.imported(bytes, generation, via?.let { RouteOrigin(name, it) })
+                else model.importEmpty(generation)
+            } catch (cancelled: CancellationException) {
+                model.importCancelled(generation)
+                throw cancelled
+            } catch (e: Exception) {
+                model.importFailed(e.message, generation)
+            }
         }
     }
+
 
     override fun onResume() {
         super.onResume()
@@ -160,6 +278,36 @@ class MainActivity : ComponentActivity() {
         readScope.cancel()
         super.onDestroy()
     }
+}
+
+/**
+ * The whole of what receiving a file does to read it: the device hands
+ * over the sender's bytes through the provider the URI names — a local
+ * exchange with the app that sent the file, whose URI is its only input
+ * and which has no network path anywhere in it — bounded while reading,
+ * so the binding's cap holds before anything is buffered (DESIGN.md 8;
+ * issue #45 criteria 3 and 6).
+ */
+internal fun readReceivedRoute(resolver: ContentResolver, uri: Uri, maxBytes: Long): ByteArray? =
+    resolver.openInputStream(uri)?.use { readBounded(it, maxBytes) }
+
+/** The name the sender's provider gives its file — asked of the
+ *  provider, never constructed from a path. It states the card's origin
+ *  only; a route's type is answered by the manifest's declared types and
+ *  by the decoder, never by this name (issue #45 criterion 1). */
+internal fun receivedRouteName(resolver: ContentResolver, uri: Uri): String? {
+    if (uri.scheme == "content") {
+        try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (column >= 0 && cursor.moveToFirst() && !cursor.isNull(column)) return cursor.getString(column)
+            }
+        } catch (_: Exception) {
+            // A provider that will not name its file still hands over its
+            // bytes; the card then states the door, not a name.
+        }
+    }
+    return uri.lastPathSegment
 }
 
 fun readBounded(input: InputStream, maxBytes: Long): ByteArray {
@@ -848,6 +996,21 @@ fun RouteCard(
                 // one (issue #42 criterion 6).
                 Text(stringResource(R.string.route_none))
             } else if (segments != null) {
+                // An arriving route says on the card what it is and where
+                // it came from — a name the sender's provider stated, and
+                // the door it came through (issue #45 criteria 2 and 5).
+                state.routeOrigin?.let { origin ->
+                    origin.name?.let { name ->
+                        Text(name, style = MaterialTheme.typography.titleSmall)
+                    }
+                    Text(
+                        stringResource(
+                            if (origin.via == RouteArrival.Shared) R.string.route_arrived_shared
+                            else R.string.route_arrived_opened,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 Text(
                     stringResource(
                         if (segments.size > 1) R.string.route_select_multi else R.string.route_select_one,

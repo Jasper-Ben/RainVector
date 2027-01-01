@@ -5,7 +5,9 @@ SPDX-License-Identifier: MIT
 The permission surface is the privacy claim: INTERNET exists because an
 explicit weather refresh is a network action. No location permission is
 requested or needed — routes arrive through the system file picker (issue #14
-criterion 2), and no other user action ever touches the network (ADR 0001).
+criterion 2) or are handed over by the share sheet or an open-with under a
+grant the sender attaches, never by reading storage of our own (issue #45
+criterion 3), and no other user action ever touches the network (ADR 0001).
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
@@ -23,10 +25,46 @@ criterion 2), and no other user action ever touches the network (ADR 0001).
         android:theme="@style/Theme.RainVector">
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- A route drawn in another app arrives here: one GPX over
+                 the share sheet, or one opened as a route file. The types
+                 below state what this app accepts — never a guess from a
+                 file's name — and a file whose bytes are not GPX fails at
+                 the decoder (issue #45 criterion 1). singleTask keeps the
+                 arrival on the already-open screen, where it replaces the
+                 loaded route, instead of stacking a second screen
+                 (issue #45 criterion 5). No storage permission and no
+                 exported provider appear anywhere: the sender grants the
+                 one read that receiving needs (issue #45 criterion 3).
+                 octet-stream stands for the senders that cannot name a
+                 GPX's type — OsmAnd among them — and is refused or
+                 accepted by the decoder's answer about the bytes, never
+                 by the name they travelled under. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <!-- Some senders — OpenTracks among them — put even one
+                     GPX in a SEND_MULTIPLE, so the door is declared and
+                     its one-file delivery taken; a many-file share is
+                     refused in words, not in secret. -->
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/gpx+xml" />
+                <data android:mimeType="application/xml" />
+                <data android:mimeType="text/xml" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/gpx+xml" />
+                <data android:mimeType="application/xml" />
+                <data android:mimeType="text/xml" />
+                <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
     </application>

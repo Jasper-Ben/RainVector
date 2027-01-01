@@ -59,6 +59,42 @@ class ManifestPolicyTest {
     }
 
     @Test
+    fun `routes arrive through declared types and no new doors`() {
+        // The share sheet and open-with entries of issue #45 are a
+        // privacy claim of their own: the accepted types are stated
+        // here, the sender grants the only read receiving needs, and
+        // nothing else about the device's files is asked for.
+        assertTrue("the share sheet needs a SEND entry", manifest.contains("android.intent.action.SEND"))
+        assertTrue("senders that bundle one GPX as a multiple share need a SEND_MULTIPLE entry",
+            manifest.contains("android.intent.action.SEND_MULTIPLE"))
+        assertTrue("open-with needs a VIEW entry", manifest.contains("android.intent.action.VIEW"))
+        assertTrue("the route type is stated, not guessed", manifest.contains("application/gpx+xml"))
+        assertTrue("senders that cannot type a GPX — OsmAnd among them — must still find the app",
+            manifest.contains("application/octet-stream"))
+        assertEquals(
+            "receiving a route must add no permission — the sender's grant is the read",
+            setOf("android.permission.INTERNET"),
+            Regex("uses-permission android:name=\"([^\"]+)\"").findAll(manifest)
+                .map { it.groupValues[1] }.toSet(),
+        )
+        assertFalse("an exported provider would be a door in, not a door through", manifest.contains("<provider"))
+    }
+
+    @Test
+    fun `a route's type is never guessed from a file's name`() {
+        // What arrives is decided by the manifest's declared types and by
+        // the decoder's answer about the bytes — never by an extension
+        // inspected in interface code (issue #45 criterion 1).
+        for (source in listOf("TripScreen.kt", "TripViewModel.kt")) {
+            val text = File("src/main/java/dev/rainvector/app/$source").readText()
+            assertFalse(
+                "$source guesses a file type from a name",
+                Regex("endsWith\\(|hasExtension\\(|MimeTypeMap|\\.gpx\"").containsMatchIn(text),
+            )
+        }
+    }
+
+    @Test
     fun `the only network surface is an explicit one`() {
         assertTrue(manifest.contains("android.permission.INTERNET"))
         assertFalse(manifest.contains("usesCleartextTraffic=\"true\""))

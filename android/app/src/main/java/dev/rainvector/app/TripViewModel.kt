@@ -281,6 +281,12 @@ data class UiState(
     // An import stays inside this state — the only copy that outlives the
     // screen is one the traveler explicitly saved (issue #1 story 11).
     val gpxBytes: ByteArray? = null,
+    // Where a handed-in route came from: the name the sender's provider
+    // gave it, and which door it came through — the share sheet or an
+    // open-with. The bytes ride under the same generation as every other
+    // import; this value only lets the card say where the route came
+    // from (issue #45 criteria 2 and 5). A picked file carries none.
+    val routeOrigin: RouteOrigin? = null,
     // What the store holds, newest first: names, segments and clocks, never
     // departures (GLOSSARY "Saved route").
     val saved: List<SavedRouteInfo> = emptyList(),
@@ -350,6 +356,24 @@ data class SavedRouteInfo(
 )
 
 data class SegmentInfo(val index: Long, val summary: String, val speedUsable: Boolean, val recordedUsable: Boolean)
+
+/**
+ * How a route arrived from outside this app. The picked file needs no
+ * entry: the traveler hunted the picker themselves, and an arrival names
+ * a journey the card has to state (issue #45 criterion 2). A received
+ * route is timed, chosen and evaluated through the very same import
+ * path a picked one takes; only this annotation and the file's name are
+ * new (issue #45 criterion 2).
+ */
+enum class RouteArrival { Shared, Opened }
+
+/**
+ * What an arrival states on the card: the file's own name — null when
+ * the sender's provider would not say it — and the door it came
+ * through. One value, so an arrival cannot half-name itself and a pick
+ * cannot accidentally carry arrival metadata (issue #45 criterion 2).
+ */
+data class RouteOrigin(val name: String?, val via: RouteArrival)
 
 /**
  * What this machine holds of the combined forecast: every product the build
@@ -593,6 +617,10 @@ class TripViewModel(
     private fun UiState.openingAnotherFile() = copy(
         gpxBytes = null, segments = null, selectedSegment = 0, useRecorded = false, timingChosen = false,
         timedRoute = null, error = null, importing = false,
+        // The arriving file replaces the loaded one whole — origin and
+        // all, so no trace of the last route's name can outlive it on
+        // the card (issue #45 criterion 5).
+        routeOrigin = null,
         inputGeneration = inputGeneration + 1,
     ).superseded()
 
@@ -654,8 +682,13 @@ class TripViewModel(
         _state.update { if (it.inputGeneration != generation) it else it.copy(importing = false) }
     }
 
-    /** Import reads the picked bytes through the binding — no network. */
-    fun imported(bytes: ByteArray, generation: Long) {
+    /**
+     * Import reads the bytes through the binding — no network — whether a
+     * file was picked, shared in or opened; the [origin] is only what the
+     * card will say afterwards, published or dropped by the very same
+     * generation the bytes ride on (issue #45 criterion 2).
+     */
+    fun imported(bytes: ByteArray, generation: Long, origin: RouteOrigin? = null) {
         scope.launch(io) {
             runCatching { backend.inspectGPX(bytes) }
                 .onSuccess { raw ->
@@ -666,6 +699,7 @@ class TripViewModel(
                             segments = segments,
                             selectedSegment = if (segments.size == 1) 1 else 0,
                             importing = false,
+                            routeOrigin = origin,
                         )
                     }
                 }
@@ -687,6 +721,14 @@ class TripViewModel(
             if (it.inputGeneration != generation) it
             else it.copy(importing = false, error = ScreenError(ErrorAt.Route, R.string.err_import_empty))
         }
+    }
+
+    /** A share that carried several files at once. Routes arrive one at
+     *  a time and the screen chooses none of them for the traveler; the
+     *  card states that plainly instead of one file arriving in secret
+     *  (issue #45 criteria 2 and 6). No input moves and no network asks. */
+    fun importTooMany() {
+        _state.update { it.copy(error = ScreenError(ErrorAt.Route, R.string.err_import_many)) }
     }
 
     /** A file the picker named but the device would not hand over. */

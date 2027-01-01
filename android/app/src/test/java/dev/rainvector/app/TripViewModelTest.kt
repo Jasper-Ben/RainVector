@@ -336,6 +336,93 @@ class TripViewModelTest {
     }
 
     @Test
+    fun `a route shared in replaces the loaded one, names its file and dials nothing`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            // The share sheet's bytes arrive while the picked route stands
+            // on the screen: the arrival replaces it whole, through the
+            // same inspect call a pick gets and nothing else (issue #45
+            // criteria 2, 4 and 5).
+            val arrival = model.importStarted()
+            model.imported("shared".toByteArray(), arrival, RouteOrigin("commute to work.gpx", RouteArrival.Shared))
+            runCurrent()
+            assertArrayEquals("the shared route's bytes must stand", "shared".toByteArray(), model.state.value.gpxBytes)
+            assertEquals("commute to work.gpx", model.state.value.routeOrigin?.name)
+            assertEquals(RouteArrival.Shared, model.state.value.routeOrigin?.via)
+            // The standing refusal to choose a segment for the traveler
+            // applies to an arrival exactly as to a pick: two segments,
+            // none chosen (issue #45 criterion 6).
+            assertEquals(0L, model.state.value.selectedSegment)
+            assertEquals(listOf(2L, 1L).sorted(), model.state.value.segments?.map { it.index }?.sorted())
+            assertTrue("an arrival reads the file through the binding", fake.calls.any { it == "inspect" })
+            assertTrue(
+                "receiving a route must never reach the network",
+                fake.calls.none { it.startsWith("refresh") || it.startsWith("test") },
+            )
+        }
+    }
+
+    @Test
+    fun `a route opened from a file states the door it came through`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            val arrival = model.importStarted()
+            model.imported("gpx".toByteArray(), arrival, RouteOrigin("weekend loop.gpx", RouteArrival.Opened))
+            runCurrent()
+            assertEquals("weekend loop.gpx", model.state.value.routeOrigin?.name)
+            assertEquals(RouteArrival.Opened, model.state.value.routeOrigin?.via)
+            assertTrue(fake.calls.any { it == "inspect" })
+            assertTrue(
+                "opening a route file must never reach the network",
+                fake.calls.none { it.startsWith("refresh") || it.startsWith("test") },
+            )
+        }
+    }
+
+    @Test
+    fun `a share of several files is refused in words and changes nothing else`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            model.imported("gpx".toByteArray(), model.importStarted())
+            runCurrent()
+            model.importTooMany()
+            runCurrent()
+            assertEquals(R.string.err_import_many, model.state.value.error?.key)
+            assertEquals(ErrorAt.Route, model.state.value.error?.at)
+            assertNotNull("the loaded route stands", model.state.value.segments)
+            assertArrayEquals("its bytes stand", "gpx".toByteArray(), model.state.value.gpxBytes)
+            assertTrue(
+                "a refused share asked nothing of the network",
+                fake.calls.none { it.startsWith("refresh") || it.startsWith("test") },
+            )
+        }
+    }
+
+    @Test
+    fun `a route that arrives states no name until its bytes answer`() {
+        val fake = Fake()
+        viewModel(fake, Gate()) { model, _ ->
+            // An arrival's name waits on the same generation as its bytes:
+            // while the read is on its way the card still shows the route
+            // it was answering for, not the arriving file's name.
+            val arrival = model.importStarted()
+            assertNull(model.state.value.routeOrigin)
+            val later = model.importStarted()
+            model.imported("gpx".toByteArray(), later, RouteOrigin("newer.gpx", RouteArrival.Shared))
+            runCurrent()
+            model.imported("gpx".toByteArray(), arrival, RouteOrigin("stale.gpx", RouteArrival.Opened))
+            runCurrent()
+            assertEquals(
+                "the superseded arrival must not rename the card",
+                "newer.gpx", model.state.value.routeOrigin?.name,
+            )
+            assertEquals(RouteArrival.Shared, model.state.value.routeOrigin?.via)
+        }
+    }
+
+    @Test
     fun `a confirmed refresh says what arrived or why it failed`() {
         val fake = Fake()
         viewModel(fake, Gate()) { model, _ ->

@@ -86,6 +86,8 @@ locale, so no sentence depends on the device's ambient one.
     <string name="route_title">Route</string>
     <string name="route_import">Import GPX</string>
     <string name="route_none">No route imported yet. Importing asks no permission and sends nothing anywhere.</string>
+    <string name="route_arrived_shared">Shared in from another app</string>
+    <string name="route_arrived_opened">Opened as a route file</string>
     <string name="route_select_multi">Select one continuous segment:</string>
     <string name="route_select_one">One continuous segment:</string>
     <string name="route_timing">Timing:</string>
@@ -245,5 +247,6 @@ locale, so no sentence depends on the device's ambient one.
     <string name="err_saved_name">Give the saved route a name you will look for it under.</string>
     <string name="err_import_empty">The picker offered no contents.</string>
     <string name="err_import_unreadable">The picked file could not be read.</string>
+    <string name="err_import_many">Routes arrive one file at a time. This share carried several files. Share one GPX.</string>
     <string name="err_detail">%1$s</string>
 </resources>
